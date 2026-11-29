@@ -876,20 +876,30 @@ void ensure_guides(Ctx* c, Gpu& d, I2 render) {
     if (c->guides_dev)
         for (auto& b : c->guides)
             if (b.addr) c->guides_dev->destroy(b);
+    c->guide_size = {};
+    c->guides_dev = &d;
     size_t px = size_t(cap.x) * cap.y;
     const size_t bpp[G_COUNT] = {8, 4, 4, 8, 2, 4, 4, 2, 0, 8, 4, 4};   // the rest: on their first frame (record_frame)
     const bool skip_prealloc_guides = (c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_in_ok);
     if (!skip_prealloc_guides) {
         struct BatchScope {
             Gpu& dev;
-            ~BatchScope() { dev.end_batch(); }
+            bool active = true;
+            void commit() {
+                active = false;
+                dev.end_batch();
+            }
+            ~BatchScope() {
+                if (!active) return;
+                try { dev.end_batch(); } catch (...) {}
+            }
         } batch{d};
         d.begin_batch();
         for (int i = 0; i < G_COUNT; ++i)
             if (bpp[i]) c->guides[i] = make_buffer(d, px * bpp[i]);
+        batch.commit();
     }
     c->guide_size = cap;
-    c->guides_dev = &d;
 }
 
 // ingest push constants (gpu/shaders/ingest.comp): every guide in one dispatch
@@ -1806,8 +1816,19 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
         c->last_fallback_out = direct_label;
         g_log("Vulkan host backend: %s (guides and output copied; ONR_RR_DIRECT=1|in|out enables direct views)", direct_label.c_str());
     } else {
+        bool loaded = false;
         try {
             load_named(c, c->kern, c->dev, "vulkan-host", "direct", {"d3d_ingest", "d3d_pack"});
+            loaded = true;
+        } catch (const std::exception& e) {
+            if (c->aco) throw;
+            c->last_fallback_in = std::string("direct kernels unavailable: ") + e.what();
+            c->last_fallback_out = c->last_fallback_in;
+            g_log("Vulkan host backend: guides and output copied (%s)", e.what());
+        }
+        if (loaded) {
+            // Throws on GPU submission/fence timeout or device loss (do not swallow hung queue into copy fallback);
+            // returns non-empty only on pre-submit setup refusal or bit-mismatch.
             const std::string why = vk_check_direct(c);
             if (why.empty()) {
                 c->direct_ok = true;
@@ -1821,11 +1842,6 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
                 c->last_fallback_out = c->last_fallback_in;
                 g_log("Vulkan host backend: direct mode=%s rejected by self-test (%s); falling back to copy", direct_label.c_str(), why.c_str());
             }
-        } catch (const std::exception& e) {
-            if (c->aco) throw;
-            c->last_fallback_in = std::string("direct kernels unavailable: ") + e.what();
-            c->last_fallback_out = c->last_fallback_in;
-            g_log("Vulkan host backend: guides and output copied (%s)", e.what());
         }
     }
     for (uint32_t s = 0; s < 8; ++s) {
@@ -2386,6 +2402,7 @@ void vk_selftest(Ctx* c) {
         d.submit();
         for (int t = 0; t < 2; ++t) d.download(out[t], got[t].data(), 256 * 4);
     } catch (...) {
+        // Hosted Device::destroy() buries buffers under wait_own_fence when submit timed out.
         drop();
         throw;
     }
@@ -2479,20 +2496,13 @@ std::string vk_check_direct(Ctx* c) {
         bytes[i] = uint8_t(i);
     }
 
-    struct TempImg {
-        VkImage img = VK_NULL_HANDLE;
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
+    Image imgs[3]{};
+    auto destroy_temp = [&](Image& t) {
+        if (t.img || t.view || t.mem) d.destroy(t);
     };
-    TempImg imgs[3]{};
-    auto destroy_temp = [&](TempImg& t) {
-        if (t.view) vkDestroyImageView(d.vk(), t.view, nullptr);
-        if (t.img) vkDestroyImage(d.vk(), t.img, nullptr);
-        if (t.mem) vkFreeMemory(d.vk(), t.mem, nullptr);
-        t = {};
-    };
-    auto make_temp = [&](VkFormat fmt, VkImageUsageFlags usage) -> TempImg {
-        TempImg t;
+    auto make_temp = [&](VkFormat fmt, VkImageUsageFlags usage) -> Image {
+        Image t;
+        t.w = W, t.h = H;
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = fmt;
@@ -2530,14 +2540,24 @@ std::string vk_check_direct(Ctx* c) {
 
     Buffer src_h, src_b, out_h, out_b, rb_t;
     std::string why;
+    bool in_flight = false;
+    auto cleanup_all = [&] {
+        // Hosted Device::destroy() defers destruction into Grave under wait_own_fence when submit_own() timed out,
+        // and all_retired() keeps the context in g_retired until the fence completes or the VkDevice is destroyed.
+        for (auto& t : imgs) destroy_temp(t);
+        for (Buffer* b : {&src_h, &src_b, &out_h, &out_b, &rb_t})
+            if (b->addr) d.destroy(*b);
+    };
     try {
         src_h = d.create(W * H * 8);
         src_b = d.create(W * H * 4);
         out_h = d.create(W * H * 8);
         out_b = d.create(W * H * 4);
         rb_t = d.create(W * H * 8);
+        in_flight = true;
         d.upload(src_h, half.data(), W * H * 8);
         d.upload(src_b, bytes.data(), W * H * 4);
+        in_flight = false;
         imgs[0] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         imgs[1] = make_temp(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         imgs[2] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -2605,6 +2625,7 @@ std::string vk_check_direct(Ctx* c) {
         di.pImageMemoryBarriers = &b2;
         vkCmdPipelineBarrier2(cb, &di);
         vkCmdCopyImageToBuffer(cb, imgs[2].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_t.buf, 1, &bic);
+        in_flight = true;
         d.submit();
 
         std::vector<uint16_t> got_h(W * H * 4), got_t(W * H * 4);
@@ -2612,15 +2633,16 @@ std::string vk_check_direct(Ctx* c) {
         d.download(out_h, got_h.data(), W * H * 8);
         d.download(out_b, got_b.data(), W * H * 4);
         d.download(rb_t, got_t.data(), W * H * 8);
+        in_flight = false;
         if (got_h != half) why = "rgba16f texel read through Vulkan view differs from bits";
         else if (got_b != bytes) why = "rgba8 texel read through Vulkan view does not pack back to bytes";
         else if (got_t != half) why = "rgba16f store through Vulkan storage image view changed bits";
     } catch (const std::exception& e) {
+        cleanup_all();
+        if (in_flight) throw;
         why = e.what();
     }
-    for (auto& t : imgs) destroy_temp(t);
-    for (Buffer* b : {&src_h, &src_b, &out_h, &out_b, &rb_t})
-        if (b->addr) d.destroy(*b);
+    cleanup_all();
     return why;
 }
 
@@ -4104,7 +4126,7 @@ extern "C" int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out) {
     out->direct_out_downsample = c->last_direct_out_downsample ? 1u : 0u;
     if (c->use_d3d && c->dx) {
         out->self_vram_bytes = c->dx->bytes();
-        out->peak_self_vram_bytes = c->dx->bytes();
+        out->peak_self_vram_bytes = c->dx->peak_bytes();
         out->vinput_bytes = c->dinput.addr ? c->dinput.size : 0;
         out->voutput_bytes = c->doutput.addr ? c->doutput.size : 0;
     } else {

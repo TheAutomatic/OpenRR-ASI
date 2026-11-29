@@ -244,17 +244,95 @@ def prepare_worktree(
         stdin=subprocess.DEVNULL,
         check=True,
     )
-    wt_build = worktree_dir / "build"
-    wt_build.mkdir(parents=True, exist_ok=True)
-    for name in READONLY_BUILD_SYMLINKS:
-        src = main_repo / "build" / name
-        dst = wt_build / name
-        if src.exists() and not dst.exists():
-            dst.symlink_to(src)
-    # NEVER symlink build/mesa-comparison!
-    if (wt_build / "mesa-comparison").exists() or (wt_build / "mesa-comparison").is_symlink():
-        raise RuntimeError("SAFETY VIOLATION: worktree build/mesa-comparison must NEVER be symlinked")
+    try:
+        wt_build = worktree_dir / "build"
+        wt_build.mkdir(parents=True, exist_ok=True)
+        for name in READONLY_BUILD_SYMLINKS:
+            src = main_repo / "build" / name
+            dst = wt_build / name
+            if src.exists() and not dst.exists():
+                dst.symlink_to(src)
+        # NEVER symlink build/mesa-comparison!
+        if (wt_build / "mesa-comparison").exists() or (wt_build / "mesa-comparison").is_symlink():
+            raise RuntimeError("SAFETY VIOLATION: worktree build/mesa-comparison must NEVER be symlinked")
+    except Exception:
+        remove_worktree(worktree_dir, main_repo=main_repo)
+        raise
     return worktree_dir
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ar, br = a.resolve(), b.resolve()
+    return ar == br or ar in br.parents or br in ar.parents
+
+
+def sync_win_file(src: Path, dst: Path) -> Path:
+    """Copy src -> dst unless dst already exists with an identical SHA-256."""
+    if src.resolve() == dst.resolve():
+        return dst
+    src_hash = sha256_file(src)
+    if not dst.is_file() or sha256_file(dst) != src_hash:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return dst
+
+
+def _dir_content_signature(root: Path) -> str:
+    """Deterministic SHA-256 over all relative file paths and file hashes under root."""
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(sha256_file(p).encode("ascii"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
+def sync_win_stage(
+    src_asi: Path,
+    src_data: Path,
+    dst_root: Path,
+    protected: tuple[Path, ...] = (),
+) -> tuple[Path, Path]:
+    """Ensure dst_root holds an exact, up-to-date copy of (src_asi, src_data)."""
+    dst_asi = dst_root / "OptiScaler" / "plugins" / "openrr-amd.asi"
+    dst_data = dst_root / "openrr-amd"
+    sig_file = dst_root / ".stage_sig.json"
+
+    src_asi_r, src_data_r = src_asi.resolve(), src_data.resolve()
+    dst_root_r, dst_asi_r, dst_data_r = dst_root.resolve(), dst_asi.resolve(), dst_data.resolve()
+    want = {
+        "asi_sha256": sha256_file(src_asi),
+        "data_sig": _dir_content_signature(src_data),
+    }
+    # In-place reuse (e.g. --cand-stage points directly to <run_dir>/cand_stage): never delete source files.
+    if src_asi_r == dst_asi_r and src_data_r == dst_data_r:
+        sig_file.write_text(json.dumps(want, indent=2) + "\n", encoding="utf-8")
+        return dst_asi, dst_data
+    for p in (src_asi_r, src_data_r, *(q.resolve() for q in protected)):
+        if _paths_overlap(dst_root_r, p):
+            raise ValueError(f"Refusing to overwrite overlapping source/stage path: dst={dst_root_r} protected={p}")
+
+    if sig_file.is_file() and dst_asi.is_file() and dst_data.is_dir():
+        try:
+            got = json.loads(sig_file.read_text(encoding="utf-8"))
+            if (
+                got == want
+                and sha256_file(dst_asi) == want["asi_sha256"]
+                and _dir_content_signature(dst_data) == want["data_sig"]
+            ):
+                return dst_asi, dst_data
+        except Exception:
+            pass
+    if dst_root.exists():
+        shutil.rmtree(dst_root)
+    dst_asi.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_asi, dst_asi)
+    shutil.copytree(src_data, dst_data)
+    sig_file.write_text(json.dumps(want, indent=2) + "\n", encoding="utf-8")
+    return dst_asi, dst_data
 
 
 def remove_worktree(worktree_dir: Path, main_repo: Path = REPO_ROOT) -> None:

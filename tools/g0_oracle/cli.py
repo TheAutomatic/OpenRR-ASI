@@ -20,6 +20,8 @@ from .common import (
     REPO_ROOT,
     prepare_worktree,
     remove_worktree,
+    sync_win_file,
+    sync_win_stage,
 )
 from .layer1_static import run_layer1
 from .layer2_hard_gate import run_layer2
@@ -28,8 +30,10 @@ from .layer3_pareto import run_3x_abba, run_layer3
 
 def cmd_worktree_test(args: argparse.Namespace) -> int:
     wt = Path(args.worktree).resolve() if args.worktree else (Path("/tmp") / f"openrr-g0-wt-{datetime.now().strftime('%H%M%S')}")
+    created = False
     try:
         prepare_worktree(wt, ref=args.ref, main_repo=REPO_ROOT)
+        created = True
         rep = run_layer1(worktree_dir=wt, jobs=args.jobs, run_policy_tests=not args.skip_policy_tests)
         print(json.dumps({
             "passed": rep["passed"],
@@ -51,7 +55,7 @@ def cmd_worktree_test(args: argparse.Namespace) -> int:
             Path(args.report_out).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
         return 0 if rep["passed"] else 1
     finally:
-        if not args.keep_worktree and wt.exists():
+        if created and not args.keep_worktree and wt.exists():
             remove_worktree(wt, main_repo=REPO_ROOT)
 
 
@@ -183,18 +187,8 @@ def cmd_layer3(args: argparse.Namespace) -> int:
 def cmd_aa_noise(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    import shutil
-    local_bench = run_dir / "openrr_bench.exe"
-    if not local_bench.is_file():
-        shutil.copy2(ACCEPTED_BENCH, local_bench)
-    dst = run_dir / "base_stage"
-    asi_d = dst / "OptiScaler/plugins/openrr-amd.asi"
-    dat_d = dst / "openrr-amd"
-    if not asi_d.is_file():
-        asi_d.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ACCEPTED_ASI, asi_d)
-    if not dat_d.is_dir():
-        shutil.copytree(ACCEPTED_DATA, dat_d)
+    local_bench = sync_win_file(ACCEPTED_BENCH, run_dir / "openrr_bench.exe")
+    asi_d, dat_d = sync_win_stage(ACCEPTED_ASI, ACCEPTED_DATA, run_dir / "base_stage")
     rep = run_3x_abba(
         run_dir, f"aa_m{args.fast_mode}", local_bench,
         asi_d, dat_d, asi_d, dat_d,

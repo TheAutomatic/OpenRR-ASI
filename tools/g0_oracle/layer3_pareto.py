@@ -29,10 +29,10 @@ from .common import (
     ACCEPTED_DATA,
     DEFAULT_DLSSD_WIN,
     assert_no_rgp_or_rdts_active,
-    assert_zero_pixel_dumps,
-    clean_pixel_dumps,
     run_win_bat,
     sha256_file,
+    sync_win_file,
+    sync_win_stage,
     wsl_to_win,
 )
 
@@ -119,6 +119,12 @@ def _run_quiet_leg(
 ) -> dict[str, Any]:
     out_dir = run_dir / f"leg_{tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
+    preexisting_dumps = {
+        p.resolve()
+        for pat in ("*.bin", "*.rgba16f")
+        for p in out_dir.rglob(pat)
+        if p.is_file()
+    }
     bat = run_dir / f"run_leg_{tag}.bat"
     stdout_log = run_dir / "logs" / f"leg_{tag}_stdout.log"
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
@@ -158,8 +164,18 @@ def _run_quiet_leg(
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     if summary.get("candidate_compiler_route") != "ACO":
         raise RuntimeError(f"Leg {tag} did not run ACO: {summary.get('candidate_compiler_route')}")
-    clean_pixel_dumps(out_dir)
-    assert_zero_pixel_dumps(out_dir)
+    for pat in ("*.bin", "*.rgba16f"):
+        for p in out_dir.rglob(pat):
+            if p.is_file() and p.resolve() not in preexisting_dumps:
+                p.unlink()
+    leftover = [
+        str(p)
+        for pat in ("*.bin", "*.rgba16f")
+        for p in out_dir.rglob(pat)
+        if p.is_file() and p.resolve() not in preexisting_dumps
+    ]
+    if leftover:
+        raise RuntimeError(f"Leftover pixel dumps in {out_dir}: {leftover[:10]}")
 
     timing = extract_steady_gpu_ms(summary)
     return {
@@ -376,23 +392,9 @@ def run_layer3(
             raise RuntimeError(f"Refusing lx_only target lock: non-_lx .nrp changed: {new1_diffs[:5]}")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    local_bench = run_dir / "openrr_bench.exe"
-    if not local_bench.is_file():
-        shutil.copy2(bench_exe, local_bench)
-
-    def _stage(src_asi: Path, src_data: Path, name: str) -> tuple[Path, Path]:
-        dst = run_dir / name
-        asi_d = dst / "OptiScaler/plugins/openrr-amd.asi"
-        dat_d = dst / "openrr-amd"
-        if not asi_d.is_file():
-            asi_d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_asi, asi_d)
-        if not dat_d.is_dir():
-            shutil.copytree(src_data, dat_d)
-        return asi_d, dat_d
-
-    w_base_asi, w_base_data = _stage(base_asi, base_data, "base_stage")
-    w_cand_asi, w_cand_data = _stage(cand_asi, cand_data, "cand_stage")
+    local_bench = sync_win_file(bench_exe, run_dir / "openrr_bench.exe")
+    w_base_asi, w_base_data = sync_win_stage(base_asi, base_data, run_dir / "base_stage", protected=(cand_asi, cand_data))
+    w_cand_asi, w_cand_data = sync_win_stage(cand_asi, cand_data, run_dir / "cand_stage", protected=(base_asi, base_data))
 
     primary_mode = 1 if target_lock == "new1_primary" else 2
     primary = run_3x_abba(

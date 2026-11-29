@@ -1,13 +1,16 @@
 """CPU-only unit tests for tools/g0_oracle (anti-false-green, bit-flip, occupancy, ledger, target lock)."""
 from __future__ import annotations
 
+import argparse
 import array
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tools.g0_oracle.common import gfx12_theoretical_occupancy
+from tools.g0_oracle import cli as g0_cli
+from tools.g0_oracle.common import gfx12_theoretical_occupancy, sync_win_file, sync_win_stage
 from tools.g0_oracle.layer1_static import _extract_aco_common_args_from_build_asi, compare_manifests
 from tools.g0_oracle.layer2_hard_gate import evaluate_parity_summary, verify_bin_pair_0ulp
 from tools.g0_oracle.layer3_pareto import (
@@ -242,6 +245,223 @@ class G0OracleUnitTests(unittest.TestCase):
         self.assertEqual(resolve_resolution("4k_quality"), (2560, 1440, 3840, 2160, "4k_quality"))
         self.assertEqual(resolve_resolution("1080p_quality"), (1280, 720, 1920, 1080, "1080p_quality"))
         self.assertEqual(resolve_resolution(None, rw=1920, rh=1080, ow=3840, oh=2160), (1920, 1080, 3840, 2160, "1920x1080->3840x2160"))
+
+    def test_worktree_test_preserves_preexisting_directory_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            existing = Path(td) / "preexisting"
+            existing.mkdir()
+            sentinel = existing / "keep.txt"
+            sentinel.write_text("do not delete", encoding="utf-8")
+            args = argparse.Namespace(
+                worktree=str(existing),
+                ref="HEAD",
+                jobs=1,
+                skip_policy_tests=True,
+                keep_worktree=False,
+                report_out=None,
+            )
+            with mock.patch.object(g0_cli, "remove_worktree") as mock_rm:
+                with self.assertRaises(FileExistsError):
+                    g0_cli.cmd_worktree_test(args)
+                mock_rm.assert_not_called()
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not delete")
+
+    def test_sync_win_stage_and_file_refresh_stale_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run"
+
+            # Candidate v1
+            c1 = root / "cand_v1"
+            (c1 / "OptiScaler/plugins").mkdir(parents=True)
+            (c1 / "openrr-amd/shaders").mkdir(parents=True)
+            (c1 / "OptiScaler/plugins/openrr-amd.asi").write_bytes(b"ASI_V1")
+            (c1 / "openrr-amd/shaders/k.spv").write_bytes(b"SPV_V1")
+            (c1 / "openrr-amd/shaders/old_only.spv").write_bytes(b"OLD")
+
+            # Candidate v2 (different .asi + shader, old_only removed)
+            c2 = root / "cand_v2"
+            (c2 / "OptiScaler/plugins").mkdir(parents=True)
+            (c2 / "openrr-amd/shaders").mkdir(parents=True)
+            (c2 / "OptiScaler/plugins/openrr-amd.asi").write_bytes(b"ASI_V2")
+            (c2 / "openrr-amd/shaders/k.spv").write_bytes(b"SPV_V2")
+
+            dst_stage = run_dir / "cand_stage"
+            a1, d1 = sync_win_stage(c1 / "OptiScaler/plugins/openrr-amd.asi", c1 / "openrr-amd", dst_stage)
+            self.assertEqual(a1.read_bytes(), b"ASI_V1")
+            self.assertTrue((d1 / "shaders/old_only.spv").is_file())
+
+            # Re-run against the SAME run_dir with Candidate v2 -> must refresh completely
+            a2, d2 = sync_win_stage(c2 / "OptiScaler/plugins/openrr-amd.asi", c2 / "openrr-amd", dst_stage)
+            self.assertEqual(a2.read_bytes(), b"ASI_V2")
+            self.assertEqual((d2 / "shaders/k.spv").read_bytes(), b"SPV_V2")
+            self.assertFalse((d2 / "shaders/old_only.spv").exists())
+
+            # File sync also updates on content change
+            b1 = root / "bench_v1.exe"
+            b2 = root / "bench_v2.exe"
+            b1.write_bytes(b"BENCH_1")
+            b2.write_bytes(b"BENCH_2")
+            lb = sync_win_file(b1, run_dir / "openrr_bench.exe")
+            self.assertEqual(lb.read_bytes(), b"BENCH_1")
+            lb = sync_win_file(b2, run_dir / "openrr_bench.exe")
+            self.assertEqual(lb.read_bytes(), b"BENCH_2")
+
+    def test_sync_win_stage_preserves_in_place_and_rejects_overlap(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Legacy staged dir without .stage_sig.json passed as both source and dst_root
+            staged = root / "run" / "cand_stage"
+            asi = staged / "OptiScaler/plugins/openrr-amd.asi"
+            data = staged / "openrr-amd"
+            asi.parent.mkdir(parents=True)
+            (data / "shaders").mkdir(parents=True)
+            asi.write_bytes(b"LEGACY_ASI")
+            (data / "shaders/k.spv").write_bytes(b"LEGACY_SPV")
+
+            out_asi, out_data = sync_win_stage(asi, data, staged)
+            self.assertEqual(out_asi.read_bytes(), b"LEGACY_ASI")
+            self.assertEqual((out_data / "shaders/k.spv").read_bytes(), b"LEGACY_SPV")
+            self.assertTrue((staged / ".stage_sig.json").is_file())
+
+            # Partial overlap (src inside dst_root at non-canonical path) must refuse without deleting
+            nested_root = root / "nested_dst"
+            nested_asi = nested_root / "sub/openrr-amd.asi"
+            nested_data = nested_root / "sub/openrr-amd"
+            nested_asi.parent.mkdir(parents=True)
+            nested_data.mkdir(parents=True)
+            nested_asi.write_bytes(b"KEEP_ME")
+            (nested_data / "a.spv").write_bytes(b"KEEP_SPV")
+            with self.assertRaises(ValueError):
+                sync_win_stage(nested_asi, nested_data, nested_root)
+            self.assertEqual(nested_asi.read_bytes(), b"KEEP_ME")
+            self.assertEqual((nested_data / "a.spv").read_bytes(), b"KEEP_SPV")
+
+            # Syncing base_stage must also refuse to delete a protected cand_stage located at base_stage
+            other_asi = root / "other_base/OptiScaler/plugins/openrr-amd.asi"
+            other_data = root / "other_base/openrr-amd"
+            other_asi.parent.mkdir(parents=True)
+            other_data.mkdir(parents=True)
+            other_asi.write_bytes(b"OTHER_BASE")
+            with self.assertRaises(ValueError):
+                sync_win_stage(other_asi, other_data, staged, protected=(asi, data))
+            self.assertEqual(asi.read_bytes(), b"LEGACY_ASI")
+
+    def test_layer2_units_stage_reuse_and_scoped_pixel_dump_cleanup(self) -> None:
+        from unittest import mock
+
+        from tools.g0_oracle import layer2_hard_gate as l2
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run"
+            iso_stage = run_dir / "asi_units_iso" / "stage"
+            asi = iso_stage / "OptiScaler/plugins/openrr-amd.asi"
+            data = iso_stage / "openrr-amd"
+            asi.parent.mkdir(parents=True)
+            data.mkdir(parents=True)
+            asi.write_bytes(b"CAND_ASI")
+            (data / "model.bin").write_bytes(b"KEEP_MODEL_BIN")
+            units_exe = root / "test_asi_units.exe"
+            units_exe.write_bytes(b"EXE")
+
+            def fake_bat(bat: Path, img: str, log: Path, timeout_sec: int = 180):
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_text("ALL ASI UNIT TESTS PASSED\n", encoding="utf-8")
+                return 0, [1], 0.1
+
+            # In-place cand_stage at asi_units_iso/stage must not be deleted
+            with (
+                mock.patch.object(l2, "wsl_to_win", side_effect=str),
+                mock.patch.object(l2, "run_win_bat", side_effect=fake_bat),
+            ):
+                res = l2.run_asi_units_dual(run_dir, units_exe, iso_stage)
+            self.assertTrue(res["passed"])
+            self.assertEqual(asi.read_bytes(), b"CAND_ASI")
+            self.assertEqual((data / "model.bin").read_bytes(), b"KEEP_MODEL_BIN")
+
+            # Overlapping protected base_stage at asi_units_iso/stage must be refused before rmtree
+            other_stage = root / "other_stage"
+            other_stage.mkdir()
+            with self.assertRaises(ValueError):
+                l2.run_asi_units_dual(run_dir, units_exe, other_stage, protected=(asi, data))
+            self.assertEqual(asi.read_bytes(), b"CAND_ASI")
+
+            # run_layer2 final cleanup must clean parity_m1 dumps without touching run_dir or candidate .bin files
+            base_stage = root / "base_stage"
+            b_asi = base_stage / "OptiScaler/plugins/openrr-amd.asi"
+            b_data = base_stage / "openrr-amd"
+            b_asi.parent.mkdir(parents=True)
+            b_data.mkdir(parents=True)
+            b_asi.write_bytes(b"BASE_ASI")
+            bench_exe = root / "openrr_bench.exe"
+            bench_exe.write_bytes(b"BENCH")
+            ovfl_exe = root / "ovfl.exe"
+            ovfl_exe.write_bytes(b"OVFL")
+            (run_dir / "keep_user.bin").write_bytes(b"USER_BIN")
+            (run_dir / "parity_m1").mkdir(parents=True, exist_ok=True)
+            (run_dir / "parity_m1" / "baseline-steady-0.bin").write_bytes(b"DUMP")
+
+            with (
+                mock.patch.object(l2, "run_parity_check", return_value={"passed": True}),
+                mock.patch.object(l2, "run_asi_units_dual", return_value={"passed": True}),
+                mock.patch.object(l2, "run_ovfl_stress_7", return_value={"passed": True}),
+                mock.patch.object(l2, "run_vram_byte_check", return_value={"passed": True}),
+            ):
+                rep = l2.run_layer2(
+                    run_dir=run_dir,
+                    cand_stage=iso_stage,
+                    cand_asi=asi,
+                    cand_data=data,
+                    base_asi=b_asi,
+                    base_data=b_data,
+                    bench_exe=bench_exe,
+                    units_exe=units_exe,
+                    ovfl_exe=ovfl_exe,
+                    modes=(1,),
+                )
+            self.assertTrue(rep["passed"])
+            self.assertEqual((run_dir / "keep_user.bin").read_bytes(), b"USER_BIN")
+            self.assertEqual((data / "model.bin").read_bytes(), b"KEEP_MODEL_BIN")
+            self.assertFalse((run_dir / "parity_m1" / "baseline-steady-0.bin").exists())
+
+            # Layer 3 _run_quiet_leg must preserve preexisting .bin files while removing newly generated dumps
+            from tools.g0_oracle import layer3_pareto as l3
+
+            leg_dir = run_dir / "leg_r1_m1_leg00_A"
+            leg_dir.mkdir(parents=True, exist_ok=True)
+            (leg_dir / "model.bin").write_bytes(b"KEEP_L3_MODEL")
+
+            def fake_leg_bat(bat: Path, img: str, log: Path, timeout_sec: int = 180):
+                (leg_dir / "candidate-steady-0.bin").write_bytes(b"NEW_DUMP")
+                (leg_dir / "summary.json").write_text(
+                    json.dumps({
+                        "candidate_compiler_route": "ACO",
+                        "steady_median_ms": 6.6,
+                    }),
+                    encoding="utf-8",
+                )
+                return 0, [1], 0.1
+
+            with (
+                mock.patch.object(l3, "wsl_to_win", side_effect=str),
+                mock.patch.object(l3, "run_win_bat", side_effect=fake_leg_bat),
+            ):
+                leg_res = l3._run_quiet_leg(
+                    run_dir=run_dir,
+                    bench_exe=bench_exe,
+                    asi_path=asi,
+                    data_dir=data,
+                    tag="r1_m1_leg00_A",
+                    fast_mode=1,
+                    warmup=1,
+                    frames=3,
+                    dlssd_win="C:\\dlssd.dll",
+                )
+            self.assertEqual(leg_res["median_ms"], 6.6)
+            self.assertEqual((leg_dir / "model.bin").read_bytes(), b"KEEP_L3_MODEL")
+            self.assertFalse((leg_dir / "candidate-steady-0.bin").exists())
 
 
 if __name__ == "__main__":

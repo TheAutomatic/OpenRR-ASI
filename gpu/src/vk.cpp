@@ -916,22 +916,49 @@ static constexpr VkDeviceSize kStaging = 64ull << 20;
 // external synchronization, so their one-shot submits take turns
 static std::mutex g_queue_m;
 
-// a one-shot submit on the runtime's queue, waited for; a device that stops answering fails it instead of hanging
-static void submit_wait(VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
-                        const std::function<void()>& lock_fn = {},
-                        const std::function<void()>& unlock_fn = {}) {
+void Device::poll_own_fence() {
+    if (!own_fence_pending_) return;
+    if (!dev_ || !fence_ || vk_device_is_destroyed(dev_)) {
+        own_fence_pending_ = false;
+        return;
+    }
+    const VkResult r = vkGetFenceStatus(dev_, fence_);
+    if (r == VK_SUCCESS) {
+        own_fence_pending_ = false;
+        vkResetFences(dev_, 1, &fence_);
+    } else if (r == VK_ERROR_DEVICE_LOST) {
+        own_fence_pending_ = false;
+    }
+}
+
+void Device::ensure_own_cmd_idle() {
+    poll_own_fence();
+    if (own_fence_pending_)
+        throw std::runtime_error("previous one-shot Vulkan submission is still in flight");
+}
+
+// a one-shot submit on the runtime's queue, waited for; a device that stops answering fails it instead of hanging,
+// leaving own_fence_pending_ set so all_retired() / Grave hold in-flight resources until the fence signals.
+void Device::submit_own() {
+    ensure_own_cmd_idle();
     std::lock_guard l(g_queue_m);
     struct UnlockScope {
         const std::function<void()>& u;
         ~UnlockScope() { if (u) u(); }
-    } unlock{unlock_fn};
-    if (lock_fn) lock_fn();
+    } unlock{host_queue_unlock_};
+    if (host_queue_lock_) host_queue_lock_();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    check(vkQueueSubmit(q, 1, &si, fence), "vkQueueSubmit");
-    const VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
-    if (r == VK_SUCCESS) vkResetFences(dev, 1, &fence);
+    si.pCommandBuffers = &cmd_;
+    check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    own_fence_pending_ = true;
+    const VkResult r = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    if (r == VK_SUCCESS) {
+        own_fence_pending_ = false;
+        vkResetFences(dev_, 1, &fence_);
+    } else if (r == VK_ERROR_DEVICE_LOST) {
+        own_fence_pending_ = false;
+    }
     check(r, "vkWaitForFences");
 }
 
@@ -944,6 +971,7 @@ Device::~Device() {
     // hosted: the host's device is idle by now (the runtime's Destroy contract); everything goes at once
     const bool hosted = std::exchange(hosted_, false);
     if (!hosted) vkDeviceWaitIdle(dev_);
+    own_fence_pending_ = false;
     sweep(true);
     destroy(staging_);
     if (qpool_) vkDestroyQueryPool(dev_, qpool_, nullptr);
@@ -1263,6 +1291,7 @@ bool Device::adopt(const HostDevice& h, std::string& err) {
 
 void Device::bury(const Grave& g) {
     Grave item = g;
+    item.wait_own_fence = own_fence_pending_;
     for (const auto& q : active_queries_) item.wait_serials.push_back(q.serial);
     if (current_serial_) item.wait_serials.push_back(current_serial_);
     grave_.push_back(std::move(item));
@@ -1271,6 +1300,7 @@ void Device::bury(const Grave& g) {
 
 void Device::sweep(bool all) {
     if (!all && dev_) {
+        poll_own_fence();
         const bool dev_gone = vk_device_is_destroyed(dev_);
         std::erase_if(active_queries_, [&](QueryProof& q) {
             if (q.serial == current_serial_) return false;
@@ -1310,7 +1340,7 @@ void Device::sweep(bool all) {
                 if (s == current_serial_) return false;
                 return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& q) { return q.serial == s; });
             });
-            if (!g.wait_serials.empty()) {
+            if (!g.wait_serials.empty() || (g.wait_own_fence && own_fence_pending_)) {
                 if (&grave_[keep] != &g) grave_[keep] = std::move(g);
                 ++keep;
                 continue;
@@ -1340,7 +1370,7 @@ bool Device::pool_retired(VkQueryPool q) {
 
 bool Device::all_retired() {
     sweep(false);
-    return grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
+    return !own_fence_pending_ && grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
 }
 
 bool Device::vram(uint64_t& used, uint64_t& budget) const {
@@ -1400,7 +1430,7 @@ Buffer Device::create_host_coherent(VkDeviceSize size, void** map) {
 
 void Device::destroy(Buffer& b) {
     if (b.mem) bytes_ -= std::min(bytes_, uint64_t(b.size));
-    if (hosted_ && (b.buf || b.mem)) {
+    if ((hosted_ || own_fence_pending_) && (b.buf || b.mem)) {
         Grave g;
         g.buf = b.buf, g.mem = b.mem;
         bury(g);
@@ -1416,6 +1446,7 @@ void Device::destroy(Buffer& b) {
 }
 
 void Device::one_shot_copy(VkBuffer src, VkBuffer dst, VkDeviceSize so, VkDeviceSize dof, VkDeviceSize size) {
+    ensure_own_cmd_idle();
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1423,7 +1454,7 @@ void Device::one_shot_copy(VkBuffer src, VkBuffer dst, VkDeviceSize so, VkDevice
     VkBufferCopy c{so, dof, size};
     vkCmdCopyBuffer(cmd_, src, dst, 1, &c);
     vkEndCommandBuffer(cmd_);
-    submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+    submit_own();
 }
 
 void Device::upload(const Buffer& b, const void* src, VkDeviceSize size, VkDeviceSize off) {
@@ -1458,6 +1489,7 @@ void Device::download(const Buffer& b, void* dst, VkDeviceSize size, VkDeviceSiz
 
 void Device::begin_batch() {
     if (batch_ || current_serial_ != 0 || (own_cmd_ != VK_NULL_HANDLE && cmd_ != own_cmd_)) return;
+    ensure_own_cmd_idle();
     batch_ = true;
     batch_dirty_ = false;
     vkResetCommandBuffer(cmd_, 0);
@@ -1469,7 +1501,7 @@ void Device::end_batch() {
     if (!batch_) return;
     batch_ = false;
     vkEndCommandBuffer(cmd_);
-    if (batch_dirty_) submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+    if (batch_dirty_) submit_own();
     batch_dirty_ = false;
 }
 
@@ -1484,12 +1516,13 @@ void Device::fill(const Buffer& b, uint32_t value) {
         batch_dirty_ = true;
         return;
     }
+    ensure_own_cmd_idle();
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(cmd_, &bi);
     vkCmdFillBuffer(cmd_, b.buf, 0, VK_WHOLE_SIZE, value);
     vkEndCommandBuffer(cmd_);
-    submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+    submit_own();
 }
 
 void Device::set_compiler(bool aco, bool strict, const std::string& cache_dir, const std::string& shader_dir) {
@@ -1704,7 +1737,7 @@ std::string Device::stats(const Kernel& k) {
 }
 
 void Device::destroy(Kernel& k) {
-    if (hosted_ && (k.pipe || k.module)) {
+    if ((hosted_ || own_fence_pending_) && (k.pipe || k.module)) {
         Grave g;
         g.pipe = k.pipe, g.module = k.module;
         bury(g);
@@ -1729,46 +1762,52 @@ Image Device::create_image(uint32_t w, uint32_t h, VkFormat fmt, const Buffer& s
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    check(vkCreateImage(dev_, &ici, nullptr, &im.img), "vkCreateImage");
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(dev_, im.img, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    check(vkAllocateMemory(dev_, &mai, nullptr, &im.mem), "vkAllocateMemory");
-    vkBindImageMemory(dev_, im.img, im.mem, 0);
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = im.img;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = fmt;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView");
+    try {
+        check(vkCreateImage(dev_, &ici, nullptr, &im.img), "vkCreateImage");
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev_, im.img, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        check(vkAllocateMemory(dev_, &mai, nullptr, &im.mem), "vkAllocateMemory");
+        vkBindImageMemory(dev_, im.img, im.mem, 0);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = im.img;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView");
 
-    vkResetCommandBuffer(cmd_, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    vkBeginCommandBuffer(cmd_, &bi);
-    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.image = im.img;
-    ib.subresourceRange = vci.subresourceRange;
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.imageMemoryBarrierCount = 1;
-    di.pImageMemoryBarriers = &ib;
-    vkCmdPipelineBarrier2(cmd_, &di);
-    VkBufferImageCopy c{};
-    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    c.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(cmd_, src.buf, im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    vkCmdPipelineBarrier2(cmd_, &di);
-    vkEndCommandBuffer(cmd_);
-    submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+        ensure_own_cmd_idle();
+        vkResetCommandBuffer(cmd_, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd_, &bi);
+        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = im.img;
+        ib.subresourceRange = vci.subresourceRange;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &ib;
+        vkCmdPipelineBarrier2(cmd_, &di);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cmd_, src.buf, im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier2(cmd_, &di);
+        vkEndCommandBuffer(cmd_);
+        submit_own();
+    } catch (...) {
+        destroy(im);
+        throw;
+    }
     return im;
 }
 
@@ -1812,29 +1851,35 @@ Image Device::alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt,
         return {};
     }
     im.w = w, im.h = h;
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = im.img;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = fmt;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView");
-    vkResetCommandBuffer(cmd_, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    vkBeginCommandBuffer(cmd_, &bi);
-    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
-    ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.image = im.img;
-    ib.subresourceRange = vci.subresourceRange;
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.imageMemoryBarrierCount = 1;
-    di.pImageMemoryBarriers = &ib;
-    vkCmdPipelineBarrier2(cmd_, &di);
-    vkEndCommandBuffer(cmd_);
-    submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+    try {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = im.img;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView");
+        ensure_own_cmd_idle();
+        vkResetCommandBuffer(cmd_, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd_, &bi);
+        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = im.img;
+        ib.subresourceRange = vci.subresourceRange;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &ib;
+        vkCmdPipelineBarrier2(cmd_, &di);
+        vkEndCommandBuffer(cmd_);
+        submit_own();
+    } catch (...) {
+        destroy(im);
+        throw;
+    }
     return im;
 }
 
@@ -1843,7 +1888,7 @@ void Device::destroy(Image& i) {
         for (auto& sl : slots_)
             if (sl.imageView == i.view) sl = {};
     }
-    if (hosted_ && (i.img || i.view || i.mem)) {
+    if ((hosted_ || own_fence_pending_) && (i.img || i.view || i.mem)) {
         Grave g;
         g.img = i.img, g.view = i.view, g.mem = i.mem;
         bury(g);
@@ -1880,7 +1925,7 @@ bool Device::combined_descriptor(const Image& im, VkSampler s, uint8_t out[48]) 
 void Device::destroy(VkSampler s) {
     if (!s) return;
     if (tex_smp_ == s) tex_smp_ = VK_NULL_HANDLE;
-    if (hosted_) {
+    if (hosted_ || own_fence_pending_) {
         Grave g;
         g.sampler = s;
         bury(g);
@@ -2076,6 +2121,7 @@ bool Device::calibrate(uint64_t& gpu, uint64_t& qpc) const {
 }
 
 void Device::begin() {
+    ensure_own_cmd_idle();
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2225,7 +2271,7 @@ void Device::barrier_wide() {
 std::vector<double> Device::submit() {
     barrier_wide();
     vkEndCommandBuffer(cmd_);
-    submit_wait(dev_, queue_, cmd_, fence_, host_queue_lock_, host_queue_unlock_);
+    submit_own();
     std::vector<double> ms;
     if (nquery_) {
         std::vector<uint64_t> ts(nquery_);

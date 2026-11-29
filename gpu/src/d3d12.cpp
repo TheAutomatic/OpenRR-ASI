@@ -687,6 +687,7 @@ Buffer D3dDevice::create(VkDeviceSize size) {
     b.addr = r->GetGPUVirtualAddress();
     b.size = size;
     bytes_ += size;
+    if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
     if (dispatch_probe_) probe_buffers_[b.addr] = b;
     return b;
 }
@@ -699,6 +700,7 @@ Buffer D3dDevice::create_unzeroed(VkDeviceSize size) {
     b.addr = r->GetGPUVirtualAddress();
     b.size = size;
     bytes_ += size;
+    if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
     if (dispatch_probe_) probe_buffers_[b.addr] = b;
     return b;
 }
@@ -1149,14 +1151,23 @@ void D3dDevice::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
 // The address is read back from where init_sampler found it.
 static bool linear_descriptor(Device& d, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp, uint8_t out[48], uint64_t& at) {
     Buffer b = d.create(VkDeviceSize(w) * h * bpp + 65536);
-    Image im = d.alias_image(b, w, h, fmt, bpp);
-    VkSampler s = d.sampler(true, true);
-    const bool ok = im.img && d.combined_descriptor(im, s, out);
+    Image im;
+    VkSampler s = VK_NULL_HANDLE;
+    struct Cleanup {
+        Device& d;
+        Buffer& b;
+        Image& im;
+        VkSampler& s;
+        ~Cleanup() {
+            d.destroy(s);
+            d.destroy(im);
+            d.destroy(b);
+        }
+    } cleanup{d, b, im, s};
+    im = d.alias_image(b, w, h, fmt, bpp);
+    s = d.sampler(true, true);
     at = b.addr;
-    d.destroy(s);
-    d.destroy(im);
-    d.destroy(b);
-    return ok;
+    return im.img && d.combined_descriptor(im, s, out);
 }
 
 static void put_address(uint8_t* srd, uint64_t a) {

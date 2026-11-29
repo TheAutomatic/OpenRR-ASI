@@ -68,6 +68,7 @@ public:
     bool init(ID3D12Device* dev, Device* compiler, const std::wstring& cache_dir, std::string& err);
     ID3D12Device* d3d() const { return dev_; }
     uint64_t bytes() const { return bytes_; }
+    uint64_t peak_bytes() const { return peak_bytes_; }
     bool vram(uint64_t& used, uint64_t& budget) const;
     uint64_t timestamp_frequency() const { return ts_freq_; }
     // ELFs taken from the cache / built since init
@@ -228,6 +229,7 @@ private:
     std::vector<Grave> grave_;
     uint64_t binds_ = 0;
     uint64_t bytes_ = 0;
+    uint64_t peak_bytes_ = 0;
     bool slot_retired(SlotState& s, uint32_t idx);
     bool overflow_retired(OverflowUpload& o);
     bool serial_retired(uint64_t serial);

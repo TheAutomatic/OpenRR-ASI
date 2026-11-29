@@ -232,9 +232,10 @@ private:
         uint64_t serial = 0;
         PoolSet ps{};
     };
-    // hosted: destroyed only after all in-flight query proofs at bury time complete on the GPU
+    // hosted: destroyed only after all in-flight query proofs (and any pending one-shot own fence) complete on the GPU
     struct Grave {
         std::vector<uint64_t> wait_serials;
+        bool wait_own_fence = false;
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkImage img = VK_NULL_HANDLE;
@@ -250,6 +251,9 @@ private:
     PoolSet alloc_vset();
     void bury(const Grave& g);
     void sweep(bool all);
+    void poll_own_fence();
+    void ensure_own_cmd_idle();
+    void submit_own();
     void one_shot_copy(VkBuffer src, VkBuffer dst, VkDeviceSize src_off, VkDeviceSize dst_off, VkDeviceSize size);
     uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want);
     Buffer create_ex(VkDeviceSize size, VkMemoryPropertyFlags props, void** map);
@@ -288,6 +292,7 @@ private:
     bool hosted_ = false;
     bool host_query_reset_ = false;
     bool compute_full_subgroups_ = false;
+    bool own_fence_pending_ = false;
     std::vector<uint32_t> families_;          // hosted: the buffers' and images' concurrent queue families
     std::vector<QueryProof> active_queries_;
     std::vector<Grave> grave_;

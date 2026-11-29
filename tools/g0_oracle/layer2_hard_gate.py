@@ -33,11 +33,14 @@ from .common import (
     ACCEPTED_UNITS,
     DEFAULT_DLSSD_WIN,
     REPO_ROOT,
+    _paths_overlap,
     assert_zero_pixel_dumps,
     clean_pixel_dumps,
     parse_compiler_lines,
     run_win_bat,
     sha256_file,
+    sync_win_file,
+    sync_win_stage,
     wsl_to_win,
 )
 
@@ -343,16 +346,25 @@ def run_parity_check(
     return res
 
 
-def run_asi_units_dual(run_dir: Path, units_exe: Path, stage_dir: Path) -> dict[str, Any]:
+def run_asi_units_dual(
+    run_dir: Path,
+    units_exe: Path,
+    stage_dir: Path,
+    protected: tuple[Path, ...] = (),
+) -> dict[str, Any]:
     """Run test_asi_units.exe twice in an isolated Windows dir: (1) OPENRR_ACO_PROBE=1, (2) Full."""
     iso_dir = run_dir / "asi_units_iso"
     iso_dir.mkdir(parents=True, exist_ok=True)
-    iso_exe = iso_dir / "test_asi_units.exe"
-    shutil.copy2(units_exe, iso_exe)
+    iso_exe = sync_win_file(units_exe, iso_dir / "test_asi_units.exe")
     iso_stage = iso_dir / "stage"
-    if iso_stage.exists():
-        shutil.rmtree(iso_stage)
-    shutil.copytree(stage_dir, iso_stage)
+    stage_r, iso_stage_r = stage_dir.resolve(), iso_stage.resolve()
+    if stage_r != iso_stage_r:
+        for p in (stage_r, *(q.resolve() for q in protected)):
+            if _paths_overlap(iso_stage_r, p):
+                raise ValueError(f"Refusing to overwrite overlapping stage path: dst={iso_stage_r} protected={p}")
+        if iso_stage.exists():
+            shutil.rmtree(iso_stage)
+        shutil.copytree(stage_dir, iso_stage)
 
     results: dict[str, Any] = {}
     for label, probe_val in (("probe", "1"), ("full", "")):
@@ -554,22 +566,15 @@ def run_layer2(
     # Stage local copies of baseline & candidate into Windows run_dir if paths are in WSL ext4
     local_base_stage = run_dir / "base_stage"
     local_cand_stage = run_dir / "cand_stage"
-    local_bench = run_dir / "openrr_bench.exe"
-    if not local_bench.is_file():
-        shutil.copy2(bench_exe, local_bench)
-
-    def _ensure_win_stage(src_asi: Path, src_data: Path, dst_root: Path) -> tuple[Path, Path]:
-        dst_asi = dst_root / "OptiScaler" / "plugins" / "openrr-amd.asi"
-        dst_data = dst_root / "openrr-amd"
-        if not dst_asi.is_file():
-            dst_asi.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_asi, dst_asi)
-        if not dst_data.is_dir():
-            shutil.copytree(src_data, dst_data)
-        return dst_asi, dst_data
-
-    w_base_asi, w_base_data = _ensure_win_stage(base_asi, base_data, local_base_stage)
-    w_cand_asi, w_cand_data = _ensure_win_stage(cand_asi, cand_data, local_cand_stage)
+    parity_dirs = [run_dir / f"parity_m{fm}" for fm in modes]
+    for pdir in parity_dirs:
+        pdir_r = pdir.resolve()
+        for p in (base_asi, base_data, cand_asi, cand_data):
+            if _paths_overlap(pdir_r, p.resolve()):
+                raise ValueError(f"Refusing to use overlapping parity output path: dst={pdir_r} protected={p.resolve()}")
+    local_bench = sync_win_file(bench_exe, run_dir / "openrr_bench.exe")
+    w_base_asi, w_base_data = sync_win_stage(base_asi, base_data, local_base_stage, protected=(cand_asi, cand_data))
+    w_cand_asi, w_cand_data = sync_win_stage(cand_asi, cand_data, local_cand_stage, protected=(base_asi, base_data))
 
     parity_results: dict[str, Any] = {}
     for fm in modes:
@@ -587,16 +592,17 @@ def run_layer2(
             keep_one_pair_for_selftest=(include_bitflip_selftest and fm == modes[0]),
         )
 
-    units_res = run_asi_units_dual(run_dir, units_exe, cand_stage)
+    units_res = run_asi_units_dual(run_dir, units_exe, cand_stage, protected=(base_asi, base_data))
     ovfl_res = run_ovfl_stress_7(run_dir, ovfl_exe, w_base_asi, w_base_data, w_cand_asi, w_cand_data, dlssd_win)
     vram_res = run_vram_byte_check(
         run_dir, w_base_asi, w_base_data, w_cand_asi, w_cand_data,
         fast_mode=1, max_delta_bytes=max_vram_delta_bytes, dlssd_win=dlssd_win,
     )
 
-    # Final zero pixel dump check across entire run_dir
-    clean_pixel_dumps(run_dir)
-    assert_zero_pixel_dumps(run_dir)
+    # Final zero pixel dump check scoped strictly to parity output dirs (never sweep unrelated user/candidate .bin files)
+    for pdir in parity_dirs:
+        clean_pixel_dumps(pdir)
+        assert_zero_pixel_dumps(pdir)
 
     all_parity_ok = all(r["passed"] for r in parity_results.values())
     bitflip_ok = True
