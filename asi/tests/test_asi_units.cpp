@@ -14,6 +14,7 @@
 #include "rr_pe_vkdevice.hpp"
 #include "rr_pe_vkreset.hpp"
 #include "rr_radv_spirv.hpp"
+#include "rr_pipeline_binary.hpp"
 #include "opennr_rr_api.h"
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
@@ -802,12 +803,30 @@ static int test_d3d12_gpu_and_engine() {
                     if (std::memcmp(got, tiled.data(), tiled.size() * 2) != 0) { std::fprintf(stderr, "FAIL: %s out fp16 + tiles prefix changed\n", out_name.c_str()); return 1; }
                     for (size_t i = 0; i < s.b.out.size(); ++i)
                         if (got[off + i] != onr::e4m3_rne(s.b.out[i]) && !((got[off + i] & 0x7f) == 0 && (onr::e4m3_rne(s.b.out[i]) & 0x7f) == 0)) { std::fprintf(stderr, "FAIL: %s out e4m3 tail at off=%llu byte %zu\n", out_name.c_str(), (unsigned long long)off, i); return 1; }
+                    // Stage 1: head-major 16x16 tiled e4m3 copy at 5 * C * X bytes
+                    const size_t til_off = off + s.b.out.size();
+                    if (out_buf.size < til_off + s.b.out.size()) { std::fprintf(stderr, "FAIL: %s out buffer %llu < tiled e4m3 tail %llu\n", out_name.c_str(), (unsigned long long)out_buf.size, (unsigned long long)(til_off + s.b.out.size())); return 1; }
+                    const size_t NT = size_t(s.b.C) / 16;
+                    for (size_t r = 0; r < size_t(s.b.C); ++r) {
+                        const size_t row_tile = r >> 4, lr = r & 15;
+                        for (size_t k = 0; k < size_t(s.b.X); ++k) {
+                            const size_t hd = k >> 5, hl = (k >> 4) & 1, lk = k & 15;
+                            const size_t tile_idx = (hd * NT + row_tile) * 2 + hl;
+                            const uint8_t want = onr::e4m3_rne(s.b.out[r * size_t(s.b.X) + k]);
+                            const uint8_t have = got[til_off + tile_idx * 256 + lr * 16 + lk];
+                            if (have != want && !((have & 0x7f) == 0 && (want & 0x7f) == 0)) {
+                                std::fprintf(stderr, "FAIL: %s out tiled e4m3 mismatch at r=%zu k=%zu\n", out_name.c_str(), r, k);
+                                return 1;
+                            }
+                        }
+                    }
                     ++out_checked;
                 }
                 if (out_checked < 16) { std::fprintf(stderr, "FAIL: out tail check covered %u stages, expected all 16\n", out_checked); return 1; }
                 std::printf("[PASS] WP-D5 out e4m3 tails (%u stages @4*C*X, fp16 + tiles prefix byte-identical)\n", out_checked);
             }
             eng.set_fast(true);
+            eng.set_fp8_ok(vk.info().fp8_coopmat);
             eng.set_lite(&k_lite);
             eng.set_lite_on(true);
 
@@ -1215,10 +1234,11 @@ static int test_d3d12_gpu_and_engine() {
                     // Arena lifetime regression: repeat the same sequence, including
                     // wide attributes, and compare output bit-for-bit across fresh engines.
                     {
-                        auto run = [&](std::vector<std::vector<uint16_t>>& frames) {
+                        auto run = [&](std::vector<std::vector<uint16_t>>& frames, size_t& wide_sz) {
                             onr::Engine arena;
                             arena.init(d3d, k_fast, w);
                             arena.set_fast(true);
+                            arena.set_fp8_ok(vk.info().fp8_coopmat);
                             arena.set_lite(&k_lite);
                             arena.set_lite_on(true);
                             arena.resize(r_sz, o_sz);
@@ -1234,19 +1254,65 @@ static int test_d3d12_gpu_and_engine() {
                                 frames[f].resize(size_t(o_sz.x) * o_sz.y * 4);
                                 d3d.download(p_out, frames[f].data(), frames[f].size() * 2);
                             }
+                            wide_sz = onr::EngineTestAccess::attr_wide_size(arena);
                             ef.depth_of_field = 0;
                             arena.destroy();
                         };
                         std::vector<std::vector<uint16_t>> a, b;
-                        run(a); run(b);
+                        size_t wide_a = ~size_t(0), wide_b = ~size_t(0);
+                        run(a, wide_a); run(b, wide_b);
                         size_t bad = 0;
                         for (const auto& frame : a)
                             for (uint16_t value : frame) bad += ((value & 0x7c00u) == 0x7c00u);
-                        if (a != b || bad) {
-                            std::fprintf(stderr, "FAIL: arena/wide sequence at %s (repeat=%d, nonfinite=%zu)\n", label, int(a == b), bad);
+                        const bool wide_zero_ok = !vk.info().fp8_coopmat || (wide_a == 0 && wide_b == 0);
+                        if (a != b || bad || !wide_zero_ok) {
+                            std::fprintf(stderr, "FAIL: arena/wide sequence at %s (repeat=%d, nonfinite=%zu, wide=%zu/%zu)\n",
+                                         label, int(a == b), bad, wide_a, wide_b);
                             k2_failed = true;
                         } else {
-                            std::printf("[PASS] arena/wide sequence %s: 20 frames, exact repeat, finite output\n", label);
+                            std::printf("[PASS] arena/wide sequence %s: 20 frames, exact repeat, finite output, attr_wide_size=%zu\n",
+                                        label, wide_a);
+                        }
+                    }
+
+                    // WP-E1a paired enc0_attr/enc0_stage fallback regression: partial lk_ (missing either attr or stage)
+                    // must pair-fall-back both kernels to K (using attr_wide_ when wide) with 0-ULP parity vs K.
+                    {
+                        auto run_with_lk = [&](onr::Kernels* lk, std::vector<uint16_t>& out, size_t& wide_sz) {
+                            onr::Engine pe;
+                            pe.init(d3d, k_fast, w);
+                            pe.set_fast(true);
+                            pe.set_fp8_ok(vk.info().fp8_coopmat);
+                            if (lk) pe.set_lite(lk);
+                            pe.set_lite_on(lk != nullptr);
+                            pe.resize(r_sz, o_sz);
+                            ef.reset = true;
+                            ef.depth_of_field = p_dep.addr;
+                            d3d.begin_own();
+                            pe.record(ef, pg, p_out.addr);
+                            d3d.submit_own();
+                            out.resize(size_t(o_sz.x) * o_sz.y * 4);
+                            d3d.download(p_out, out.data(), out.size() * 2);
+                            wide_sz = onr::EngineTestAccess::attr_wide_size(pe);
+                            ef.depth_of_field = 0;
+                            pe.destroy();
+                        };
+                        onr::Kernels k_only_attr, k_only_stage;
+                        k_only_attr.load_lite(d3d, spv_dir, {"enc0_attr_f", "enc0_attr_f_w", "d3d_enc0_attr_f", "d3d_enc0_attr_f_w"});
+                        k_only_stage.load_lite(d3d, spv_dir, {"enc0_stage_32_64_f", "enc0_stage_32_64_f_w"});
+                        std::vector<uint16_t> out_ref, out_pa, out_ps;
+                        size_t wsz_ref = 0, wsz_pa = 0, wsz_ps = 0;
+                        run_with_lk(nullptr, out_ref, wsz_ref);
+                        run_with_lk(&k_only_attr, out_pa, wsz_pa);
+                        run_with_lk(&k_only_stage, out_ps, wsz_ps);
+                        k_only_attr.unload(d3d);
+                        k_only_stage.unload(d3d);
+                        if (out_pa != out_ref || out_ps != out_ref || wsz_pa == 0 || wsz_ps == 0 || wsz_pa != wsz_ref || wsz_ps != wsz_ref) {
+                            std::fprintf(stderr, "FAIL: WP-E1a partial lk_ paired fallback at %s (pa=%d ps=%d wsz=%zu/%zu vs ref=%zu)\n",
+                                         label, int(out_pa == out_ref), int(out_ps == out_ref), wsz_pa, wsz_ps, wsz_ref);
+                            k2_failed = true;
+                        } else {
+                            std::printf("[PASS] WP-E1a partial lk_ paired fallback %s: 0-ULP vs K, attr_wide_size=%zu\n", label, wsz_pa);
                         }
                     }
 
@@ -1331,7 +1397,7 @@ static int test_d3d12_gpu_and_engine() {
                     return u32_to_f32(s | ((e + 112u) << 23) | (m << 13));
                 };
 
-                // Manifest precision pin: all 4 downsample*_lt kernels must stay on 'global' while 37 _lt/_lx kernels use 'native'.
+                // Manifest precision pin: all 4 downsample*_lt kernels must stay on 'global' while 43 _lt/_lx kernels use 'native'.
                 {
                     const char* aco_env = std::getenv("ONR_ACO_DIR");
                     const std::filesystem::path aco_dir = (aco_env && *aco_env)
@@ -1345,8 +1411,16 @@ static int test_d3d12_gpu_and_engine() {
                     } else {
                         const std::string mf_txt((std::istreambuf_iterator<char>(mf_in)), std::istreambuf_iterator<char>());
                         auto prec_of = [&](const std::string& stem) -> std::string {
-                            const std::string needle = "\"spv\": \"" + stem + ".spv\"";
-                            size_t pos = mf_txt.find(needle);
+                            size_t pos = std::string::npos;
+                            const auto spv_path = std::filesystem::path(spv_dir_str) / (stem + ".spv");
+                            if (std::filesystem::exists(spv_path)) {
+                                const auto spv_b = onr::pal::load(spv_path.string());
+                                char hbuf[32]{};
+                                std::snprintf(hbuf, sizeof hbuf, "%016llx",
+                                              static_cast<unsigned long long>(onr::pal::hash(spv_b.data(), spv_b.size())));
+                                pos = mf_txt.find("\"" + std::string(hbuf) + "\": {");
+                            }
+                            if (pos == std::string::npos) pos = mf_txt.find("\"spv\": \"" + stem + ".spv\"");
                             if (pos == std::string::npos) return "";
                             size_t end = mf_txt.find("\n    }", pos);
                             size_t pp = mf_txt.find("\"precision\": \"", pos);
@@ -1363,8 +1437,10 @@ static int test_d3d12_gpu_and_engine() {
                             }
                         }
                         const char* native_stems[] = {
-                            "post_f_lt", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_w_lt", "enc0_attr_f_lt", "enc0_attr_f_w_lt",
-                            "post_dlt_f_lt", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
+                            "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx",
+                            "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx",
+                            "enc0_attr_f_w_lt", "enc0_attr_f_w_lx", "post_dlt_f_lt", "post_dlt_f_lx",
+                            "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
                             "enc0_stage_32_64_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx",
                             "dec_up_32_64_64_f_lt", "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt",
                             "dec_up_64_64_96_f_lt", "dec_dfn_64_64_f_lt", "enc_stage_96_128_128_f_lt",
@@ -1684,11 +1760,77 @@ static int test_d3d12_gpu_and_engine() {
                         k2_failed = true;
                     }
                 }
+                // Sub-test C3 (WP-C1 infra): Capability-driven pooled_history2 skip (per selected enc0_attr kernel object).
+                // Verifies: (1) default shipped _lt and _lx enc0_attr (narrow/wide/D3D, LT_ATTR_NODS2 off for 0-drift M4a)
+                //     have no_ds2=false and run pooled_history2;
+                // (2) when the selected enc0_attr kernel object has no_ds2=true (narrow-only or narrow+wide), Engine skips
+                //     pooled_history2 strictly for that variant and keeps running it for variants without no_ds2;
+                // (3) _lt-backfilled enc0_attr inside an _lx set (e.g. post_f_lx + enc0_attr_f_lt) MUST still run pooled_history2.
+                {
+                    onr::Kernels k_d3d_lt, k_d3d_lx, k_lx_bf;
+                    k_d3d_lt.load_lite(d3d, spv_dir, {"d3d_enc0_attr_f", "d3d_enc0_attr_f_w"}, "_lt");
+                    k_d3d_lx.load_lite(d3d, spv_dir, {"d3d_enc0_attr_f", "d3d_enc0_attr_f_w"}, "_lx");
+                    if (k_lite["enc0_attr_f"].no_ds2 || k_lite["enc0_attr_f_w"].no_ds2 ||
+                        k_d3d_lt["d3d_enc0_attr_f"].no_ds2 || k_d3d_lt["d3d_enc0_attr_f_w"].no_ds2 ||
+                        k_lx["enc0_attr_f"].no_ds2 || k_lx["enc0_attr_f_w"].no_ds2 ||
+                        k_d3d_lx["d3d_enc0_attr_f"].no_ds2 || k_d3d_lx["d3d_enc0_attr_f_w"].no_ds2) {
+                        std::fprintf(stderr, "FAIL: WP-C1 default _lt/_lx enc0_attr unexpectedly flagged no_ds2=true\n");
+                        k2_failed = true;
+                    }
+                    // Build an _lx set that keeps post_f_lx / enc0_stage_32_64_f_lx but backfills enc0_attr from _lt.
+                    k_lx_bf.load_lite(d3d, spv_dir, {"post_f", "post_dlt_f", "enc0_stage_32_64_f", "enc0_stage_32_64_f_w",
+                                                     "dec_up_32_64_64_f", "dec_head_32_64_f"}, "_lx");
+                    k_lx_bf.load_lite(d3d, spv_dir, names, "_lt");
+                    k_lx_bf.load_lite(d3d, spv_dir, flow_names, "_lt");
+                    if (k_lx_bf["enc0_attr_f"].no_ds2 || k_lx_bf["enc0_attr_f_w"].no_ds2) {
+                        std::fprintf(stderr, "FAIL: WP-C1 _lt-backfilled enc0_attr unexpectedly flagged no_ds2=true\n");
+                        k2_failed = true;
+                    }
+                    struct Ds2Case { const char* tag; const onr::Kernels* lk; bool wide; bool expect_ds2; };
+                    auto run_ds2_case = [&](const Ds2Case& tc) {
+                        onr::EngineFrame ef_ds2 = ef;
+                        ef_ds2.reset = false;
+                        ef_ds2.depth_of_field = tc.wide ? b_dep.addr : 0u;
+                        eng.set_deep_on(false);
+                        eng.set_lite_on(true);
+                        eng.set_lite(tc.lk);
+                        d3d.begin_own();
+                        eng.record(ef_ds2, g, b_out.addr);
+                        d3d.submit_own();
+                        const bool ran = onr::EngineTestAccess::last_ds2_ran(eng);
+                        if (ran != tc.expect_ds2) {
+                            std::fprintf(stderr, "FAIL: WP-C1 %s pooled_history2 ran=%d (expected %d)\n",
+                                         tc.tag, int(ran), int(tc.expect_ds2));
+                            k2_failed = true;
+                        }
+                    };
+                    // 1. Default shipped _lt & _lx (LT_ATTR_NODS2 off -> 0-drift) + backfill all run pooled_history2.
+                    for (const auto& tc : {
+                        Ds2Case{"New=1 narrow (_lt)", &k_lite, false, true},
+                        Ds2Case{"New=1 wide (_lt)", &k_lite, true, true},
+                        Ds2Case{"Fast=2 narrow (_lx default)", &k_lx, false, true},
+                        Ds2Case{"Fast=2 wide (_lx default)", &k_lx, true, true},
+                        Ds2Case{"Fast=2 backfill narrow (_lt attr)", &k_lx_bf, false, true},
+                        Ds2Case{"Fast=2 backfill wide (_lt attr)", &k_lx_bf, true, true},
+                    }) run_ds2_case(tc);
+                    // 2. Per-variant no_ds2 capability guard: narrow-only capability skips narrow but NOT wide;
+                    //    enabling wide capability skips wide too. Restored immediately after check.
+                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f", true);
+                    run_ds2_case({"Fast=2 narrow (no_ds2=true)", &k_lx, false, false});
+                    run_ds2_case({"Fast=2 wide (narrow-only no_ds2)", &k_lx, true, true});
+                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f_w", true);
+                    run_ds2_case({"Fast=2 wide (no_ds2=true)", &k_lx, true, false});
+                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f", false);
+                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f_w", false);
+                    k_lx_bf.unload(d3d);
+                    k_d3d_lx.unload(d3d);
+                    k_d3d_lt.unload(d3d);
+                }
                 eng.set_deep_on(false);
                 eng.set_lite(&k_lite);
                 k_lx.unload(d3d);
                 if (!k2_failed) {
-                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 37 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt, 22-kernel New+Fast -0.0/subnorm/+-65504/65600 finite & deterministic)\n",
+                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 43 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt, WP-C1 capability skip, 22-kernel New+Fast -0.0/subnorm/+-65504/65600 finite & deterministic)\n",
                                 size_t(4 * 14 + 4));
                 }
             }
@@ -2776,11 +2918,12 @@ extern "C" int32_t OnrRrSetFastMode(void*, int32_t);
 extern "C" int32_t OnrRrGetFastMode(void*);
 
 static onr::pal::Bytes make_synthetic_pal_elf(uint32_t elf_mach, uint64_t user_data_limit,
-                                              std::initializer_list<uint64_t> map_entries) {
+                                              std::initializer_list<uint64_t> map_entries,
+                                              uint32_t wave_size = 32) {
     using namespace onr::pal;
     Value cs(uint64_t(0));
     cs = Value(); cs.kind = Value::Map;
-    cs.set(".wavefront_size", Value(32));
+    cs.set(".wavefront_size", Value(wave_size));
     cs.set(".entry_point_symbol", [] { Value s; s.kind = Value::String; s.s = "_amdgpu_cs_main"; return s; }());
     cs.set(".threadgroup_dimensions", array({64, 1, 1}));
     Value reg_map; reg_map.kind = Value::Array;
@@ -3996,8 +4139,9 @@ static int test_stage10_final_audit() {
         }
     }
 
-    // 4a. Offline 94/94 verification of packaged gfx1200 (0x48) & gfx1201 (0x4e) ACO manifests + pal::splice + pal::splice_vulkan
+    // 4a. Offline verification of packaged gfx1200 (0x48) & gfx1201 (0x4e) ACO manifests + pal::splice + pal::splice_vulkan
     std::vector<std::pair<std::string, std::string>> all_spvs;
+    std::vector<std::string> spv_hashes;
     for (const auto& de : std::filesystem::directory_iterator(shader_dir)) {
         if (de.path().extension() != ".spv") continue;
         const auto spv_b = onr::pal::load(de.path().string());
@@ -4005,7 +4149,10 @@ static int test_stage10_final_audit() {
         std::snprintf(hbuf, sizeof hbuf, "%016llx",
                       static_cast<unsigned long long>(onr::pal::hash(spv_b.data(), spv_b.size())));
         all_spvs.emplace_back(hbuf, de.path().stem().string());
+        spv_hashes.emplace_back(hbuf);
     }
+    std::sort(spv_hashes.begin(), spv_hashes.end());
+    spv_hashes.erase(std::unique(spv_hashes.begin(), spv_hashes.end()), spv_hashes.end());
     for (const char* tgt : {"gfx1200", "gfx1201"}) {
         const uint32_t expect_mach = !std::strcmp(tgt, "gfx1200") ? 0x48u : 0x4eu;
         const auto root = data_dir / "aco" / tgt / "openrr-d3d12-v1";
@@ -4015,7 +4162,8 @@ static int test_stage10_final_audit() {
         }
         const auto index = onr::pal::unpack(onr::pal::load((root / "manifest.msgpack").string()));
         const auto json_bytes = onr::pal::load((root / "manifest.json").string());
-        if (index.at("schema").number() != 1 || index.at("wave_size").number() != 32 ||
+        const uint64_t pkg_ws = index.at("wave_size").number();
+        if (index.at("schema").number() != 1 || (pkg_ws != 32 && pkg_ws != 64) ||
             index.at("layout_push_bytes").number() != 256 || index.at("target").s != tgt ||
             index.at("layout_version").s != "openrr-d3d12-v1" ||
             onr::pal::hash(json_bytes.data(), json_bytes.size()) != index.at("manifest_hash").number()) {
@@ -4023,12 +4171,20 @@ static int test_stage10_final_audit() {
             return 1;
         }
         const auto& recs = index.at("records").fields;
-        if (recs.size() != 94) {
-            std::fprintf(stderr, "FAIL: %s record count %zu != 94\n", tgt, recs.size());
+        if (recs.size() != spv_hashes.size()) {
+            std::fprintf(stderr, "FAIL: %s record count %zu != unique SPV hashes %zu\n", tgt, recs.size(), spv_hashes.size());
             return 1;
         }
-        const onr::pal::Bytes tmpl_d3d = make_synthetic_pal_elf(expect_mach, 66, {0x10000000u, 1u, 65u});
-        const onr::pal::Bytes tmpl_vk  = make_synthetic_pal_elf(expect_mach, 69, {0x10000000u, 4u, 68u});
+        for (const auto& [kh, st] : all_spvs) {
+            if (std::find_if(recs.begin(), recs.end(), [&](const auto& kv) { return kv.first == kh; }) == recs.end()) {
+                std::fprintf(stderr, "FAIL: %s missing record for %s (%s)\n", tgt, st.c_str(), kh.c_str());
+                return 1;
+            }
+        }
+        const onr::pal::Bytes tmpl_d3d_32 = make_synthetic_pal_elf(expect_mach, 66, {0x10000000u, 1u, 65u}, 32);
+        const onr::pal::Bytes tmpl_vk_32  = make_synthetic_pal_elf(expect_mach, 69, {0x10000000u, 4u, 68u}, 32);
+        const onr::pal::Bytes tmpl_d3d_64 = make_synthetic_pal_elf(expect_mach, 66, {0x10000000u, 1u, 65u}, 64);
+        const onr::pal::Bytes tmpl_vk_64  = make_synthetic_pal_elf(expect_mach, 69, {0x10000000u, 4u, 68u}, 64);
         size_t spliced = 0;
         for (const auto& [key, entry] : recs) {
             std::string stem;
@@ -4050,15 +4206,28 @@ static int test_stage10_final_audit() {
             }
             const auto& dims = entry.at("workgroup").items;
             const std::array<uint32_t, 3> wg{uint32_t(dims[0].number()), uint32_t(dims[1].number()), uint32_t(dims[2].number())};
+            const auto& tmpl_d3d = (rec.wave_size == 64) ? tmpl_d3d_64 : tmpl_d3d_32;
+            const auto& tmpl_vk  = (rec.wave_size == 64) ? tmpl_vk_64  : tmpl_vk_32;
             const auto d3d_bin = onr::pal::splice(tmpl_d3d, rec, 256, wg, 4);
             const auto vk_bin = onr::pal::splice_vulkan(tmpl_vk, rec, 256, wg);
-            if (onr::pal::Elf(d3d_bin).mach != expect_mach || onr::pal::Elf(vk_bin).mach != expect_mach) {
+            const onr::pal::Elf d3d_elf(d3d_bin);
+            const onr::pal::Elf vk_elf(vk_bin);
+            if (d3d_elf.mach != expect_mach || vk_elf.mach != expect_mach) {
                 std::fprintf(stderr, "FAIL: %s spliced ELF mach mismatch for %s\n", tgt, stem.c_str());
+                return 1;
+            }
+            const auto d3d_meta = onr::pal::pal_metadata(d3d_elf.data[d3d_elf.find(".note")]);
+            const auto& d3d_cs = d3d_meta.at("amdpal.pipelines").items[0].at(".hardware_stages").at(".cs");
+            const uint32_t expect_vgprs = ((rec.rsrc1 & 63u) + 1u) * (rec.wave_size == 64u ? 4u : 8u);
+            if (d3d_cs.at(".wavefront_size").number() != rec.wave_size ||
+                d3d_cs.at(".vgpr_count").number() != expect_vgprs) {
+                std::fprintf(stderr, "FAIL: %s spliced PAL wave/vgpr mismatch for %s (wave=%u)\n", tgt, stem.c_str(), rec.wave_size);
                 return 1;
             }
             ++spliced;
         }
-        std::printf("[PASS] Stage10: %s packaged ACO offline validation (%zu/94 records + D3D12/Vulkan splice)\n", tgt, spliced);
+        std::printf("[PASS] Stage10: %s packaged ACO offline validation (%zu/%zu unique records covering %zu SPVs + D3D12/Vulkan splice)\n",
+                    tgt, spliced, spv_hashes.size(), all_spvs.size());
     }
 
     return 0;
@@ -4066,19 +4235,27 @@ static int test_stage10_final_audit() {
 
 static int test_stage10_r2_fixes() {
     namespace fs = std::filesystem;
-    const auto bdir = fs::path("C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR/build/v017-asi");
-    const auto stage_data = bdir / "stage/openrr-amd";
-    const auto shader_dir = stage_data / "shaders";
-    const auto dlssd = fs::path("C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll");
+    const char* spv_env = std::getenv("OPENRR_SPV_DIR");
+    const fs::path bdir = fs::path("C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR/build/v017-asi");
+    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage/openrr-amd/shaders");
+    const fs::path stage_data = shader_dir.parent_path();
+    const char* dlssd_env = std::getenv("OPENRR_DLSSD");
+    const fs::path dlssd = (dlssd_env && *dlssd_env)
+        ? fs::path(dlssd_env)
+        : fs::path("C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll");
     if (!fs::exists(shader_dir)) {
         std::printf("[SKIP] test_stage10_r2_fixes: stage shaders missing\n");
         return 0;
     }
 
-    // 1. [RADV SPIR-V] Harden real packaged SPVs (`global` vs `native`) and verify idempotence.
+    // 1. [RADV SPIR-V] Harden real packaged SPVs (`global` vs `native`) and verify idempotence + WP-C1 no_ds2 detection.
     {
-        struct Case { const char* stem; bool native; };
-        const Case cases[] = {{"downsample_lt", false}, {"post_f_lt", true}, {"enc0_stage_32_64_f_lx", true}};
+        struct Case { const char* stem; bool native; bool expect_added; };
+        const Case cases[] = {
+            {"downsample_lt", false, true}, {"post_f_lt", true, true}, {"post_f_lx", true, true},
+            {"post_dlt_f_lx", true, true}, {"enc0_attr_f_lx", true, false}, {"d3d_enc0_attr_f_lx", true, false},
+            {"enc0_stage_32_64_f_lx", true, true},
+        };
         for (const auto& tc : cases) {
             if (onr::is_radv_native_precision_stem(tc.stem) != tc.native) {
                 std::fprintf(stderr, "FAIL: precision classification mismatch for %s\n", tc.stem);
@@ -4087,7 +4264,8 @@ static int test_stage10_r2_fixes() {
             const auto raw = onr::pal::load((shader_dir / (std::string(tc.stem) + ".spv")).string());
             uint32_t added1 = 0, added2 = 0;
             const auto h1 = onr::harden_spirv_for_radv(raw.data(), raw.size(), tc.stem, &added1);
-            if (h1.size() < 5 || h1[0] != 0x07230203u || added1 == 0 || h1.size() != raw.size() / 4 + added1 * 3) {
+            if (h1.size() < 5 || h1[0] != 0x07230203u || (tc.expect_added && added1 == 0) ||
+                h1.size() != raw.size() / 4 + added1 * 3) {
                 std::fprintf(stderr, "FAIL: RADV harden pass1 invalid for %s (added=%u words=%zu raw=%zu)\n",
                              tc.stem, added1, h1.size(), raw.size());
                 return 1;
@@ -4098,7 +4276,60 @@ static int test_stage10_r2_fixes() {
                 return 1;
             }
         }
-        std::printf("[PASS] RADV SPIR-V NoContraction hardener (global/native split + idempotence)\n");
+        struct Ds2SpvCase { const char* stem; bool expect_no_ds2; };
+        const Ds2SpvCase ds2_spv_cases[] = {
+            {"enc0_attr_f_lt", false}, {"enc0_attr_f_w_lt", false},
+            {"d3d_enc0_attr_f_lt", false}, {"d3d_enc0_attr_f_w_lt", false},
+            {"enc0_attr_f_lx", false}, {"enc0_attr_f_w_lx", false},
+            {"d3d_enc0_attr_f_lx", false}, {"d3d_enc0_attr_f_w_lx", false},
+            {"post_f_lx", false},
+        };
+        for (const auto& tc : ds2_spv_cases) {
+            const auto raw = onr::pal::load((shader_dir / (std::string(tc.stem) + ".spv")).string());
+            const bool got = onr::spirv_enc0_attr_no_ds2(raw.data(), raw.size());
+            if (got != tc.expect_no_ds2) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2(%s)=%d expected=%d\n", tc.stem, int(got), int(tc.expect_no_ds2));
+                return 1;
+            }
+        }
+        // Synthetic SPIR-V positive + negative coverage for spirv_enc0_attr_no_ds2 (independent of LT_ATTR_NODS2 default).
+        auto make_pc_spv = [](bool access_ds, bool access_ds2, bool access_ds2_size) {
+            std::vector<uint32_t> w = {
+                0x07230203u, 0x00010300u, 0u, 32u, 0u,
+                (4u << 16) | 21u, 1u, 32u, 0u,             // OpTypeInt %1 32 0
+                (4u << 16) | 43u, 1u, 2u, 0u,              // OpConstant %1 %2 = 0 (ds @ 80)
+                (4u << 16) | 43u, 1u, 3u, 1u,              // OpConstant %1 %3 = 1 (ds2 @ 88)
+                (4u << 16) | 43u, 1u, 4u, 2u,              // OpConstant %1 %4 = 2 (ds2_size @ 176)
+                (4u << 16) | 32u, 11u, 9u, 10u,            // OpTypePointer %11 PushConstant %10
+                (4u << 16) | 59u, 11u, 12u, 9u,            // OpVariable %11 %12 PushConstant
+                (5u << 16) | 72u, 10u, 0u, 35u, 80u,       // OpMemberDecorate %10 0 Offset 80
+                (5u << 16) | 72u, 10u, 1u, 35u, 88u,       // OpMemberDecorate %10 1 Offset 88
+                (5u << 16) | 72u, 10u, 2u, 35u, 176u,      // OpMemberDecorate %10 2 Offset 176
+            };
+            auto add_ac = [&](uint32_t rid, uint32_t cid) {
+                w.insert(w.end(), {(5u << 16) | 65u, 11u, rid, 12u, cid});
+            };
+            if (access_ds) add_ac(20u, 2u);
+            if (access_ds2) add_ac(21u, 3u);
+            if (access_ds2_size) add_ac(22u, 4u);
+            return w;
+        };
+        auto check_synth = [&](const char* tag, bool ds, bool ds2, bool ds2sz, bool expect) -> bool {
+            const auto spv = make_pc_spv(ds, ds2, ds2sz);
+            const bool got = onr::spirv_enc0_attr_no_ds2(reinterpret_cast<const uint8_t*>(spv.data()), spv.size() * 4);
+            if (got != expect) {
+                std::fprintf(stderr, "FAIL: synthetic spirv_enc0_attr_no_ds2(%s)=%d expected=%d\n", tag, int(got), int(expect));
+                return false;
+            }
+            return true;
+        };
+        if (!check_synth("ds_only", true, false, false, true) ||
+            !check_synth("ds_and_ds2", true, true, false, false) ||
+            !check_synth("ds_and_ds2_size", true, false, true, false) ||
+            !check_synth("no_ds", false, false, false, false)) {
+            return 1;
+        }
+        std::printf("[PASS] RADV SPIR-V NoContraction hardener + WP-C1 spirv_enc0_attr_no_ds2 capability check\n");
     }
 
     // 2. [P1-2] PrepareVkDevice permits repeatable VkDevicePrivateDataCreateInfo & VkDeviceDeviceMemoryReportCreateInfoEXT
@@ -4349,7 +4580,7 @@ static int test_stage10_r2_fixes() {
                 bool radv_create_ok = false, radv_log_ok = false;
                 if (rp_rc == ONR_RR_OK && rsetup && vkCreateDevice(pd, &rci_out, nullptr, &rdev) == VK_SUCCESS && rdev) {
                     api5.FinishVkDevice(rsetup, rdev, &rf, &ri);
-                    const auto radv_log = (bdir / "audit-radv-sim.log").wstring();
+                    const auto radv_log = (fs::temp_directory_path() / "openrr_unit_radv_sim.log").wstring();
                     OnrRrVkDevice vkd{sizeof vkd, VK_API_VERSION_1_3, inst, pd, rdev, rf, ri};
                     OnrRrCreateInfo ci{sizeof ci, ONR_RR_MODE_FAST, nullptr, 64, 64, 64, 64,
                                        dlssd.c_str(), nullptr, stage_data.c_str(), radv_log.c_str(),
@@ -5505,6 +5736,274 @@ int test_cross_plugin_coexist_helpers() {
     return 0;
 }
 
+namespace onr {
+struct VkTestAccess {
+    static int run_retirement_and_gate_tests() {
+        // 1. P0 self-compaction regression: grave_[keep] = std::move(g) when &grave_[keep] == &g
+        //    must strictly preserve wait_serials across repeated sweep(false) calls.
+        {
+            Device d;
+            d.hosted_ = true;
+            d.current_serial_ = 10;
+            d.active_queries_.push_back(Device::QueryProof{VK_NULL_HANDLE, 0, 11, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 0, false, false});
+
+            const auto fake_buf1 = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1001));
+            const auto fake_buf3 = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1003));
+            Device::Grave g0;
+            g0.wait_serials = {10, 11};
+            g0.buf = fake_buf1;
+            Device::Grave g1;
+            g1.wait_serials = {99};  // retired (not active, all handles null so sweep destroys safely)
+            Device::Grave g2;
+            g2.wait_serials = {10};
+            g2.buf = fake_buf3;
+            d.grave_.push_back(std::move(g0));
+            d.grave_.push_back(std::move(g1));
+            d.grave_.push_back(std::move(g2));
+
+            const auto fake_set0 = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(0x2001));
+            const auto fake_set1 = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(0x2002));
+            const auto fake_set2 = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(0x2003));
+            d.vset_inflight_.push_back(Device::RetiredViewSet{10, {VK_NULL_HANDLE, fake_set0}});
+            d.vset_inflight_.push_back(Device::RetiredViewSet{99, {VK_NULL_HANDLE, fake_set1}});
+            d.vset_inflight_.push_back(Device::RetiredViewSet{11, {VK_NULL_HANDLE, fake_set2}});
+
+            // Sweep #1: g0 self-compacts at index 0, g1 retires, g2 moves 2->1; same for vset_inflight_.
+            d.sweep(false);
+            if (d.grave_.size() != 2 || d.grave_[0].buf != fake_buf1 ||
+                d.grave_[0].wait_serials != std::vector<uint64_t>({10, 11}) ||
+                d.grave_[1].buf != fake_buf3 ||
+                d.grave_[1].wait_serials != std::vector<uint64_t>({10})) {
+                std::fprintf(stderr, "FAIL: Device::sweep #1 corrupted grave_ wait_serials (size=%zu ws0=%zu ws1=%zu)\n",
+                             d.grave_.size(),
+                             d.grave_.size() > 0 ? d.grave_[0].wait_serials.size() : 0,
+                             d.grave_.size() > 1 ? d.grave_[1].wait_serials.size() : 0);
+                d.grave_.clear();
+                d.vset_inflight_.clear();
+                d.vset_free_.clear();
+                return 1;
+            }
+            if (d.vset_inflight_.size() != 2 || d.vset_inflight_[0].ps.set != fake_set0 ||
+                d.vset_inflight_[1].ps.set != fake_set2 || d.vset_free_.size() != 1 ||
+                d.vset_free_[0].set != fake_set1) {
+                std::fprintf(stderr, "FAIL: Device::sweep #1 corrupted vset_inflight_/vset_free_\n");
+                d.grave_.clear();
+                d.vset_inflight_.clear();
+                d.vset_free_.clear();
+                return 1;
+            }
+
+            // Sweep #2: both surviving entries self-compact in place (&grave_[keep] == &g).
+            d.sweep(false);
+            if (d.grave_.size() != 2 || d.grave_[0].buf != fake_buf1 ||
+                d.grave_[0].wait_serials != std::vector<uint64_t>({10, 11}) ||
+                d.grave_[1].buf != fake_buf3 ||
+                d.grave_[1].wait_serials != std::vector<uint64_t>({10})) {
+                std::fprintf(stderr, "FAIL: Device::sweep #2 lost wait_serials on in-place self-compaction\n");
+                d.grave_.clear();
+                d.vset_inflight_.clear();
+                d.vset_free_.clear();
+                return 1;
+            }
+
+            // Test unbind() idempotence when current_serial_ == 0 (exception cleanup safety).
+            d.active_queries_.clear();
+            d.current_serial_ = 0;
+            d.own_cmd_ = VK_NULL_HANDLE;
+            d.own_qpool_ = VK_NULL_HANDLE;
+            d.unbind();
+            if (!d.active_queries_.empty() || d.current_serial_ != 0) {
+                std::fprintf(stderr, "FAIL: Device::unbind() was not idempotent on unbound device\n");
+                d.grave_.clear();
+                d.vset_inflight_.clear();
+                d.vset_free_.clear();
+                return 1;
+            }
+
+            // Clear fake handles before ~Device().
+            d.grave_.clear();
+            d.vset_inflight_.clear();
+            d.vset_free_.clear();
+            d.active_queries_.clear();
+        }
+
+        // 2. computeFullSubgroups logical-device registry tracking.
+        {
+            const auto fake_dev = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x3001));
+            vk_set_device_compute_full_subgroups(fake_dev, true);
+            if (!vk_device_has_compute_full_subgroups(fake_dev)) {
+                std::fprintf(stderr, "FAIL: vk_device_has_compute_full_subgroups expected true\n");
+                return 1;
+            }
+            vk_set_device_compute_full_subgroups(fake_dev, false);
+            if (vk_device_has_compute_full_subgroups(fake_dev)) {
+                std::fprintf(stderr, "FAIL: vk_device_has_compute_full_subgroups expected false after reset\n");
+                return 1;
+            }
+            vk_set_device_compute_full_subgroups(fake_dev, true);
+            vk_note_device_destroyed(fake_dev);
+            if (vk_device_has_compute_full_subgroups(fake_dev)) {
+                std::fprintf(stderr, "FAIL: vk_device_has_compute_full_subgroups expected false after destroy\n");
+                return 1;
+            }
+        }
+        return 0;
+    }
+};
+}  // namespace onr
+
+static int test_wave_f_redteam_fixes() {
+    if (onr::VkTestAccess::run_retirement_and_gate_tests() != 0) return 1;
+
+    // 3. Hardened spirv_enc0_attr_no_ds2 fail-safe negative & positive vectors.
+    {
+        auto base_ds_only = []() -> std::vector<uint32_t> {
+            return {
+                0x07230203u, 0x00010300u, 0u, 64u, 0u,
+                (4u << 16) | 21u, 1u, 32u, 0u,             // OpTypeInt %1 32 0
+                (4u << 16) | 43u, 1u, 2u, 0u,              // OpConstant %1 %2 = 0 (ds @ 80)
+                (4u << 16) | 43u, 1u, 3u, 1u,              // OpConstant %1 %3 = 1 (ds2 @ 88)
+                (4u << 16) | 43u, 1u, 5u, 5u,              // OpConstant %1 %5 = 5 (unmapped member)
+                (4u << 16) | 32u, 11u, 9u, 10u,            // OpTypePointer %11 PushConstant %10
+                (4u << 16) | 59u, 11u, 12u, 9u,            // OpVariable %11 %12 PushConstant
+                (5u << 16) | 72u, 10u, 0u, 35u, 80u,       // OpMemberDecorate %10 0 Offset 80
+                (5u << 16) | 72u, 10u, 1u, 35u, 88u,       // OpMemberDecorate %10 1 Offset 88
+                (5u << 16) | 65u, 11u, 20u, 12u, 2u,       // %20 = OpAccessChain %11 %12 %2 (ds @ 80)
+                (4u << 16) | 61u, 1u, 21u, 20u,            // %21 = OpLoad %1 %20 (allowed load of derived member)
+            };
+        };
+        auto eval = [](const std::vector<uint32_t>& w) {
+            return onr::spirv_enc0_attr_no_ds2(reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4);
+        };
+        if (!eval(base_ds_only())) {
+            std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 baseline ds+OpLoad should be true\n");
+            return 1;
+        }
+        // Negative 1: whole-block OpLoad of PushConstant variable %12
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(4u << 16) | 61u, 10u, 30u, 12u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted whole-block OpLoad of PushConstant var\n");
+                return 1;
+            }
+        }
+        // Negative 2: derived pointer %20 passed to OpFunctionCall
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(5u << 16) | 57u, 1u, 31u, 40u, 20u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted derived PC pointer in OpFunctionCall\n");
+                return 1;
+            }
+        }
+        // Negative 3: derived pointer %20 re-indexed by OpAccessChain
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(5u << 16) | 65u, 11u, 32u, 20u, 3u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted re-indexed derived PC pointer\n");
+                return 1;
+            }
+        }
+        // Negative 4: OpPtrAccessChain on PushConstant variable %12
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(6u << 16) | 67u, 11u, 33u, 12u, 2u, 3u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted OpPtrAccessChain on PC var\n");
+                return 1;
+            }
+        }
+        // Negative 5: OpCopyObject on derived PC pointer %20
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(4u << 16) | 83u, 11u, 34u, 20u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted OpCopyObject on derived PC pointer\n");
+                return 1;
+            }
+        }
+        // Negative 6: unresolved member offset (member index 5 has no OpMemberDecorate Offset)
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(5u << 16) | 65u, 11u, 35u, 12u, 5u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted unresolved member offset\n");
+                return 1;
+            }
+        }
+        // Negative 7: dynamic / non-constant member index
+        {
+            auto w = base_ds_only();
+            w.insert(w.end(), {(5u << 16) | 65u, 11u, 36u, 12u, 55u});
+            if (eval(w)) {
+                std::fprintf(stderr, "FAIL: spirv_enc0_attr_no_ds2 accepted dynamic member index\n");
+                return 1;
+            }
+        }
+    }
+
+    // 4. Hardened spirv_local_size_x entry-point & BuiltIn WorkgroupSize tests.
+    {
+        auto eval_lx = [](const std::vector<uint32_t>& w) {
+            return onr::detail_pbin::spirv_local_size_x(reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4);
+        };
+        // Valid GLCompute "main" LocalSize 64 1 1 -> 64
+        const std::vector<uint32_t> spv_main64 = {
+            0x07230203u, 0x00010300u, 0u, 16u, 0u,
+            (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,   // OpEntryPoint GLCompute %4 "main"
+            (6u << 16) | 16u, 4u, 17u, 64u, 1u, 1u,               // OpExecutionMode %4 LocalSize 64 1 1
+        };
+        if (eval_lx(spv_main64) != 64u) {
+            std::fprintf(stderr, "FAIL: spirv_local_size_x(main64)=%u expected 64\n", eval_lx(spv_main64));
+            return 1;
+        }
+        // Multi-entry: "aux" has LocalSize 64, "main" has LocalSize 16 -> must return 16
+        const std::vector<uint32_t> spv_multi = {
+            0x07230203u, 0x00010300u, 0u, 16u, 0u,
+            (4u << 16) | 15u, 5u, 3u, 0x00787561u,                // OpEntryPoint GLCompute %3 "aux"
+            (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,   // OpEntryPoint GLCompute %4 "main"
+            (6u << 16) | 16u, 3u, 17u, 64u, 1u, 1u,               // OpExecutionMode %3 LocalSize 64 1 1
+            (6u << 16) | 16u, 4u, 17u, 16u, 16u, 1u,              // OpExecutionMode %4 LocalSize 16 16 1
+        };
+        if (eval_lx(spv_multi) != 16u) {
+            std::fprintf(stderr, "FAIL: spirv_local_size_x(multi)=%u expected 16\n", eval_lx(spv_multi));
+            return 1;
+        }
+        // Fragment "main" -> 0
+        const std::vector<uint32_t> spv_frag = {
+            0x07230203u, 0x00010300u, 0u, 16u, 0u,
+            (5u << 16) | 15u, 4u, 4u, 0x6E69616Du, 0x00000000u,   // OpEntryPoint Fragment %4 "main"
+            (6u << 16) | 16u, 4u, 17u, 64u, 1u, 1u,
+        };
+        if (eval_lx(spv_frag) != 0u) {
+            std::fprintf(stderr, "FAIL: spirv_local_size_x(frag)=%u expected 0\n", eval_lx(spv_frag));
+            return 1;
+        }
+        // BuiltIn WorkgroupSize present alongside LocalSize 64 -> conservatively 0
+        auto spv_wg = spv_main64;
+        spv_wg.insert(spv_wg.end(), {(4u << 16) | 71u, 9u, 11u, 25u});  // OpDecorate %9 BuiltIn WorkgroupSize
+        if (eval_lx(spv_wg) != 0u) {
+            std::fprintf(stderr, "FAIL: spirv_local_size_x(WorkgroupSize)=%u expected 0\n", eval_lx(spv_wg));
+            return 1;
+        }
+        // OpExecutionModeId LocalSizeId -> conservatively 0
+        const std::vector<uint32_t> spv_lsid = {
+            0x07230203u, 0x00010300u, 0u, 16u, 0u,
+            (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+            (6u << 16) | 331u, 4u, 38u, 7u, 8u, 9u,               // OpExecutionModeId %4 LocalSizeId %7 %8 %9
+        };
+        if (eval_lx(spv_lsid) != 0u) {
+            std::fprintf(stderr, "FAIL: spirv_local_size_x(LocalSizeId)=%u expected 0\n", eval_lx(spv_lsid));
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] Wave F red-team P0/P1 fixes (Device::sweep self-compaction, computeFullSubgroups gate, SPIR-V checkers)\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -5536,6 +6035,7 @@ int main() {
     if (test_d3d12_wrapper_compat() != 0) return 1;
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
+    if (test_wave_f_redteam_fixes() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

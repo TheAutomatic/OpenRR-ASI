@@ -32,8 +32,8 @@
 // Size of each memory block. (= page size of VirtualAlloc)
 #define MEMORY_BLOCK_SIZE 0x1000
 
-// Max range for seeking a memory block. (= 1024MB)
-#define MAX_MEMORY_RANGE 0x40000000
+// Max range for seeking a memory block (= 1792MB, safely inside x64 +/-2GB rel32 with margin for DLL RIP globals).
+#define MAX_MEMORY_RANGE 0x70000000
 
 // Memory protection flags to check the executable address.
 #define PAGE_EXECUTE_FLAGS \

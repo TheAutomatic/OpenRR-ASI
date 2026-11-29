@@ -119,7 +119,10 @@ void write_dump(EXCEPTION_POINTERS* ep) {
                                      MiniDumpWithUnloadedModules),
                        &info, nullptr, nullptr);
     CloseHandle(f);
-    log("[openrr]   minidump %s: %s", path, ok ? "written" : "FAILED");
+    static char shown[MAX_PATH * 6];
+    const int n8 = WideCharToMultiByte(CP_UTF8, 0, path, -1, shown, int(sizeof shown), nullptr, nullptr);
+    if (n8 <= 0) std::snprintf(shown, sizeof shown, "openrr-amd-crash.dmp");
+    log("[openrr]   minidump %s: %s", shown, ok ? "written" : "FAILED");
 }
 
 void report_exception(const char* label, EXCEPTION_POINTERS* ep) {

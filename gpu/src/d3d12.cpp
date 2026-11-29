@@ -8,6 +8,7 @@
 
 #include "opennr_rr/d3d12.hpp"
 #include "rr_pal_binary.hpp"
+#include "rr_radv_spirv.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -315,6 +316,7 @@ D3dDevice::~D3dDevice() {
     if (ring_ && ring_map_) ring_->Unmap(0, nullptr);
     release(heap_), release(qrb_), release(qh_), release(ring_), release(fence_), release(own_), release(ca_), release(q_);
     release(dispatch_sig_), release(rs_);
+    if (adapter3_) static_cast<IUnknown*>(adapter3_)->Release(), adapter3_ = nullptr;
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     if (dev_) {
         release(dev_);
@@ -352,6 +354,8 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
             IDXGIAdapter* ad = nullptr;
             if (SUCCEEDED(fac->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
                 ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver);
+                IDXGIAdapter3* ad3 = nullptr;
+                if (SUCCEEDED(ad->QueryInterface(IID_PPV_ARGS(&ad3)))) adapter3_ = ad3;
                 ad->Release();
             }
             fac->Release();
@@ -945,6 +949,9 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
     k.name = spv_path;
     k.views = stem.rfind("d3d_", 0) == 0;
     auto spv = pal::load(spv_path);
+    if (stem.rfind("enc0_attr", 0) == 0 || stem.rfind("d3d_enc0_attr", 0) == 0) {
+        k.no_ds2 = spirv_enc0_attr_no_ds2(spv.data(), spv.size());
+    }
     const auto key = hex(pal::hash(spv.data(), spv.size()));
     auto log_compiler = [&](const std::string& message) {
         const auto line = "[openrr compiler] " + stem + " spv=" + key + " " + message + "\n";
@@ -972,7 +979,10 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             auto number = [&](const char* field, uint64_t expected) {
                 pal::require(index.at(field).number() == expected, "ACO manifest configuration mismatch");
             };
-            number("schema", 1); number("wave_size", 32); number("layout_push_bytes", 256);
+            number("schema", 1);
+            const uint64_t pkg_ws = index.at("wave_size").number();
+            pal::require(pkg_ws == 32 || pkg_ws == 64, "ACO manifest wave_size mismatch");
+            number("layout_push_bytes", 256);
             const auto patch_version = index.at("patch_version").number();
             pal::require(patch_version == 3 || patch_version == 4 || patch_version == 5, "unsupported ACO capture patch version");
             // Production: the single 26.3.0-drirc toolchain. The manifest is
@@ -988,6 +998,14 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             pal::require(entry.at("spv_hash").s == key && entry.at("record").s == key + ".nrp" &&
                          entry.at("layout").s == (k.views ? "views" : "sampled"), "ACO record identity mismatch");
             const auto record = pal::Record::parse(pal::load(path_to_u8(root / (key + ".nrp"))));
+            uint64_t expected_ws = pkg_ws;
+            for (const auto& f : entry.fields) {
+                if (f.first == "wave_size") {
+                    expected_ws = f.second.number();
+                    break;
+                }
+            }
+            pal::require(record.wave_size == expected_ws, "ACO record wave_size mismatch");
             pal::require(record.spv_hash == pal::hash(spv.data(), spv.size()) && hex(record.code_hash) == entry.at("code_hash").s &&
                          record.mach == expected_mach && record.push_bytes <= kMaxPushBytes, "ACO record does not match SPIR-V/target/ABI");
             // gfx120x uses hardware scratch_* addressing; RADV adds no scratch
@@ -999,11 +1017,11 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             std::array<uint32_t,3> wg{};
             for (unsigned i = 0; i < 3; ++i) { auto n = dims.items[i].number(); pal::require(n > 0 && n <= 1024, "ACO dimension range"); wg[i] = uint32_t(n); }
             // ACO replaces the entire entry and resources. Use the small, relocation-free
-            // compute container; LLPC may emit auxiliary constant symbols for network kernels.
+            // compute container compiled at the record's exact wave width (32 or 64).
             auto template_path = u8_to_path(spv_path).parent_path() / "clear_range.spv";
             if (!std::filesystem::exists(template_path))
                 template_path = root.parent_path().parent_path().parent_path() / "shaders" / "clear_range.spv";
-            auto binary = elf_of(path_to_u8(template_path), 32);
+            auto binary = elf_of(path_to_u8(template_path), record.wave_size);
 #ifdef OPENRR_TEST_HOOKS
             if (const char* dump = getenv("ONR_ACO_DUMP")) {
                 std::filesystem::create_directories(u8_to_path(dump));
@@ -1015,6 +1033,13 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             pal::require((env_target && *env_target) ? pal::is_gfx12(tmpl_mach) : (tmpl_mach == expected_mach),
                          "ACO template ELF mach mismatch");
             binary = pal::splice(binary, record, 256, wg, 4);
+#ifdef OPENRR_TEST_HOOKS
+            if (const char* dump = getenv("ONR_ACO_DUMP")) {
+                std::filesystem::create_directories(u8_to_path(dump));
+                std::ofstream f(u8_to_path(dump) / (key + ".spliced.elf"), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(binary.data()), std::streamsize(binary.size()));
+            }
+#endif
             AmdElfInfo info;
             info.elf = binary.data(); info.size = binary.size();
             std::copy(wg.begin(), wg.end(), info.threads);
@@ -1025,7 +1050,8 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             k.pso = pso; k.aco = true;
             log_compiler("compiler=ACO record=" + path_to_u8(root / (key + ".nrp")) + " code=" + hex(record.code_hash) +
                          " rsrc1=" + hex(record.rsrc1) + " scratch=" + std::to_string(record.scratch_bytes) +
-                         " manifest=" + path_to_u8(root / "manifest.json"));
+                         " manifest=" + path_to_u8(root / "manifest.json") +
+                         " wave=" + std::to_string(record.wave_size));
             if (stem == "clear_range" && !clear_range_.pso) { pso->AddRef(); clear_range_ = k; }
             return k;
         } catch (const std::exception& e) {
@@ -1233,23 +1259,13 @@ void D3dDevice::stamp() {
 }
 
 bool D3dDevice::vram(uint64_t& used, uint64_t& budget) const {
-    if (!dev_) return false;
-    IDXGIFactory4* fac = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return false;
-    IDXGIAdapter3* ad3 = nullptr;
-    LUID luid = dev_->GetAdapterLuid();
-    bool ok = false;
-    if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&ad3)))) {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
-            used = info.CurrentUsage;
-            budget = info.Budget;
-            ok = true;
-        }
-        ad3->Release();
-    }
-    fac->Release();
-    return ok;
+    if (!adapter3_) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(static_cast<IDXGIAdapter3*>(adapter3_)->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        return false;
+    used = info.CurrentUsage;
+    budget = info.Budget;
+    return true;
 }
 
 }  // namespace onr

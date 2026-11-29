@@ -133,8 +133,40 @@ bool coexist_mochi_detected() {
 bool split_allowed_by_config() {
     const openrr::pe::Config cfg = openrr::pe::current_config();
     if (cfg.coexist_split == "off") return false;
+    if (cfg.backend == "vulkan") return true;
     if (coexist_mochi_detected()) return false;
     return true;
+}
+
+void log_hook_mem_window(const char* what, void* target, MH_STATUS mh) {
+    if (mh != MH_ERROR_MEMORY_ALLOC || !target) return;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const ULONG_PTR origin = reinterpret_cast<ULONG_PTR>(target);
+    constexpr ULONG_PTR kRange = 0x70000000ull; // matches MinHook MAX_MEMORY_RANGE (+/-1.75 GiB)
+    ULONG_PTR lo = reinterpret_cast<ULONG_PTR>(si.lpMinimumApplicationAddress);
+    if (origin > lo + kRange) lo = origin - kRange;
+    ULONG_PTR hi = reinterpret_cast<ULONG_PTR>(si.lpMaximumApplicationAddress);
+    if (hi > origin && hi - origin > kRange) hi = origin + kRange;
+    ULONG_PTR at = lo, free_bytes = 0, largest = 0;
+    while (at < hi) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(at), &mbi, sizeof mbi) != sizeof mbi) break;
+        const ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+        const ULONG_PTR span = static_cast<ULONG_PTR>(mbi.RegionSize);
+        if (mbi.State == MEM_FREE && span) {
+            const ULONG_PTR end = (base + span < hi) ? base + span : hi;
+            const ULONG_PTR len = (end > at) ? end - at : 0;
+            free_bytes += len;
+            if (len > largest) largest = len;
+        }
+        const ULONG_PTR next = base + span;
+        if (next <= at) break;
+        at = next;
+    }
+    log("[openrr] %s hook memory window: target=%p free within +/-1.75GB=%llu KiB (largest %llu KiB)",
+        what, target, static_cast<unsigned long long>(free_bytes >> 10),
+        static_cast<unsigned long long>(largest >> 10));
 }
 
 // ---- D3D12 MinHook compute-state tracker for Direct mode (Item #1) & Allocator Reset (Item #3) ----
@@ -805,9 +837,11 @@ bool ensure_cmd_sig_hook(ID3D12Device* dev) {
             return false;
         case openrr::pe::EntryHookOutcome::CreateFailed:
             log("[openrr] CreateCommandSignature hook create failed in %s (status=%d)", mod.c_str(), int(mh));
+            log_hook_mem_window("CreateCommandSignature", fn, mh);
             return false;
         case openrr::pe::EntryHookOutcome::EnableFailed:
             log("[openrr] CreateCommandSignature hook enable failed in %s (status=%d)", mod.c_str(), int(mh));
+            log_hook_mem_window("CreateCommandSignature", fn, mh);
             return false;
     }
     return false;
@@ -848,6 +882,7 @@ bool ensure_allocator_reset_hook(ID3D12Device* dev) {
         } else if (reset_out == openrr::pe::EntryHookOutcome::CreateFailed ||
                    reset_out == openrr::pe::EntryHookOutcome::EnableFailed) {
             log("[openrr] allocator Reset slot 8 hook failed in %s (status=%d)", mod.c_str(), int(mh));
+            log_hook_mem_window("ID3D12CommandAllocator::Reset", fn_ca_reset, mh);
         }
 
         openrr::pe::ensure_entry_hook_locked(
@@ -1008,6 +1043,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
             log("[openrr] Direct state hook failed to %s on %s (slot %u, status=%d)",
                 batch_res.error == openrr::pe::BatchInstallError::CreateFailed ? "create" : "queue",
                 fail_it.name, fail_it.slot, int(batch_res.mh_status));
+            log_hook_mem_window(fail_it.name, fail_it.target, batch_res.mh_status);
         }
         if (batch_res.trampolines_retained) {
             for (void* t : batch_seen) {
@@ -1910,6 +1946,7 @@ struct RrContext {
     uint32_t ngx_log_count = 0;
     uint64_t ngx_log_sig = ~0ull;
     bool ready_logged = false;
+    bool allow_split = false;
     OnrRrVkImage vk_images[24]{};
     int num_vk_images = 0;
 };
@@ -2424,7 +2461,7 @@ void on_d3d12_device_seen(ID3D12Device* dev) {
         const openrr::pe::Config cfg = openrr::pe::current_config();
         if (!is_vkd3d && cfg.backend == "vulkan" && split_allowed_by_config()) {
             ensure_allocator_reset_hook(dev);
-        } else {
+        } else if (!is_vkd3d) {
             ensure_direct_state_hooks(dev, nullptr);
         }
     }
@@ -2541,15 +2578,42 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     const bool mochi = probe_coexist_mochi();
     const bool is_vkd3d = openrr::pe::vkd3d::is_vkd3d_device(dev);
 
-    // Only install command-list split hooks when the Vulkan interop bridge is requested;
-    // D3D12 Direct records straight into the game's list without splitting (HANDOFF §3.6, Item #1),
+    // Only install command-list split hooks when the Vulkan interop bridge is requested or needed as
+    // fallback; D3D12 Direct records straight into the game's list without splitting (HANDOFF §3.6, Item #1),
     // and vkd3d-proton always uses RecordVk interop directly.
-    if (!is_vkd3d && cfg.backend == "vulkan" && split_allowed_by_config()) {
+    const bool want_vulkan = !is_vkd3d && cfg.backend == "vulkan" && split_allowed_by_config();
+    bool fallback_vulkan = false;
+    if (want_vulkan) {
         ensure_allocator_reset_hook(dev);
         std::string why;
         openrr::pe::split::prepare(cmd, &why);
-    } else {
-        ensure_direct_state_hooks(dev, cmd);
+        if (openrr::pe::split::disabled()) {
+            log("[openrr] D3D12 CreateFeature: Vulkan bridge requested but command-list split unavailable (%s)",
+                why.c_str());
+            return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        }
+    } else if (!is_vkd3d) {
+        if (!ensure_direct_state_hooks(dev, cmd)) {
+            if (cfg.backend == "auto" && split_allowed_by_config()) {
+                ensure_allocator_reset_hook(dev);
+                std::string why;
+                openrr::pe::split::prepare(cmd, &why);
+                if (!openrr::pe::split::disabled()) {
+                    fallback_vulkan = true;
+                    log("[openrr] D3D12 Direct state hooks unavailable; falling back to Vulkan interop bridge");
+                } else {
+                    log("[openrr] D3D12 Direct state hooks unavailable and Vulkan bridge split failed (%s); "
+                        "Ray Reconstruction unavailable in this session", why.c_str());
+                    return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+                }
+            } else {
+                log("[openrr] D3D12 Direct state hooks unavailable%s; Ray Reconstruction unavailable in this session",
+                    (mochi && cfg.coexist_split != "off")
+                        ? " (dlssnr-amd coexistence keeps split off under Backend = auto; set Backend = vulkan to try the bridge)"
+                        : "");
+                return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+            }
+        }
     }
 
     auto ctx = std::make_unique<RrContext>();
@@ -2586,8 +2650,9 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     }
 
     // Coexistence rule (HANDOFF §4): when dlssnr-amd*.asi is loaded, Backend=auto chooses D3D12 Direct (no split).
+    // An explicit Backend=vulkan (unless CoexistSplit=off) or an auto fallback when Direct hooks failed uses Vulkan.
     uint32_t backend_choice = ONR_RR_BACKEND_CHOICE_AUTO;
-    if (cfg.backend == "vulkan" && !mochi && cfg.coexist_split != "off") {
+    if (want_vulkan || fallback_vulkan) {
         backend_choice = ONR_RR_BACKEND_CHOICE_VULKAN;
     } else if (cfg.backend == "d3d12" || mochi || cfg.coexist_split == "off") {
         backend_choice = ONR_RR_BACKEND_CHOICE_D3D12;
@@ -2652,9 +2717,20 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
 
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx->runtime_ctx, &running_be);
-    if (!vkd3d_session && running_be == ONR_RR_BACKEND_VULKAN && split_allowed_by_config()) {
+    if (!vkd3d_session && running_be == ONR_RR_BACKEND_VULKAN) {
+        if (!split_allowed_by_config()) {
+            log("[openrr] D3D12 CreateFeature: Vulkan bridge selected but command-list split is disallowed by config/coexistence");
+            return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        }
+        ensure_allocator_reset_hook(dev);
         std::string why;
         openrr::pe::split::prepare(cmd, &why);
+        if (openrr::pe::split::disabled()) {
+            log("[openrr] D3D12 CreateFeature: Vulkan bridge selected but command-list split unavailable (%s)",
+                why.c_str());
+            return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        }
+        ctx->allow_split = true;
     }
 
     log("[openrr] D3D12 Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u, backend=%s, coexist_mochi=%s)",
@@ -2800,7 +2876,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx.runtime_ctx, &running_be);
 
-    const bool can_split = (running_be == ONR_RR_BACKEND_VULKAN) && split_allowed_by_config();
+    const bool can_split = (running_be == ONR_RR_BACKEND_VULKAN) && ctx.allow_split;
     bool split_ok = false;
     bool direct_hooks_ok = false;
     std::string split_why;
@@ -2831,7 +2907,10 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     if (running_be == ONR_RR_BACKEND_D3D12) {
         if (!split_ok) {
             if (!direct_hooks_ok) {
-                log("[openrr] D3D12 Direct: state hooks unavailable; failing evaluation");
+                static std::atomic<bool> logged_unavail{false};
+                if (!logged_unavail.exchange(true, std::memory_order_relaxed)) {
+                    log("[openrr] D3D12 Direct: state hooks unavailable; failing evaluation");
+                }
                 return NVSDK_NGX_Result_Fail;
             }
             const DirectListState* st = direct_state_of(cmd);

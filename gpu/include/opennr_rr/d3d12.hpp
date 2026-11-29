@@ -151,6 +151,7 @@ private:
 
     ID3D12Device* dev_ = nullptr;
     void* ext_ = nullptr;   // IAmdExtD3DDevice5
+    void* adapter3_ = nullptr; // IDXGIAdapter3 (cached in init for low-overhead VRAM queries)
     Device* compiler_ = nullptr;
     std::wstring cache_;
     std::string driver_key_;

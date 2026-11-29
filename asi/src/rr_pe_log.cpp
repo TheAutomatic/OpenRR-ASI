@@ -185,8 +185,8 @@ const char* dred_op(D3D12_AUTO_BREADCRUMB_OP op) {
 
 void log_dred_allocations(const char* label, const D3D12_DRED_ALLOCATION_NODE1* node) {
     for (unsigned i = 0; node && i < 12; ++i, node = node->pNext)
-        log("[d3d12 diag] DRED %s allocation type=%u name=%.200ls",
-            label, unsigned(node->AllocationType), node->ObjectNameW ? node->ObjectNameW : L"");
+        log("[d3d12 diag] DRED %s allocation type=%u name=%.200s",
+            label, unsigned(node->AllocationType), openrr::u8::narrow(node->ObjectNameW).c_str());
 }
 
 }  // namespace
@@ -218,9 +218,9 @@ bool log_d3d12_device_removed(ID3D12Device* device, const char* where) {
             const UINT done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
             if (done >= node->BreadcrumbCount || !node->pCommandHistory) continue;
             ++shown;
-            log("[d3d12 diag] DRED list=%p name=%.200ls queue=%p name=%.200ls completed=%u/%u",
-                static_cast<void*>(node->pCommandList), node->pCommandListDebugNameW ? node->pCommandListDebugNameW : L"",
-                static_cast<void*>(node->pCommandQueue), node->pCommandQueueDebugNameW ? node->pCommandQueueDebugNameW : L"",
+            log("[d3d12 diag] DRED list=%p name=%.200s queue=%p name=%.200s completed=%u/%u",
+                static_cast<void*>(node->pCommandList), openrr::u8::narrow(node->pCommandListDebugNameW).c_str(),
+                static_cast<void*>(node->pCommandQueue), openrr::u8::narrow(node->pCommandQueueDebugNameW).c_str(),
                 done, node->BreadcrumbCount);
             const UINT first = done > 4 ? done - 4 : 0;
             const UINT last = done + std::min<UINT>(5, node->BreadcrumbCount - done);
@@ -232,7 +232,8 @@ bool log_d3d12_device_removed(ID3D12Device* device, const char* where) {
                 for (UINT i = 0; i < node->BreadcrumbContextsCount; ++i) {
                     const auto& context = node->pBreadcrumbContexts[i];
                     if (context.pContextString && wcsncmp(context.pContextString, L"OpenRR:", 7) == 0)
-                        log("[d3d12 diag] DRED marker %u %.200ls", context.BreadcrumbIndex, context.pContextString);
+                        log("[d3d12 diag] DRED marker %u %.200s", context.BreadcrumbIndex,
+                            openrr::u8::narrow(context.pContextString).c_str());
                 }
             }
         }
