@@ -59,6 +59,9 @@ msgstr "백엔드: %s"
 msgid "Backend note: %s"
 msgstr "백엔드 참고: %s"
 
+msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
+msgstr "히스토리 샘플러 폴백 활성 (수동 포스트 블렌딩; openrr-amd.log 확인)"
+
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "해상도: %ux%u -> %ux%u"
 

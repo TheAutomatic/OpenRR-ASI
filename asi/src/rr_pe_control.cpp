@@ -35,9 +35,12 @@ void report(const Status& st) {
     g_state.output_width = st.output_width;
     g_state.output_height = st.output_height;
     g_state.coexist_mochi = st.coexist_mochi ? 1u : 0u;
+    g_state.sampler_fallback = st.sampler_fallback ? 1u : 0u;
     std::snprintf(g_state.weights_source, sizeof(g_state.weights_source), "%s", st.weights_source.c_str());
     std::snprintf(g_state.message, sizeof(g_state.message), "%s", st.message.c_str());
     std::snprintf(g_state.backend_message, sizeof(g_state.backend_message), "%s", st.backend_message.c_str());
+    std::snprintf(g_state.sampler_fallback_reason, sizeof(g_state.sampler_fallback_reason), "%s",
+                  st.sampler_fallback_reason.c_str());
 }
 
 openrr::control::Shared snapshot() {

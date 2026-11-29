@@ -23,6 +23,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
 #include <tlhelp32.h>
 #include <winreg.h>
 #include <cwchar>
@@ -694,73 +695,79 @@ bool query_real_vk_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties& out_pr
     return tid.vendor == 0x1002;
 }
 
-VkPhysicalDevice pick_vk_physical_device(const std::vector<VkPhysicalDevice>& devs, const uint8_t* luid,
-                                         std::string* out_name, uint32_t* out_api_version, bool* out_is_amd) {
-    if (out_name) out_name->clear();
-    if (out_api_version) *out_api_version = 0;
-    if (out_is_amd) *out_is_amd = false;
-    if (devs.empty()) return VK_NULL_HANDLE;
-
-    const bool spoof_sim =
-#ifdef OPENRR_TEST_HOOKS
-        env_flag_on("ONR_TEST_SPOOF_LOADER");
-#else
-        false;
-#endif
-    const char* env_gpu_name = std::getenv("ONR_GPU_NAME");
-    const std::string want_name = env_gpu_name ? env_gpu_name : "";
-
-    struct Cand {
-        VkPhysicalDevice pd = VK_NULL_HANDLE;
-        std::string name;
-        uint32_t api_version = 0;
-        VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
-        bool luid_valid = false;
-        bool luid_match = false;
-        bool is_amd = false;
-        bool is_radv = false;
-        bool has_cm = false;
-        bool has_f8_cm = false;
-        onr::arch::GpuArch arch = onr::arch::GpuArch::Unknown;
-    };
-    std::vector<Cand> cands;
-    cands.reserve(devs.size());
-    for (VkPhysicalDevice pd : devs) {
-        VkPhysicalDeviceProperties p_props{};
-        vkGetPhysicalDeviceProperties(pd, &p_props);
-        bool luid_valid = false;
-        uint8_t dev_luid[VK_LUID_SIZE]{};
-        const TrustedVkIdentity tid = identify_vk_physical_device(pd, &luid_valid, dev_luid);
-        const bool luid_match = luid && luid_valid && !std::memcmp(dev_luid, luid, VK_LUID_SIZE);
-        uint32_t ne = 0;
-        vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
-        std::vector<VkExtensionProperties> exts(ne);
-        if (ne) vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, exts.data());
-        bool has_cm = false, has_f8 = false;
-        for (const auto& x : exts) {
-            if (!std::strcmp(x.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm = true;
-            else if (!std::strcmp(x.extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) has_f8 = true;
+static DxgiAdapterIdentity query_dxgi_adapter_by_luid(const uint8_t luid[VK_LUID_SIZE]) {
+    DxgiAdapterIdentity out{};
+#ifdef _WIN32
+    if (!luid) return out;
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) dxgi = LoadLibraryW(L"dxgi.dll");
+    if (!dxgi) return out;
+    using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    auto create_factory = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    if (!create_factory) return out;
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&fac))) || !fac) return out;
+    LUID win_luid{};
+    std::memcpy(&win_luid, luid, sizeof(win_luid));
+    IDXGIAdapter1* ad = nullptr;
+    if (SUCCEEDED(fac->EnumAdapterByLuid(win_luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&ad))) && ad) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad->GetDesc1(&desc))) {
+            out.vendor_id = desc.VendorId;
+            out.device_id = desc.DeviceId;
+            out.is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            out.valid = true;
         }
-        const bool is_amd = (tid.vendor == 0x1002) ||
-                            (tid.arch != onr::arch::GpuArch::Unknown) ||
-                            (!spoof_sim && has_amd_marker_ext(exts));
-        cands.push_back(Cand{pd, tid.name.empty() ? p_props.deviceName : tid.name, p_props.apiVersion,
-                             p_props.deviceType, luid_valid, luid_match, is_amd, tid.is_radv,
-                             has_cm, has_cm && has_f8, tid.arch});
+        ad->Release();
     }
+    fac->Release();
+#else
+    (void)luid;
+#endif
+    return out;
+}
 
-    const Cand* chosen = nullptr;
-    if (luid) {
+const VkDeviceCandidate* select_vk_device_candidate(const std::vector<VkDeviceCandidate>& cands, bool has_luid,
+                                                    const std::string& want_name,
+                                                    const DxgiAdapterIdentity* dxgi_luid_id,
+                                                    bool* out_luid_fallback) {
+    if (out_luid_fallback) *out_luid_fallback = false;
+    if (cands.empty()) return nullptr;
+
+    const VkDeviceCandidate* chosen = nullptr;
+    if (has_luid) {
         for (const auto& c : cands) {
             if (c.luid_match) { chosen = &c; break; }
         }
         // Linux Wine/Proton + Mesa RADV does not always expose a Win32 adapter LUID matching vkd3d-proton;
         // fall back to AMD priority selection only when RADV lacks a valid LUID, keeping strict LUID
         // matching everywhere a Windows driver supplies valid LUIDs.
-        const bool has_radv_without_luid = std::any_of(cands.begin(), cands.end(), [](const Cand& c) {
+        const bool has_radv_without_luid = std::any_of(cands.begin(), cands.end(), [](const VkDeviceCandidate& c) {
             return c.is_amd && c.is_radv && !c.luid_valid;
         });
-        if (!chosen && !has_radv_without_luid) return VK_NULL_HANDLE;
+        // Windows virtual display / streaming drivers (e.g. GameViewer) can make DXGI expose a secondary LUID
+        // for the same physical discrete GPU while Vulkan only exposes the primary LUID. Only fall back when
+        // DXGI identifies the requested LUID as a non-software AMD GPU (0x1002) with a valid DeviceId AND Vulkan
+        // enumerates exactly one matching discrete AMD GPU with that DeviceId (never guess across dual GPUs).
+        if (!chosen && !has_radv_without_luid) {
+            if (dxgi_luid_id && dxgi_luid_id->valid && !dxgi_luid_id->is_software &&
+                dxgi_luid_id->vendor_id == 0x1002 && dxgi_luid_id->device_id != 0) {
+                const VkDeviceCandidate* unique_dgpu = nullptr;
+                size_t matches = 0;
+                for (const auto& c : cands) {
+                    if (c.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && c.is_amd &&
+                        c.device == dxgi_luid_id->device_id) {
+                        unique_dgpu = &c;
+                        ++matches;
+                    }
+                }
+                if (matches == 1 && unique_dgpu) {
+                    if (out_luid_fallback) *out_luid_fallback = true;
+                    return unique_dgpu;
+                }
+            }
+            return nullptr;
+        }
     }
     if (!chosen) {
         if (!want_name.empty()) {
@@ -802,9 +809,74 @@ VkPhysicalDevice pick_vk_physical_device(const std::vector<VkPhysicalDevice>& de
             }
         }
         // 6. Fallback to first enumerated device only when no AMD candidate matched and no LUID was requested
-        if (!chosen && !luid) chosen = &cands[0];
+        if (!chosen && !has_luid) chosen = &cands[0];
+    }
+    return chosen;
+}
+
+VkPhysicalDevice pick_vk_physical_device(const std::vector<VkPhysicalDevice>& devs, const uint8_t* luid,
+                                         std::string* out_name, uint32_t* out_api_version, bool* out_is_amd,
+                                         bool* out_luid_fallback) {
+    if (out_name) out_name->clear();
+    if (out_api_version) *out_api_version = 0;
+    if (out_is_amd) *out_is_amd = false;
+    if (out_luid_fallback) *out_luid_fallback = false;
+    if (devs.empty()) return VK_NULL_HANDLE;
+
+    const bool spoof_sim =
+#ifdef OPENRR_TEST_HOOKS
+        env_flag_on("ONR_TEST_SPOOF_LOADER");
+#else
+        false;
+#endif
+    const char* env_gpu_name = std::getenv("ONR_GPU_NAME");
+    const std::string want_name = env_gpu_name ? env_gpu_name : "";
+
+    std::vector<VkDeviceCandidate> cands;
+    cands.reserve(devs.size());
+    for (VkPhysicalDevice pd : devs) {
+        VkPhysicalDeviceProperties p_props{};
+        vkGetPhysicalDeviceProperties(pd, &p_props);
+        bool luid_valid = false;
+        uint8_t dev_luid[VK_LUID_SIZE]{};
+        const TrustedVkIdentity tid = identify_vk_physical_device(pd, &luid_valid, dev_luid);
+        const bool luid_match = luid && luid_valid && !std::memcmp(dev_luid, luid, VK_LUID_SIZE);
+        uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
+        std::vector<VkExtensionProperties> exts(ne);
+        if (ne) vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, exts.data());
+        bool has_cm = false, has_f8 = false;
+        for (const auto& x : exts) {
+            if (!std::strcmp(x.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm = true;
+            else if (!std::strcmp(x.extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) has_f8 = true;
+        }
+        const bool is_amd = (tid.vendor == 0x1002) ||
+                            (tid.arch != onr::arch::GpuArch::Unknown) ||
+                            (!spoof_sim && has_amd_marker_ext(exts));
+        const uint32_t vendor = tid.vendor ? tid.vendor : p_props.vendorID;
+        const uint32_t device = tid.device ? tid.device : p_props.deviceID;
+        cands.push_back(VkDeviceCandidate{pd, tid.name.empty() ? p_props.deviceName : tid.name, p_props.apiVersion,
+                                          vendor, device, p_props.deviceType, luid_valid, luid_match, is_amd,
+                                          tid.is_radv, has_cm, has_cm && has_f8, tid.arch});
     }
 
+    DxgiAdapterIdentity dxgi_id{};
+    const DxgiAdapterIdentity* dxgi_id_ptr = nullptr;
+    if (luid) {
+        const bool has_exact = std::any_of(cands.begin(), cands.end(), [](const VkDeviceCandidate& c) {
+            return c.luid_match;
+        });
+        const bool has_radv_without_luid = std::any_of(cands.begin(), cands.end(), [](const VkDeviceCandidate& c) {
+            return c.is_amd && c.is_radv && !c.luid_valid;
+        });
+        if (!has_exact && !has_radv_without_luid) {
+            dxgi_id = query_dxgi_adapter_by_luid(luid);
+            dxgi_id_ptr = &dxgi_id;
+        }
+    }
+
+    const VkDeviceCandidate* chosen = select_vk_device_candidate(cands, luid != nullptr, want_name, dxgi_id_ptr,
+                                                                 out_luid_fallback);
     if (!chosen) return VK_NULL_HANDLE;
     if (out_name) *out_name = chosen->name;
     if (out_api_version) *out_api_version = chosen->api_version;
@@ -1016,7 +1088,8 @@ bool Device::init(std::string& err, const DeviceOptions& opt) {
         vkEnumeratePhysicalDevices(inst_, &n, nullptr);
         std::vector<VkPhysicalDevice> devs(n);
         vkEnumeratePhysicalDevices(inst_, &n, devs.data());
-        phys_ = pick_vk_physical_device(devs, opt.luid);
+        bool luid_fallback = false;
+        phys_ = pick_vk_physical_device(devs, opt.luid, nullptr, nullptr, nullptr, &luid_fallback);
         if (!phys_) throw std::runtime_error(opt.luid ? "no Vulkan device with the adapter's LUID" : "no Vulkan device");
 
         VkPhysicalDeviceProperties props{};
@@ -1031,6 +1104,7 @@ bool Device::init(std::string& err, const DeviceOptions& opt) {
         info_.elf_mach = tid.elf_mach;
         info_.driver_id = tid.driver_id;
         info_.is_radv = tid.is_radv;
+        info_.luid_fallback = luid_fallback;
         ts_period_ns_ = props.limits.timestampPeriod;
         vkGetPhysicalDeviceMemoryProperties(phys_, &memp_);
 

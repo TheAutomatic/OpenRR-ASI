@@ -59,6 +59,9 @@ msgstr "バックエンド：%s"
 msgid "Backend note: %s"
 msgstr "バックエンド補足：%s"
 
+msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
+msgstr "履歴サンプラーがフォールバック中（手動ポスト合成；openrr-amd.log を確認）"
+
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "解像度：%ux%u -> %ux%u"
 

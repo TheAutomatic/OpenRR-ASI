@@ -397,7 +397,12 @@ typedef struct OnrRrDirectStatus {
     uint64_t voutput_bytes;         // live bytes in voutput/doutput
     char fallback_in[128];          // UTF-8 reason if direct inputs fell back (empty when fully direct)
     char fallback_out[128];         // UTF-8 reason if direct output fell back (empty when direct)
+    uint32_t sampler_ok;            // 1 if D3D12 hardware sampler path (post_f_lt) is active, or non-D3D12
+    uint32_t reserved_sampler;      // 0
+    char fallback_sampler[128];     // UTF-8 reason if D3D12 sampler fell back to manual post_f (empty when ok)
 } OnrRrDirectStatus;
+
+#define ONR_RR_DIRECT_STATUS_SIZE_V1 ((uint32_t)offsetof(OnrRrDirectStatus, sampler_ok))
 
 #if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
 __declspec(dllexport)

@@ -140,6 +140,9 @@ public:
     void set_delta_alpha(float a) { dh_alpha_ = a; }
     // the fast post's history taps on the sampler where the device has it (default); off: its hand blend, as on D3D12
     void set_history_sampler(bool on) { sampler_ = on; }
+    I2 internal() const { return internal_; }
+    bool history_sized() const { return hist_[0].addr != 0 && hist_[1].addr != 0; }
+    bool history_sampler_active() const { return sampler_ && hist_img_[0].img && hist_img_[1].img; }
     // the kernel names one mode needs
     static std::vector<std::string> kernel_names(const Weights& w, bool fast);
     // the small levels without barriers between them (optional: without them every level keeps its barrier)

@@ -60,6 +60,9 @@ msgstr "后端：%s"
 msgid "Backend note: %s"
 msgstr "后端说明：%s"
 
+msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
+msgstr "历史采样器已回退（改用手动后处理混合；详见 openrr-amd.log）"
+
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "分辨率：%ux%u -> %ux%u"
 

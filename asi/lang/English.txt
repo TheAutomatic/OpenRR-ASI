@@ -54,6 +54,9 @@ msgstr "Backend: %s"
 msgid "Backend note: %s"
 msgstr "Backend note: %s"
 
+msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
+msgstr "History sampler fallback active (manual post blend; check openrr-amd.log)"
+
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "Resolution: %ux%u -> %ux%u"
 

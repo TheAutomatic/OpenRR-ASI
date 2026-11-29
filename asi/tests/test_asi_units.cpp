@@ -6004,6 +6004,250 @@ static int test_wave_f_redteam_fixes() {
     return 0;
 }
 
+static int test_luid_fallback_and_sampler_status() {
+    // 1. Pure unit tests for select_vk_device_candidate() safe LUID fallback rules
+    {
+        auto make_cand = [](uintptr_t tag, const char* name, uint32_t vendor, uint32_t device,
+                            VkPhysicalDeviceType type, bool luid_valid, bool luid_match, bool is_amd,
+                            onr::arch::GpuArch arch) {
+            onr::VkDeviceCandidate c{};
+            c.pd = reinterpret_cast<VkPhysicalDevice>(tag);
+            c.name = name;
+            c.api_version = VK_API_VERSION_1_3;
+            c.vendor = vendor;
+            c.device = device;
+            c.type = type;
+            c.luid_valid = luid_valid;
+            c.luid_match = luid_match;
+            c.is_amd = is_amd;
+            c.has_cm = true;
+            c.has_f8_cm = (arch == onr::arch::GpuArch::Rdna4);
+            c.arch = arch;
+            return c;
+        };
+
+        // 1a. Exact LUID match: must pick exact candidate with luid_fallback == false
+        {
+            const std::vector<onr::VkDeviceCandidate> cands = {
+                make_cand(0x101, "RX 9070 XT", 0x1002, 0x7550, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, true, onr::arch::GpuArch::Rdna4),
+                make_cand(0x102, "Radeon 780M", 0x1002, 0x15bf, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true, false, true, onr::arch::GpuArch::Rdna3),
+            };
+            bool fb = true;
+            const auto* picked = onr::select_vk_device_candidate(cands, true, "", nullptr, &fb);
+            if (!picked || picked->pd != reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x101)) || fb) {
+                std::fprintf(stderr, "FAIL: exact LUID match picked=%p fb=%d\n", static_cast<const void*>(picked), int(fb));
+                return 1;
+            }
+        }
+
+        // 1b. LUID mismatch + DXGI reports non-software AMD discrete 0x7550 + unique Vulkan discrete 0x7550 (+ iGPU): must fall back safely
+        {
+            const std::vector<onr::VkDeviceCandidate> cands = {
+                make_cand(0x201, "RX 9070 XT", 0x1002, 0x7550, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, false, true, onr::arch::GpuArch::Rdna4),
+                make_cand(0x202, "Radeon 780M", 0x1002, 0x15bf, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true, false, true, onr::arch::GpuArch::Rdna3),
+            };
+            const onr::DxgiAdapterIdentity dxgi{0x1002, 0x7550, false, true};
+            bool fb = false;
+            const auto* picked = onr::select_vk_device_candidate(cands, true, "", &dxgi, &fb);
+            if (!picked || picked->pd != reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x201)) || !fb) {
+                std::fprintf(stderr, "FAIL: unique dGPU LUID fallback picked=%p fb=%d\n", static_cast<const void*>(picked), int(fb));
+                return 1;
+            }
+        }
+
+        // 1c. Dual identical discrete AMD GPUs (0x7550 x2): MUST REFUSE
+        {
+            const std::vector<onr::VkDeviceCandidate> cands = {
+                make_cand(0x301, "RX 9070 XT #1", 0x1002, 0x7550, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, false, true, onr::arch::GpuArch::Rdna4),
+                make_cand(0x302, "RX 9070 XT #2", 0x1002, 0x7550, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, false, true, onr::arch::GpuArch::Rdna4),
+            };
+            const onr::DxgiAdapterIdentity dxgi{0x1002, 0x7550, false, true};
+            bool fb = true;
+            const auto* picked = onr::select_vk_device_candidate(cands, true, "", &dxgi, &fb);
+            if (picked != nullptr || fb) {
+                std::fprintf(stderr, "FAIL: dual identical dGPU fallback must refuse (picked=%p fb=%d)\n", static_cast<const void*>(picked), int(fb));
+                return 1;
+            }
+        }
+
+        // 1d. Mismatched DeviceId (e.g. iGPU 0x15bf), non-AMD (NVIDIA/Intel), software adapter, or invalid DXGI lookup: MUST REFUSE
+        {
+            const std::vector<onr::VkDeviceCandidate> cands = {
+                make_cand(0x401, "RX 9070 XT", 0x1002, 0x7550, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, false, true, onr::arch::GpuArch::Rdna4),
+                make_cand(0x402, "Radeon 780M", 0x1002, 0x15bf, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true, false, true, onr::arch::GpuArch::Rdna3),
+            };
+            const onr::DxgiAdapterIdentity cases[] = {
+                {0x1002, 0x15bf, false, true},   // iGPU DID -> never mis-pick dGPU
+                {0x10DE, 0x2684, false, true},   // NVIDIA
+                {0x8086, 0x56A0, false, true},   // Intel
+                {0x1002, 0x7550, true, true},    // software adapter flag
+                {0x1002, 0x7550, false, false},  // DXGI lookup failed / unknown LUID
+                {0x1002, 0x0000, false, true},   // zero DeviceId
+            };
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                bool fb = true;
+                const auto* picked = onr::select_vk_device_candidate(cands, true, "", &cases[i], &fb);
+                if (picked != nullptr || fb) {
+                    std::fprintf(stderr, "FAIL: unsafe DXGI case %zu must refuse (picked=%p fb=%d)\n",
+                                 i, static_cast<const void*>(picked), int(fb));
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 2. Live Vulkan + DXGI LUID check: fabricated unknown LUID must refuse; any virtual-display aliased AMD dGPU LUID must succeed
+    {
+        openrr::pe::vulkan_entry_points();
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        VkInstance inst = VK_NULL_HANDLE;
+        if (vkCreateInstance(&ici, nullptr, &inst) == VK_SUCCESS && inst) {
+            uint32_t count = 0;
+            vkEnumeratePhysicalDevices(inst, &count, nullptr);
+            std::vector<VkPhysicalDevice> devs(count);
+            if (count) vkEnumeratePhysicalDevices(inst, &count, devs.data());
+
+            const uint8_t bogus_luid[VK_LUID_SIZE] = {0xDE, 0xAD, 0x12, 0x34, 0xBE, 0xEF, 0x56, 0x78};
+            bool fb = true;
+            const VkPhysicalDevice bad = onr::pick_vk_physical_device(devs, bogus_luid, nullptr, nullptr, nullptr, &fb);
+            if (bad != VK_NULL_HANDLE || fb) {
+                vkDestroyInstance(inst, nullptr);
+                std::fprintf(stderr, "FAIL: bogus LUID unexpectedly matched pd=%p fb=%d\n", static_cast<void*>(bad), int(fb));
+                return 1;
+            }
+
+            // Check every DXGI discrete AMD adapter on this machine (including virtual-display aliased LUIDs)
+            uint32_t live_fallback_hits = 0;
+            IDXGIFactory1* fac = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+                for (UINT ai = 0;; ++ai) {
+                    IDXGIAdapter1* ad = nullptr;
+                    if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND || !ad) break;
+                    DXGI_ADAPTER_DESC1 desc{};
+                    if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                        desc.VendorId == 0x1002 && desc.DedicatedVideoMemory >= (4ull << 30)) {
+                        uint8_t ad_luid[VK_LUID_SIZE]{};
+                        std::memcpy(ad_luid, &desc.AdapterLuid, sizeof(desc.AdapterLuid));
+                        bool used_fb = false;
+                        const VkPhysicalDevice pd = onr::pick_vk_physical_device(devs, ad_luid, nullptr, nullptr, nullptr, &used_fb);
+                        if (!pd) {
+                            ad->Release();
+                            fac->Release();
+                            vkDestroyInstance(inst, nullptr);
+                            std::fprintf(stderr, "FAIL: DXGI discrete AMD adapter[%u] LUID %08lx:%08lx did not resolve in Vulkan\n",
+                                         ai, static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                                         static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+                            return 1;
+                        }
+                        if (used_fb) ++live_fallback_hits;
+                    }
+                    ad->Release();
+                }
+                fac->Release();
+            }
+            vkDestroyInstance(inst, nullptr);
+            std::printf("[PASS] LUID unique-dGPU fallback & multi-GPU/unknown refusal (live_fallback_hits=%u)\n",
+                        live_fallback_hits);
+        }
+    }
+
+    // 3. OnrRrDirectStatus v1/v2 ABI backward-compatibility & D3D12 sampler_ok / fallback_sampler reporting
+    {
+        static_assert(ONR_RR_DIRECT_STATUS_SIZE_V1 < sizeof(OnrRrDirectStatus),
+                      "OnrRrDirectStatus v2 tail must extend beyond v1 size");
+        const std::filesystem::path dlssd = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+        wchar_t self_exe[MAX_PATH]{};
+        std::filesystem::path bdir = "build/asi";
+        if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+            const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+            if (std::filesystem::exists(exe_dir / "stage" / "openrr-amd" / "shaders"))
+                bdir = exe_dir;
+        }
+        const auto sdir = bdir / "stage" / "openrr-amd";
+        OnrRrApi4 api{};
+        if (std::filesystem::exists(dlssd) && std::filesystem::exists(sdir / "shaders") &&
+            OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api.v3.v2.v1) == ONR_RR_OK) {
+            IDXGIFactory6* fac = nullptr;
+            ID3D12Device* d3d = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+                IDXGIAdapter1* ad = nullptr;
+                if (SUCCEEDED(fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad))) && ad) {
+                    if (FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d)))) d3d = nullptr;
+                    ad->Release();
+                }
+                fac->Release();
+            }
+            if (d3d) {
+                const char* prev_no_sampler = std::getenv("ONR_RR_NO_SAMPLER");
+                const std::string saved_no_sampler = prev_no_sampler ? prev_no_sampler : "";
+                struct RestoreNoSampler {
+                    std::string v;
+                    bool had;
+                    ~RestoreNoSampler() { _putenv_s("ONR_RR_NO_SAMPLER", had ? v.c_str() : ""); }
+                } env_guard{saved_no_sampler, prev_no_sampler != nullptr};
+
+                const auto logp = (bdir / "audit-sampler-status.log").wstring();
+                auto run_check = [&](bool force_no_sampler, uint32_t& out_sampler_ok, std::string& out_reason) -> bool {
+                    _putenv_s("ONR_RR_NO_SAMPLER", force_no_sampler ? "1" : "");
+                    OnrRrCreateInfo ci{};
+                    ci.size = sizeof ci;
+                    ci.d3d12_device = d3d;
+                    ci.max_render_width = ci.max_render_height = 64;
+                    ci.output_width = ci.output_height = 64;
+                    ci.dlssd_path = dlssd.c_str();
+                    ci.data_dir = sdir.c_str();
+                    ci.log_path = logp.c_str();
+                    ci.backend = ONR_RR_BACKEND_CHOICE_D3D12;
+                    void* ctx = nullptr;
+                    if (api.v3.v2.v1.Create(&ci, &ctx) != ONR_RR_OK || !ctx) return false;
+
+                    // v1-sized struct check: must accept ONR_RR_DIRECT_STATUS_SIZE_V1 without overwriting v2 tail
+                    OnrRrDirectStatus ds_v1{};
+                    std::memset(&ds_v1, 0xA5, sizeof(ds_v1));
+                    ds_v1.size = ONR_RR_DIRECT_STATUS_SIZE_V1;
+                    const int32_t rc_v1 = OnrRrGetDirectStatus(ctx, &ds_v1);
+                    const bool tail_untouched = (ds_v1.sampler_ok == 0xA5A5A5A5u &&
+                                                 static_cast<unsigned char>(ds_v1.fallback_sampler[0]) == 0xA5u);
+
+                    OnrRrDirectStatus ds_v2{};
+                    ds_v2.size = sizeof(ds_v2);
+                    const int32_t rc_v2 = OnrRrGetDirectStatus(ctx, &ds_v2);
+                    out_sampler_ok = ds_v2.sampler_ok;
+                    out_reason = ds_v2.fallback_sampler;
+
+                    api.v3.v2.v1.Destroy(ctx);
+                    return rc_v1 == ONR_RR_OK && tail_untouched && rc_v2 == ONR_RR_OK;
+                };
+
+                uint32_t ok_off = 99, ok_on = 99;
+                std::string why_off, why_on;
+                const bool pass_off = run_check(true, ok_off, why_off);
+                const bool pass_on = run_check(false, ok_on, why_on);
+                d3d->Release();
+                std::error_code ec_rm;
+                std::filesystem::remove(logp, ec_rm);
+
+                if (!pass_off || ok_off != 0 || why_off.find("ONR_RR_NO_SAMPLER") == std::string::npos) {
+                    std::fprintf(stderr, "FAIL: sampler=0 status check pass=%d sampler_ok=%u reason='%s'\n",
+                                 int(pass_off), ok_off, why_off.c_str());
+                    return 1;
+                }
+                if (!pass_on || ok_on != 1 || !why_on.empty()) {
+                    std::fprintf(stderr, "FAIL: sampler=1 status check pass=%d sampler_ok=%u reason='%s'\n",
+                                 int(pass_on), ok_on, why_on.c_str());
+                    return 1;
+                }
+                std::printf("[PASS] OnrRrDirectStatus v1/v2 ABI & sampler fallback status (off='%s', on=ok)\n",
+                            why_off.c_str());
+            }
+        }
+    }
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -6036,6 +6280,7 @@ int main() {
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
     if (test_wave_f_redteam_fixes() != 0) return 1;
+    if (test_luid_fallback_and_sampler_status() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

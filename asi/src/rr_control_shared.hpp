@@ -21,10 +21,12 @@ struct Shared {
     uint32_t render_width = 0, render_height = 0;
     uint32_t output_width = 0, output_height = 0;
     uint32_t coexist_mochi = 0;    // 1 if dlssnr-amd*.asi is detected in the process
+    uint32_t sampler_fallback = 0; // 1 if D3D12 hardware sampler fell back to manual post_f
     char asi_build[64]{};
     char weights_source[260]{};
     char message[256]{};
     char backend_message[128]{};
+    char sampler_fallback_reason[128]{};
 };
 
 } // namespace openrr::control

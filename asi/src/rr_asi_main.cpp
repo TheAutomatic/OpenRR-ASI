@@ -2435,6 +2435,14 @@ void update_status_from_context(const RrContext& ctx) {
     st.output_width = info.output_width ? info.output_width : ctx.output_w;
     st.output_height = info.output_height ? info.output_height : ctx.output_h;
     st.coexist_mochi = coexist_mochi_detected();
+    if (info.backend == ONR_RR_BACKEND_D3D12) {
+        OnrRrDirectStatus ds{};
+        ds.size = sizeof(ds);
+        if (OnrRrGetDirectStatus(ctx.runtime_ctx, &ds) == ONR_RR_OK && ds.sampler_ok == 0) {
+            st.sampler_fallback = true;
+            st.sampler_fallback_reason = ds.fallback_sampler;
+        }
+    }
     st.weights_source = info.weights_source;
     st.message = info.message;
     st.backend_message = info.backend_message;

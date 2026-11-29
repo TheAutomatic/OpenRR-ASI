@@ -435,6 +435,13 @@ struct TabState {
             if (st.backend_message[0]) {
                 g_api->TextDisabled(fmt(tr("Backend note: %s"), st.backend_message).c_str());
             }
+            if (st.state == ONR_RR_STATE_READY && st.backend == ONR_RR_BACKEND_D3D12 && st.sampler_fallback) {
+                g_api->TextColored(0.95f, 0.78f, 0.25f, 1.0f,
+                                   tr("History sampler fallback active (manual post blend; check openrr-amd.log)"));
+                if (st.sampler_fallback_reason[0]) {
+                    g_api->ItemTooltip(st.sampler_fallback_reason);
+                }
+            }
             if (st.render_width && st.output_width) {
                 g_api->Text(fmt(tr("Resolution: %ux%u -> %ux%u"),
                                 st.render_width, st.render_height, st.output_width, st.output_height)

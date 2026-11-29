@@ -513,6 +513,8 @@ struct Ctx {
     std::string d3d_message;           // why it is not used
     Kernels dkern;                     // ingest, pack, d3d_ingest, d3d_pack, selftest on dx
     bool direct_ok = false;            // d3d_ingest / d3d_pack read and write the game's textures (their check passed)
+    bool sampler_ok = true;            // D3D12: true once init_sampler()+d3d_check_sampler() pass; false on post_f fallback
+    std::string last_fallback_sampler; // D3D12: reason why post fell back to manual post_f (empty when sampler_ok)
     Buffer dinput, doutput, dimage;    // the guides' copies, the output's rows, the denoised image (hop)
     uint64_t drecords = 0;             // recordings into the game's lists (dx ring slots)
     // the last footprint per guide slot: GetCopyableFootprints only when the texture's description or offset changes
@@ -1922,7 +1924,8 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         c->lite_has_fp8 = c->dev.info().fp8_coopmat;
         // timestamps only at the submit's boundaries: one around every dispatch serialises the ones without a barrier
         c->dev.set_stamps(g_stamps);
-        g_log("Vulkan device: %s, driver %s", c->dev.info().name.c_str(), c->dev.info().driver_info.c_str());
+        g_log("Vulkan device: %s, driver %s%s", c->dev.info().name.c_str(), c->dev.info().driver_info.c_str(),
+              c->dev.info().luid_fallback ? " (matched via unique discrete AMD GPU fallback after LUID mismatch)" : "");
         std::string why = gpu_reason(c->dev, c->shader_dir);
         if (!why.empty()) {
             destroy_ctx(c);
@@ -1942,6 +1945,8 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
                       utf8(c->cache_dir).c_str());
             } catch (const std::exception& e) {
                 if (c->aco_strict || choice == ONR_RR_BACKEND_CHOICE_D3D12) throw;
+                c->sampler_ok = true;
+                c->last_fallback_sampler.clear();
                 c->d3d_message = e.what();
                 g_log("backend: Vulkan, the D3D12 path is not usable here: %s", e.what());
                 resolve_compiler(c, true);
@@ -2993,7 +2998,9 @@ void d3d_setup(Ctx* c) {
         }
     }
     if (!why.empty()) dx->sampler_off();
-    if (dx->sampler_ready()) g_log("D3D12 backend: the post samples its history through the sampler, as on Vulkan (check passed)");
+    c->sampler_ok = dx->sampler_ready();
+    c->last_fallback_sampler = c->sampler_ok ? std::string{} : why;
+    if (c->sampler_ok) g_log("D3D12 backend: the post samples its history through the sampler, as on Vulkan (check passed)");
     else g_log("D3D12 backend: the post blends its history by hand (%s)", why.c_str());
     unload.d = nullptr;
     c->dx = std::move(dx);
@@ -4113,11 +4120,12 @@ extern "C" int32_t OnrRrGetGpuTiming(void* context, float* raw_last, float* raw_
 }
 
 extern "C" int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out) {
-    if (!context || !out || out->size < sizeof(OnrRrDirectStatus)) return ONR_RR_INVALID_ARGUMENT;
+    if (!context || !out || out->size < ONR_RR_DIRECT_STATUS_SIZE_V1) return ONR_RR_INVALID_ARGUMENT;
     auto* c = static_cast<Ctx*>(context);
     std::lock_guard l(c->m);
     const uint32_t sz = out->size;
-    std::memset(out, 0, sizeof(OnrRrDirectStatus));
+    const uint32_t clear_sz = sz < sizeof(OnrRrDirectStatus) ? sz : uint32_t(sizeof(OnrRrDirectStatus));
+    std::memset(out, 0, clear_sz);
     out->size = sz;
     out->direct_ok = c->direct_ok ? 1u : 0u;
     out->direct_in_active = c->last_direct_in ? 1u : 0u;
@@ -4142,6 +4150,23 @@ extern "C" int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out) {
     out->out16_bytes = c->out16.addr ? c->out16.size : 0;
     copy_str(out->fallback_in, sizeof(out->fallback_in), c->last_fallback_in);
     copy_str(out->fallback_out, sizeof(out->fallback_out), c->last_fallback_out);
+    if (sz >= sizeof(OnrRrDirectStatus)) {
+        bool sampler_ok = c->sampler_ok;
+        std::string sampler_reason = c->last_fallback_sampler;
+        if (sampler_ok && c->engine_ready && c->engine.history_sized() && !c->engine.history_sampler_active()) {
+            sampler_ok = false;
+            if (getenv("ONR_RR_NO_SAMPLER")) {
+                sampler_reason = "turned off (ONR_RR_NO_SAMPLER)";
+            } else {
+                const I2 hi = c->engine.internal();
+                char buf[128];
+                snprintf(buf, sizeof buf, "history image alias unavailable for %dx%d", hi.x, hi.y);
+                sampler_reason = buf;
+            }
+        }
+        out->sampler_ok = sampler_ok ? 1u : 0u;
+        copy_str(out->fallback_sampler, sizeof(out->fallback_sampler), sampler_reason);
+    }
     return ONR_RR_OK;
 }
 

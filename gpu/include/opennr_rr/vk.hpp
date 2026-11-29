@@ -61,6 +61,7 @@ struct DeviceInfo {
     uint32_t elf_mach = 0;
     uint32_t driver_id = 0;
     bool is_radv = false;
+    bool luid_fallback = false;
 };
 
 // luid: pick the adapter with this LUID (8 bytes) instead of the first discrete AMD GPU. interop: also enable the
@@ -360,9 +361,38 @@ TrustedVkIdentity identify_vk_physical_device(VkPhysicalDevice pd, bool* out_lui
 bool query_real_vk_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties& out_props,
                          VkPhysicalDeviceDriverProperties& out_drv,
                          VkPhysicalDeviceIDProperties* out_id = nullptr);
+struct DxgiAdapterIdentity {
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    bool is_software = false;
+    bool valid = false;
+};
+
+struct VkDeviceCandidate {
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    std::string name;
+    uint32_t api_version = 0;
+    uint32_t vendor = 0;
+    uint32_t device = 0;
+    VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    bool luid_valid = false;
+    bool luid_match = false;
+    bool is_amd = false;
+    bool is_radv = false;
+    bool has_cm = false;
+    bool has_f8_cm = false;
+    onr::arch::GpuArch arch = onr::arch::GpuArch::Unknown;
+};
+
+// Pure candidate selector shared by pick_vk_physical_device() and unit tests.
+const VkDeviceCandidate* select_vk_device_candidate(const std::vector<VkDeviceCandidate>& cands, bool has_luid,
+                                                    const std::string& want_name,
+                                                    const DxgiAdapterIdentity* dxgi_luid_id = nullptr,
+                                                    bool* out_luid_fallback = nullptr);
+
 // Shared physical device selector used by both cheap capability checks and Device::init.
 VkPhysicalDevice pick_vk_physical_device(const std::vector<VkPhysicalDevice>& devs, const uint8_t* luid,
                                          std::string* out_name = nullptr, uint32_t* out_api_version = nullptr,
-                                         bool* out_is_amd = nullptr);
+                                         bool* out_is_amd = nullptr, bool* out_luid_fallback = nullptr);
 
 }  // namespace onr
