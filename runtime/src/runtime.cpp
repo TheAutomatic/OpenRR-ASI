@@ -3041,24 +3041,36 @@ void d3d_ensure(Ctx* c, Buffer& b, UINT64 n) {
     b = c->dx->create(n);
 }
 
-// The typed view d3d_ingest reads a guide through, or UNKNOWN when its texel fetch might not give the bits tf_read
-// gives: float formats convert exactly; 8-bit unorm only into the albedos, which pack it back to the same bytes.
-DXGI_FORMAT direct_view(DXGI_FORMAT f, int slot) {
+// The typed SRV format d3d_ingest / direct guides read a guide through, or UNKNOWN when a resource must be copied
+// (e.g. non-typeless D16/D24 depth formats that D3D12 forbids SRVs on). Hardware SHADER_LOAD support is also checked
+// in d3d_plan_direct().
+DXGI_FORMAT direct_view(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
     case DXGI_FORMAT_R11G11B10_FLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
     case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: return DXGI_FORMAT_R16G16_FLOAT;
     case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R16G16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
+    case DXGI_FORMAT_R16G16_SNORM: return DXGI_FORMAT_R16G16_SNORM;
     case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: return DXGI_FORMAT_R16_FLOAT;
     case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM:
-        return slot == G_ALBEDO || slot == G_SPEC ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_UNKNOWN;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM:
-        return slot == G_ALBEDO || slot == G_SPEC ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_UNKNOWN;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -3074,8 +3086,15 @@ void d3d_plan_direct(Ctx* c, Job& j, std::vector<D3D12_RESOURCE_BARRIER>& back) 
         if (!j.in[i].present || i >= 16) continue;   // views 0..15 only
         D3D12_RESOURCE_DESC rd = static_cast<ID3D12Resource*>(tex[i]->resource)->GetDesc();
         if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.SampleDesc.Count == 1 &&
-            !(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-            view[i] = direct_view(rd.Format, i);
+            !(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+            const DXGI_FORMAT vf = direct_view(rd.Format);
+            if (vf != DXGI_FORMAT_UNKNOWN) {
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{vf};
+                if (SUCCEEDED(c->d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) &&
+                    (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
+                    view[i] = vf;
+            }
+        }
     }
     for (int i = 0; i < G_COUNT; ++i)
         for (int k = 0; k < G_COUNT; ++k)
@@ -3120,22 +3139,35 @@ void d3d_copy_inputs(Ctx* c, Job& j) {
     }
 }
 
-// d3d_pack straight into the output: an rgba16f texture that takes a UAV (the store keeps the bits); r set up, the
+// d3d_downsample / d3d_pack straight into the output: any linear colour texture that takes a typed UAV store
+// (sRGB and R9G9B9E5 stay on the software pack path because hardware UAV stores do not encode them); r set up, the
 // texture moved into UNORDERED_ACCESS (back: the move to undo). False: the rows go through doutput and a copy.
 DXGI_FORMAT direct_uav_format(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
 
-bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_BARRIER>& back) {
+bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_BARRIER>& back, bool check_input_alias = true) {
     auto* out = static_cast<ID3D12Resource*>(j.f.output.resource);
     D3D12_RESOURCE_DESC od = out->GetDesc();
     const DXGI_FORMAT uav_fmt = direct_uav_format(od.Format);
     if (!c->direct_ok || uav_fmt == DXGI_FORMAT_UNKNOWN || !(od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
         od.SampleDesc.Count != 1 || j.f.output.x > 65535 || j.f.output.y > 65535)
         return false;
+    if (check_input_alias) {
+        const OnrRrTexture* tex[G_COUNT];
+        frame_textures(j.f, tex);
+        for (int i = 0; i < G_COUNT; ++i)
+            if (j.in[i].present && j.in[i].direct && tex[i]->resource == out) return false;
+    }
     D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{uav_fmt};
     if (FAILED(c->d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ||
         !(fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
@@ -3285,14 +3317,20 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
             if(!c->trace.path.empty() && direct_out)c->trace.texture(d,"output",static_cast<ID3D12Resource*>(j->f.output.resource),
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,j->f.output.x,j->f.output.y,c->out_size.x,c->out_size.y);
             if (!hop) {
-                if (direct_out) d.barrier();
-                else {
+                if (direct_out) {
+                    d.barrier();
+                    d.stamp();
+                    if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
+                } else {
+                    if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
                     rr_marker(r.diagnostic_list, L"OpenRR: copy output texture");
                     d3d_copy_output(c, *j);
+                    d.stamp();
                 }
+            } else {
+                d.stamp();
+                if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
             }
-            d.stamp();
-            if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
             rr_marker(r.diagnostic_list, L"OpenRR: recording complete");
         } catch (...) {
             D3dRuntimeTraceAccess::hook(d) = {};
@@ -3371,7 +3409,7 @@ int32_t RecordPost(void* ctx, void* job, void* list, uint32_t format) {
         try {
             d.stamp();
             if (c->direct_ok) r.pack = "d3d_pack";
-            const bool direct_out = d3d_direct_output(c, j, r, back);
+            const bool direct_out = d3d_direct_output(c, j, r, back, /*check_input_alias=*/false);
             if (!direct_out) {
                 d3d_ensure(c, c->doutput, j.out_bytes);
                 r.output = c->doutput.addr;
@@ -3612,17 +3650,27 @@ void vk_barrier(VkCommandBuffer cb, const VkMemoryBarrier2& mb, const std::vecto
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-// as direct_view: the formats whose texel fetch gives the bits tf_read gives
-bool vk_direct_format(VkFormat f, int slot) {
+// as direct_view: any linear float / SNORM / UNORM / sRGB format whose hardware texelFetch matches tf_read
+bool vk_direct_format(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_D16_UNORM: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_X8_D24_UNORM_PACK32:
     case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
         return true;
-    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-        return slot == G_ALBEDO || slot == G_SPEC;
     default: return false;
     }
+}
+
+bool vk_direct_output_tf(Tf t) {
+    return t == TF_RGBA16F || t == TF_RGBA32F || t == TF_R11G11B10F || t == TF_RGB10A2 ||
+           t == TF_RGBA8 || t == TF_BGRA8 || t == TF_RGBA16;
 }
 
 bool vk_sampled_layout(VkImageLayout l, VkFormat f) {
@@ -3668,7 +3716,12 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
         const bool view_ok = im.view != 0;
         const bool usage_ok = (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         const bool lay_ok = vk_sampled_layout(lay, fmt);
-        const bool fmt_ok = vk_direct_format(fmt, i);
+        bool fmt_ok = vk_direct_format(fmt);
+        if (fmt_ok && c->dev.physical()) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(c->dev.physical(), fmt, &fp);
+            fmt_ok = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        }
         const bool rect_ok = tex[i]->x <= 65535 && tex[i]->y <= 65535 &&
                              uint64_t(tex[i]->x) + j.f.render_width <= im.width &&
                              uint64_t(tex[i]->y) + j.f.render_height <= im.height;
@@ -3719,7 +3772,20 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
     }
     auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
     const VkImageLayout lay = vk_layout(c, G_COUNT, j.f.output.state);
-    if (j.out_tf != TF_RGBA16F) { fallback_reason = "output format != RGBA16F (" + std::to_string(im.format) + ")"; return false; }
+    if (!vk_direct_output_tf(j.out_tf)) { fallback_reason = "output format needs software pack (" + std::to_string(im.format) + ")"; return false; }
+    if (c->dev.physical()) {
+        VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
+        vkGetPhysicalDeviceFormatProperties2(c->dev.physical(), VkFormat(im.format), &fp2);
+        const VkFormatFeatureFlags2 need = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+        const bool ok_fmt = fp3.optimalTilingFeatures
+                                ? (fp3.optimalTilingFeatures & need) == need
+                                : (fp2.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+        if (!ok_fmt) {
+            fallback_reason = "output format lacks formatless storage write (" + std::to_string(im.format) + ")";
+            return false;
+        }
+    }
     if (!im.view) { fallback_reason = "output null VkImageView"; return false; }
     if (!(im.usage & VK_IMAGE_USAGE_STORAGE_BIT)) { fallback_reason = "output missing STORAGE_BIT"; return false; }
     if (lay != VK_IMAGE_LAYOUT_GENERAL) { fallback_reason = "output layout != GENERAL (" + std::to_string(unsigned(lay)) + ")"; return false; }
@@ -3736,7 +3802,7 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
         }
     }
     c->dev.set_view(16, reinterpret_cast<VkImageView>(im.view), VK_IMAGE_LAYOUT_GENERAL);
-    r.out_fmt = TF_RGBA16F | 256u, r.out_pitch = j.f.output.x | j.f.output.y << 16;
+    r.out_fmt = uint32_t(j.out_tf) | 256u, r.out_pitch = j.f.output.x | j.f.output.y << 16;
     return true;
 }
 

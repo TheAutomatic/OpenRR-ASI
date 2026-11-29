@@ -6143,6 +6143,31 @@ static int test_luid_fallback_and_sampler_status() {
                             return 1;
                         }
                         if (used_fb) ++live_fallback_hits;
+                        // Verify Vulkan 1.3 formatless storage write features on discrete AMD GPU
+                        const VkFormat vk_out_fmts[] = {
+                            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                            VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+                        };
+                        const VkFormatFeatureFlags2 need_vk = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                                                              VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+                        uint32_t vk_st_ok = 0;
+                        for (VkFormat vf : vk_out_fmts) {
+                            VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+                            VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
+                            vkGetPhysicalDeviceFormatProperties2(pd, vf, &fp2);
+                            const bool ok_f = fp3.optimalTilingFeatures
+                                                  ? (fp3.optimalTilingFeatures & need_vk) == need_vk
+                                                  : (fp2.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+                            if (ok_f) ++vk_st_ok;
+                        }
+                        if (vk_st_ok < 6) {
+                            ad->Release();
+                            fac->Release();
+                            vkDestroyInstance(inst, nullptr);
+                            std::fprintf(stderr, "FAIL: Vulkan formatless storage write supported on only %u/7 linear formats\n", vk_st_ok);
+                            return 1;
+                        }
                     }
                     ad->Release();
                 }
@@ -6226,22 +6251,303 @@ static int test_luid_fallback_and_sampler_status() {
                 std::string why_off, why_on;
                 const bool pass_off = run_check(true, ok_off, why_off);
                 const bool pass_on = run_check(false, ok_on, why_on);
-                d3d->Release();
                 std::error_code ec_rm;
                 std::filesystem::remove(logp, ec_rm);
 
                 if (!pass_off || ok_off != 0 || why_off.find("ONR_RR_NO_SAMPLER") == std::string::npos) {
+                    d3d->Release();
                     std::fprintf(stderr, "FAIL: sampler=0 status check pass=%d sampler_ok=%u reason='%s'\n",
                                  int(pass_off), ok_off, why_off.c_str());
                     return 1;
                 }
                 if (!pass_on || ok_on != 1 || !why_on.empty()) {
+                    d3d->Release();
                     std::fprintf(stderr, "FAIL: sampler=1 status check pass=%d sampler_ok=%u reason='%s'\n",
                                  int(pass_on), ok_on, why_on.c_str());
                     return 1;
                 }
                 std::printf("[PASS] OnrRrDirectStatus v1/v2 ABI & sampler fallback status (off='%s', on=ok)\n",
                             why_off.c_str());
+
+                // ---- Direct SDR/HDR output UAV & SNORM/R11G11B10 input SRV regression (CONTROL Resonant + all linear color formats) ----
+                {
+                    ID3D12Device* d3d2 = d3d;
+                    ID3D12CommandQueue* cq = nullptr;
+                    ID3D12CommandAllocator* ca = nullptr;
+                    ID3D12GraphicsCommandList* cl = nullptr;
+                    ID3D12Fence* fen = nullptr;
+                    D3D12_COMMAND_QUEUE_DESC qd{};
+                    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                    d3d2->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq));
+                    d3d2->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca));
+                    d3d2->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl));
+                    cl->Close();
+                    d3d2->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fen));
+                    HANDLE fev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    UINT64 fv = 0;
+                    auto wait_q = [&]() {
+                        cq->Signal(fen, ++fv);
+                        if (fen->GetCompletedValue() < fv) {
+                            fen->SetEventOnCompletion(fv, fev);
+                            WaitForSingleObject(fev, 10000);
+                        }
+                    };
+                    auto mk_tex = [&](UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
+                        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                        D3D12_RESOURCE_DESC rd{};
+                        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                        rd.Width = w;
+                        rd.Height = h;
+                        rd.DepthOrArraySize = 1;
+                        rd.MipLevels = 1;
+                        rd.Format = fmt;
+                        rd.SampleDesc.Count = 1;
+                        rd.Flags = fl;
+                        ID3D12Resource* r = nullptr;
+                        d3d2->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r));
+                        return r;
+                    };
+                    auto upload_r11 = [&](ID3D12Resource* dst, UINT w, UINT h, uint32_t packed_texel) {
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                        UINT64 total = 0;
+                        D3D12_RESOURCE_DESC rd = dst->GetDesc();
+                        d3d2->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+                        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+                        D3D12_RESOURCE_DESC bd{};
+                        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        bd.Width = total;
+                        bd.Height = 1;
+                        bd.DepthOrArraySize = 1;
+                        bd.MipLevels = 1;
+                        bd.SampleDesc.Count = 1;
+                        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        ID3D12Resource* up = nullptr;
+                        d3d2->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up));
+                        uint8_t* ptr = nullptr;
+                        up->Map(0, nullptr, reinterpret_cast<void**>(&ptr));
+                        for (UINT y = 0; y < h; ++y) {
+                            auto* row = reinterpret_cast<uint32_t*>(ptr + y * fp.Footprint.RowPitch);
+                            for (UINT x = 0; x < w; ++x) row[x] = packed_texel;
+                        }
+                        up->Unmap(0, nullptr);
+                        ca->Reset();
+                        cl->Reset(ca, nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+                        cl->ResourceBarrier(1, &b);
+                        D3D12_TEXTURE_COPY_LOCATION dloc{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        D3D12_TEXTURE_COPY_LOCATION sloc{up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                        sloc.PlacedFootprint = fp;
+                        cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        cl->ResourceBarrier(1, &b);
+                        cl->Close();
+                        ID3D12CommandList* lists[] = {cl};
+                        cq->ExecuteCommandLists(1, lists);
+                        wait_q();
+                        up->Release();
+                    };
+                    auto readback_px0 = [&](ID3D12Resource* src, D3D12_RESOURCE_STATES st, uint8_t out16[16]) {
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                        UINT64 total = 0;
+                        D3D12_RESOURCE_DESC rd = src->GetDesc();
+                        d3d2->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+                        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+                        D3D12_RESOURCE_DESC bd{};
+                        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        bd.Width = total;
+                        bd.Height = 1;
+                        bd.DepthOrArraySize = 1;
+                        bd.MipLevels = 1;
+                        bd.SampleDesc.Count = 1;
+                        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        ID3D12Resource* rb = nullptr;
+                        d3d2->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
+                        ca->Reset();
+                        cl->Reset(ca, nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        cl->ResourceBarrier(1, &b);
+                        D3D12_TEXTURE_COPY_LOCATION dloc{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                        dloc.PlacedFootprint = fp;
+                        D3D12_TEXTURE_COPY_LOCATION sloc{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        cl->ResourceBarrier(1, &b);
+                        cl->Close();
+                        ID3D12CommandList* lists[] = {cl};
+                        cq->ExecuteCommandLists(1, lists);
+                        wait_q();
+                        uint8_t* ptr = nullptr;
+                        rb->Map(0, nullptr, reinterpret_cast<void**>(&ptr));
+                        std::memcpy(out16, ptr, 16);
+                        rb->Unmap(0, nullptr);
+                        rb->Release();
+                    };
+
+                    constexpr UINT kW = 64, kH = 64;
+                    // CONTROL Resonant exact guide formats: Color=R11G11B10F, Normals=R8G8B8A8_SNORM, Albedo/Spec=RGBA8, Depth=R32_TYPELESS, MV=RG16F
+                    ID3D12Resource* t_col = mk_tex(kW, kH, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ID3D12Resource* t_alb = mk_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ID3D12Resource* t_spc = mk_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ID3D12Resource* t_nrm = mk_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_SNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ID3D12Resource* t_dep = mk_tex(kW, kH, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    ID3D12Resource* t_mv  = mk_tex(kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    if (!t_col || !t_alb || !t_spc || !t_nrm || !t_dep || !t_mv) {
+                        std::fprintf(stderr, "FAIL: mk_tex failed col=%p alb=%p spc=%p nrm=%p dep=%p mv=%p\n",
+                                     t_col, t_alb, t_spc, t_nrm, t_dep, t_mv);
+                        return 1;
+                    }
+                    // R11G11B10F texel: R=1.0 (0x3c0), G=0.5 (0x380), B=0.25 (0x1a0) -> 0x3c0 | (0x380 << 11) | (0x1a0 << 22)
+                    const uint32_t kR11Val = 0x3c0u | (0x380u << 11) | (0x1a0u << 22);
+                    upload_r11(t_col, kW, kH, kR11Val);
+
+                    struct OutFmtCase {
+                        DXGI_FORMAT fmt;
+                        const char* name;
+                        bool expect_direct;
+                    };
+                    const OutFmtCase kOutCases[] = {
+                        {DXGI_FORMAT_R16G16B16A16_FLOAT, "RGBA16F", true},
+                        {DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10F", true},
+                        {DXGI_FORMAT_R32G32B32A32_FLOAT, "RGBA32F", true},
+                        {DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2", true},
+                        {DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8", true},
+                        {DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA8", true},
+                        {DXGI_FORMAT_R16G16B16A16_UNORM, "RGBA16", true},
+                        {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "RGBA8_SRGB", false},
+                    };
+
+                    OnrRrCreateInfo ci2{};
+                    ci2.size = sizeof(ci2);
+                    ci2.d3d12_device = d3d2;
+                    ci2.max_render_width = kW;
+                    ci2.max_render_height = kH;
+                    ci2.output_width = kW;
+                    ci2.output_height = kH;
+                    ci2.dlssd_path = dlssd.c_str();
+                    ci2.data_dir = sdir.c_str();
+                    ci2.log_path = logp.c_str();
+                    ci2.backend = ONR_RR_BACKEND_CHOICE_D3D12;
+                    void* ctx2 = nullptr;
+                    if (api.v3.v2.v1.Create(&ci2, &ctx2) != ONR_RR_OK || !ctx2) {
+                        std::fprintf(stderr, "FAIL: Create() for direct format matrix\n");
+                        return 1;
+                    }
+                    OnrRrDirectStatus ds0{};
+                    ds0.size = sizeof(ds0);
+                    OnrRrGetDirectStatus(ctx2, &ds0);
+                    if (!ds0.direct_ok) {
+                        std::fprintf(stderr, "FAIL: direct_ok=0 on D3D12 direct format matrix\n");
+                        return 1;
+                    }
+                    int direct_verified = 0;
+                    for (const auto& tc : kOutCases) {
+                        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{tc.fmt};
+                        const bool hw_uav = SUCCEEDED(d3d2->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) &&
+                                            (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+                                            (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+                        const bool want_direct = tc.expect_direct && hw_uav;
+                        const D3D12_RESOURCE_FLAGS ofl = want_direct ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+                        const D3D12_RESOURCE_STATES ost = want_direct ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON;
+                        ID3D12Resource* t_out = mk_tex(kW, kH, tc.fmt, ofl, ost);
+                        if (!t_out) {
+                            std::fprintf(stderr, "FAIL: could not create output texture %s\n", tc.name);
+                            return 1;
+                        }
+                        OnrRrFrame fr{};
+                        fr.size = sizeof(fr);
+                        fr.render_width = kW;
+                        fr.render_height = kH;
+                        fr.color = {t_col, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                        fr.diffuse_albedo = {t_alb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                        fr.specular_albedo = {t_spc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                        fr.normals = {t_nrm, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                        fr.depth = {t_dep, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0, 0};
+                        fr.motion = {t_mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                        fr.output = {t_out, ost, 0, 0};
+                        fr.flags = ONR_RR_FRAME_RESET;
+
+                        ca->Reset();
+                        cl->Reset(ca, nullptr);
+                        void* job = nullptr;
+                        const int32_t rrc = api.Record(ctx2, &fr, cl, ONR_RR_EDIT_OFF, nullptr, &job);
+                        cl->Close();
+                        if (rrc != ONR_RR_OK) {
+                            char errb[256]{};
+                            api.v3.v2.v1.GetLastError(errb, sizeof(errb));
+                            std::fprintf(stderr, "FAIL: Record() failed for %s rc=%d err='%s'\n", tc.name, rrc, errb);
+                            return 1;
+                        }
+                        ID3D12CommandList* lists[] = {cl};
+                        cq->ExecuteCommandLists(1, lists);
+                        wait_q();
+
+                        OnrRrDirectStatus ds{};
+                        ds.size = sizeof(ds);
+                        OnrRrGetDirectStatus(ctx2, &ds);
+                        if (ds.direct_out_active != (want_direct ? 1u : 0u)) {
+                            std::fprintf(stderr, "FAIL: %s direct_out_active=%u want=%u\n", tc.name, ds.direct_out_active, unsigned(want_direct));
+                            return 1;
+                        }
+                        if (want_direct && ds.vinput_bytes != 0) {
+                            std::fprintf(stderr, "FAIL: %s vinput_bytes=%llu want=0 (R11G11B10F+SNORM8 guides must be 100%% direct)\n",
+                                         tc.name, static_cast<unsigned long long>(ds.vinput_bytes));
+                            return 1;
+                        }
+                        if (want_direct && ds.voutput_bytes != 0) {
+                            std::fprintf(stderr, "FAIL: %s voutput_bytes=%llu want=0 (direct UAV must not allocate doutput)\n",
+                                         tc.name, static_cast<unsigned long long>(ds.voutput_bytes));
+                            return 1;
+                        }
+                        // Verify actual GPU pixel output on pass-through frame before network finishes building (or skip if READY)
+                        OnrRrInfo inf{};
+                        inf.size = sizeof(inf);
+                        api.v3.v2.v1.GetInfo(ctx2, &inf);
+                        if (inf.state == ONR_RR_STATE_READY && want_direct) {
+                            if (!ds.direct_in_active || !ds.direct_out_downsample || ds.out16_bytes != 0) {
+                                std::fprintf(stderr, "FAIL: %s READY frame direct_in=%u direct_ds=%u out16=%llu\n",
+                                             tc.name, ds.direct_in_active, ds.direct_out_downsample,
+                                             static_cast<unsigned long long>(ds.out16_bytes));
+                                return 1;
+                            }
+                        } else if (inf.state == ONR_RR_STATE_BUILDING) {
+                            uint8_t px[16]{};
+                            readback_px0(t_out, ost, px);
+                            if (tc.fmt == DXGI_FORMAT_R11G11B10_FLOAT) {
+                                uint32_t got = 0;
+                                std::memcpy(&got, px, 4);
+                                if (got != kR11Val) {
+                                    std::fprintf(stderr, "FAIL: R11G11B10F UAV store got=0x%08x want=0x%08x\n", got, kR11Val);
+                                    return 1;
+                                }
+                            } else if (tc.fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                                if (px[0] != 255 || px[1] < 127 || px[1] > 128 || px[2] < 63 || px[2] > 64) {
+                                    std::fprintf(stderr, "FAIL: RGBA8 UAV store got=(%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+                                    return 1;
+                                }
+                            } else if (tc.fmt == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                                if (px[2] != 255 || px[1] < 127 || px[1] > 128 || px[0] < 63 || px[0] > 64) {
+                                    std::fprintf(stderr, "FAIL: BGRA8 UAV store got=(%u,%u,%u,%u) (expected BGR swizzle)\n", px[0], px[1], px[2], px[3]);
+                                    return 1;
+                                }
+                            }
+                        }
+                        if (want_direct) ++direct_verified;
+                        t_out->Release();
+                    }
+                    api.v3.v2.v1.Destroy(ctx2);
+                    t_col->Release(); t_alb->Release(); t_spc->Release(); t_nrm->Release(); t_dep->Release(); t_mv->Release();
+                    CloseHandle(fev); fen->Release(); cl->Release(); ca->Release(); cq->Release(); d3d2->Release();
+                    std::filesystem::remove(logp, ec_rm);
+                    if (direct_verified < 7) {
+                        std::fprintf(stderr, "FAIL: expected 7 direct linear UAV formats verified on RDNA4, got %d\n", direct_verified);
+                        return 1;
+                    }
+                    std::printf("[PASS] Direct SDR/HDR output UAV (7/7 linear formats direct, sRGB->pack) + R11G11B10F/SNORM8 direct guides (0 copied bytes)\n");
+                }
             }
         }
     }
