@@ -380,6 +380,29 @@ int32_t OnrRrGetFp8(void* context);
 __declspec(dllexport)
 #endif
 int32_t OnrRrGetGpuTiming(void* context, float* raw_last, float* raw_p50, float* raw_p95, float* clean_last, float* clean_avg);
+
+// Diagnostic status of Vulkan/D3D12 direct view paths and feature VRAM allocations (resolved via GetProcAddress).
+typedef struct OnrRrDirectStatus {
+    uint32_t size;                  // sizeof(OnrRrDirectStatus)
+    uint32_t direct_ok;             // 1 if direct view kernels passed self-test and are enabled
+    uint32_t direct_in_active;      // 1 if last recorded frame used direct input views (d3d_ae / d3d_enc0_attr_f)
+    uint32_t direct_out_active;     // 1 if last recorded frame wrote output directly (d3d_downsample / d3d_pack)
+    uint32_t direct_in_views_mask;  // bitmask of input guide slots (0..15) bound directly on the last frame
+    uint32_t direct_out_downsample; // 1 if d3d_downsample/d3d_downsample_tl wrote directly (no pack)
+    uint64_t self_vram_bytes;       // current live bytes allocated by this feature
+    uint64_t peak_self_vram_bytes;  // peak live bytes allocated by this feature
+    uint64_t guides_bytes;          // live bytes in guides[]
+    uint64_t out16_bytes;           // live bytes in out16
+    uint64_t vinput_bytes;          // live bytes in vinput/dinput
+    uint64_t voutput_bytes;         // live bytes in voutput/doutput
+    char fallback_in[128];          // UTF-8 reason if direct inputs fell back (empty when fully direct)
+    char fallback_out[128];         // UTF-8 reason if direct output fell back (empty when direct)
+} OnrRrDirectStatus;
+
+#if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
+__declspec(dllexport)
+#endif
+int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out);
 /*
  * Host command-recording lifecycle notifications (required for slot & resource retirement on
  * Record / RecordPost / RecordVk when not using the ASI plugin's automatic API hooks):

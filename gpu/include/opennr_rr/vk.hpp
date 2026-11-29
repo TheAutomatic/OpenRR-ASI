@@ -44,6 +44,7 @@ struct Kernel {
     void* pso = nullptr;   // ID3D12PipelineState* on the D3D12 device
     bool views = false;    // D3D12: set 0 is the recording's views (d3d_ kernels), not the sampled-image table
     bool aco = false;      // D3D12: linear push ABI (entry 4), from a validated ACO record
+    bool no_ds2 = false;   // enc0_attr variant compiled with LT_ATTR_NODS2 (does not read pc.ds2)
 };
 
 struct DeviceInfo {
@@ -125,6 +126,7 @@ public:
     VkPhysicalDevice physical() const { return phys_; }
     VkDevice vk() const { return dev_; }
     VkQueue queue() const { return queue_; }
+    VkCommandBuffer active_cmd() const { return cmd_; }
     uint32_t family() const { return qfam_; }
     double timestamp_period_ns() const { return ts_period_ns_; }
     // a timestamp of this device's queue and the QueryPerformanceCounter at the same moment (VK_EXT_calibrated_timestamps)
@@ -141,6 +143,7 @@ public:
     const DeviceInfo& info() const { return info_; }
     // bytes in this device's live buffers (requested sizes)
     uint64_t bytes() const { return bytes_; }
+    uint64_t peak_bytes() const { return peak_bytes_; }
     // device-local heaps: what the process uses and its budget (VK_EXT_memory_budget); false without the extension
     bool vram(uint64_t& used, uint64_t& budget) const;
 
@@ -163,13 +166,15 @@ public:
     void destroy(VkSampler s) override;
     void set_texture(uint32_t slot, const Image& i, VkSampler s) override;   // call outside begin()/submit()
     void reset_textures();
-    // hosted: set 0 of the d3d_ kernels (16 sampled images, then 2 storage images) for the bound recording, one set
-    // per ring slot (a slot's set is written again kViewSlots recordings later); set_view fills index 0..17 of it
+    // hosted: set 0 of the d3d_ kernels (16 sampled images, then 2 storage images) for the bound recording;
+    // each recording acquires a provably retired descriptor set (never mutated while bound/executable/pending).
     static constexpr uint32_t kViewSlots = 64;
-    void use_views(uint32_t slot);
+    void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
     bool pool_retired(VkQueryPool q);
     bool all_retired();
+    size_t view_pool_count() const { return vpools_.size(); }
+    size_t view_inflight_count() const { return vset_inflight_.size(); }
 
     // Native Vulkan ACO compiler selection (VK_KHR_pipeline_binary)
     void set_compiler(bool aco, bool strict = false, const std::string& cache_dir = {}, const std::string& shader_dir = {});
@@ -219,6 +224,14 @@ private:
         bool has_query = false;
         bool warned = false;
     };
+    struct PoolSet {
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    struct RetiredViewSet {
+        uint64_t serial = 0;
+        PoolSet ps{};
+    };
     // hosted: destroyed only after all in-flight query proofs at bury time complete on the GPU
     struct Grave {
         std::vector<uint64_t> wait_serials;
@@ -229,10 +242,12 @@ private:
         VkSampler sampler = VK_NULL_HANDLE;
         VkPipeline pipe = VK_NULL_HANDLE;
         VkShaderModule module = VK_NULL_HANDLE;
+        VkDescriptorPool set_pool = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
-        VkDescriptorSet vset = VK_NULL_HANDLE;
         VkQueryPool qpool = VK_NULL_HANDLE;
     };
+    PoolSet alloc_dset();
+    PoolSet alloc_vset();
     void bury(const Grave& g);
     void sweep(bool all);
     void one_shot_copy(VkBuffer src, VkBuffer dst, VkDeviceSize src_off, VkDeviceSize dst_off, VkDeviceSize size);
@@ -252,7 +267,8 @@ private:
     // d3d_ kernels (pipeline_elf only): set 0 = 16 sampled images, then 2 storage images, as a D3D12 descriptor table
     VkPipelineLayout d3d_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout d3d_set_layout_ = VK_NULL_HANDLE;
-    VkDescriptorPool dpool_ = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> dpools_;
+    VkDescriptorPool set_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     VkQueryPool qpool_ = VK_NULL_HANDLE;
     VkCommandBuffer own_cmd_ = VK_NULL_HANDLE;
@@ -271,12 +287,14 @@ private:
     PFN_vkGetDescriptorEXT get_descriptor_ = nullptr;
     bool hosted_ = false;
     bool host_query_reset_ = false;
+    bool compute_full_subgroups_ = false;
     std::vector<uint32_t> families_;          // hosted: the buffers' and images' concurrent queue families
     std::vector<QueryProof> active_queries_;
     std::vector<Grave> grave_;
     uint64_t binds_ = 0;
     uint64_t current_serial_ = 0;
     uint64_t bytes_ = 0;
+    uint64_t peak_bytes_ = 0;
     bool budget_ = false;                     // the GPU offers VK_EXT_memory_budget
     bool set_bound_ = false;                  // hosted: set_ was bound by a dispatch since it was written
     VkDescriptorImageInfo slots_[kTexSlots] = {};   // hosted: what set_ holds, to write a fresh set
@@ -286,9 +304,13 @@ private:
     std::string cache_dir_, shader_dir_, aco_reason_;
     std::function<void(const std::string&)> aco_log_;
     std::unique_ptr<PipelineBinaryLoader> aco_state_;
-    VkDescriptorPool vpool_ = VK_NULL_HANDLE;
-    VkDescriptorSet vsets_[kViewSlots] = {};
+    std::vector<VkDescriptorPool> vpools_;
+    std::vector<PoolSet> vset_free_;
+    std::vector<RetiredViewSet> vset_inflight_;
+    PoolSet own_vset_{};
     VkDescriptorSet views_ = VK_NULL_HANDLE;
+    bool views_bound_ = false;
+    std::vector<std::pair<VkDeviceMemory, uint32_t>> mem_types_;
     uint64_t bound_cmd_epoch_ = 0;
     VkCommandPool bound_cmd_pool_ = VK_NULL_HANDLE;
     uint64_t bound_pool_epoch_ = 0;
@@ -308,6 +330,8 @@ void vk_note_device_destroyed(VkDevice dev);
 bool vk_device_is_destroyed(VkDevice dev);
 void vk_set_device_pipeline_binary(VkDevice dev, bool enabled);
 bool vk_device_has_pipeline_binary(VkDevice dev);
+void vk_set_device_compute_full_subgroups(VkDevice dev, bool enabled);
+bool vk_device_has_compute_full_subgroups(VkDevice dev);
 
 struct TrustedVkIdentity {
     std::string name;

@@ -55,6 +55,72 @@ inline std::string hex32(uint32_t v) {
     return b;
 }
 
+inline uint32_t spirv_local_size_x(const uint8_t* bytes, size_t size, const char* entry_name = "main") {
+    if (!bytes || size < 20 || (size % 4) != 0 || !entry_name || !*entry_name) return 0;
+    auto word = [&](size_t idx) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes + idx * 4, 4);
+        return v;
+    };
+    if (word(0) != 0x07230203u) return 0;
+    const size_t words = size / 4;
+
+    constexpr uint32_t kOpEntryPoint = 15u;
+    constexpr uint32_t kOpExecutionMode = 16u;
+    constexpr uint32_t kOpDecorate = 71u;
+    constexpr uint32_t kOpExecutionModeId = 331u;
+    constexpr uint32_t kExecModelGLCompute = 5u;
+    constexpr uint32_t kExecModeLocalSize = 17u;
+    constexpr uint32_t kExecModeLocalSizeId = 38u;
+    constexpr uint32_t kDecBuiltIn = 11u;
+    constexpr uint32_t kBuiltInWorkgroupSize = 25u;
+
+    uint32_t entry_id = 0;
+    uint32_t match_count = 0;
+    bool has_workgroup_size_builtin = false;
+
+    // Pass 1: locate ExecutionModelGLCompute + entry_name and detect BuiltIn WorkgroupSize.
+    for (size_t i = 5; i < words;) {
+        const uint32_t hdr = word(i);
+        const uint32_t op = hdr & 0xFFFFu;
+        const uint32_t cnt = hdr >> 16;
+        if (cnt == 0 || i + cnt > words) return 0;
+        if (op == kOpEntryPoint && cnt >= 4u && word(i + 1) == kExecModelGLCompute) {
+            const size_t max_bytes = (cnt - 3u) * 4u;
+            const char* raw = reinterpret_cast<const char*>(bytes + (i + 3u) * 4u);
+            size_t len = 0;
+            while (len < max_bytes && raw[len] != '\0') ++len;
+            if (len < max_bytes && std::strlen(entry_name) == len && std::memcmp(raw, entry_name, len) == 0) {
+                entry_id = word(i + 2);
+                ++match_count;
+            }
+        } else if (op == kOpDecorate && cnt >= 4u && word(i + 2) == kDecBuiltIn &&
+                   word(i + 3) == kBuiltInWorkgroupSize) {
+            // BuiltIn WorkgroupSize overrides LocalSize (and may be spec-constant-driven): conservatively return 0.
+            has_workgroup_size_builtin = true;
+        }
+        i += cnt;
+    }
+    if (match_count != 1u || has_workgroup_size_builtin) return 0;
+
+    // Pass 2: read LocalSize.x bound specifically to entry_id; conservatively return 0 on LocalSizeId.
+    uint32_t local_size_x = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t hdr = word(i);
+        const uint32_t op = hdr & 0xFFFFu;
+        const uint32_t cnt = hdr >> 16;
+        if (cnt == 0 || i + cnt > words) return 0;
+        if (op == kOpExecutionModeId && cnt >= 3u && word(i + 1) == entry_id && word(i + 2) == kExecModeLocalSizeId) {
+            return 0;
+        }
+        if (op == kOpExecutionMode && cnt >= 6u && word(i + 1) == entry_id && word(i + 2) == kExecModeLocalSize) {
+            local_size_x = word(i + 3);
+        }
+        i += cnt;
+    }
+    return local_size_x;
+}
+
 inline bool is_fatal_vk(VkResult r) {
     return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_DEVICE_LOST;
 }
@@ -137,12 +203,15 @@ public:
         uint64_t code_hash = 0;
         uint32_t rsrc1 = 0;
         uint32_t scratch_bytes = 0;
+        uint32_t wave_size = 32;
         bool cache_hit = false;
     };
 
     PipelineBinaryLoader(VkDevice dev, uint32_t elf_mach, bool device_pbin_enabled,
-                         std::string cache_dir, std::string shader_dir)
+                         std::string cache_dir, std::string shader_dir,
+                         bool device_full_subgroups_enabled = false)
         : dev_(dev),
+          full_subgroups_(device_full_subgroups_enabled),
           cache_base_(std::move(cache_dir)),
           shader_dir_(std::move(shader_dir)) {
         init(elf_mach, device_pbin_enabled);
@@ -157,7 +226,7 @@ public:
     Result load(const pal::Bytes& spv, const std::string& spv_path, uint32_t subgroup,
                 VkPipelineLayout layout, VkPipelineCreateFlags pipeline_flags, bool views) {
         if (!ready_) throw AcoFallbackError(reason_.empty() ? "Vulkan ACO loader not initialized" : reason_);
-        pal::require(!subgroup || subgroup == 32, "Vulkan ACO requires subgroup=32 or 0");
+        pal::require(!subgroup || subgroup == 32 || subgroup == 64, "Vulkan ACO requires subgroup=32, 64, or 0");
 
         const uint64_t spv_hash_val = pal::hash(spv.data(), spv.size());
         const std::string spv_key = detail_pbin::hex64(spv_hash_val);
@@ -172,6 +241,14 @@ public:
         const std::string nrp_path = path_to_u8(nrp_fs);
         const pal::Bytes nrp_bytes = pal::load(nrp_path);
         const pal::Record record = pal::Record::parse(nrp_bytes);
+        uint64_t expected_ws = pkg_wave_size_;
+        for (const auto& f : entry.fields) {
+            if (f.first == "wave_size") {
+                expected_ws = f.second.number();
+                break;
+            }
+        }
+        pal::require(record.wave_size == expected_ws, "ACO record wave_size mismatch");
         pal::require(record.spv_hash == spv_hash_val &&
                      detail_pbin::hex64(record.code_hash) == entry.at("code_hash").s &&
                      record.mach == expected_mach_ && record.push_bytes <= 256,
@@ -188,11 +265,16 @@ public:
             wg[i] = uint32_t(n);
         }
 
+        // Capture/reuse this VkDevice's live template ELF before cache lookup: different host VkDevices
+        // (e.g. RT-enabled games vs standalone Vulkan) can shift XGL user-data slots (user_data_limit 66/67/69)
+        // under the same global driver key, so the disk cache key must bind to the device's compiled template ABI.
+        const pal::Bytes& tmpl_elf = ensure_template(views, layout, pipeline_flags, record.wave_size);
         const pal::Bytes& tmpl_spv = views ? views_tmpl_spv_ : sampled_tmpl_spv_;
         const uint64_t cache_id = compute_cache_id(spv_hash_val, record.code_hash,
                                                    pal::hash(nrp_bytes.data(), nrp_bytes.size()),
                                                    pal::hash(tmpl_spv.data(), tmpl_spv.size()),
-                                                   views, wg, pipeline_flags);
+                                                   pal::hash(tmpl_elf.data(), tmpl_elf.size()),
+                                                   views, wg, pipeline_flags, record.wave_size);
         std::filesystem::path cache_file;
         if (!cache_dir_.empty())
             cache_file = cache_dir_ / (detail_pbin::hex64(cache_id) + ".nrb");
@@ -202,9 +284,9 @@ public:
             pal::Bytes cached_blob;
             if (load_nrb(cache_file, cached_key, cached_blob)) {
                 try {
-                    VkPipeline pipe = import_pipeline(layout, pipeline_flags, cached_key, cached_blob);
+                    VkPipeline pipe = import_pipeline(layout, pipeline_flags, cached_key, cached_blob, wg, record.wave_size);
                     hits_.fetch_add(1, std::memory_order_relaxed);
-                    return Result{pipe, nrp_path, manifest_path_, record.code_hash, record.rsrc1, record.scratch_bytes, true};
+                    return Result{pipe, nrp_path, manifest_path_, record.code_hash, record.rsrc1, record.scratch_bytes, record.wave_size, true};
                 } catch (const FatalVkError&) {
                     throw;
                 } catch (const std::exception&) {
@@ -214,7 +296,6 @@ public:
             }
         }
 
-        const pal::Bytes& tmpl_elf = ensure_template(views, layout, pipeline_flags);
         const pal::Bytes spliced = pal::splice_vulkan(tmpl_elf, record, 256, wg);
 
 #ifdef OPENRR_TEST_HOOKS
@@ -231,11 +312,11 @@ public:
 #endif
 
         VkPipelineBinaryKeyKHR key = derive_binary_key(spliced, record.spv_hash);
-        VkPipeline pipe = import_pipeline(layout, pipeline_flags, key, spliced);
+        VkPipeline pipe = import_pipeline(layout, pipeline_flags, key, spliced, wg, record.wave_size);
         if (!cache_file.empty()) save_nrb(cache_file, key, spliced);
         misses_.fetch_add(1, std::memory_order_relaxed);
         (void)spv_path;
-        return Result{pipe, nrp_path, manifest_path_, record.code_hash, record.rsrc1, record.scratch_bytes, false};
+        return Result{pipe, nrp_path, manifest_path_, record.code_hash, record.rsrc1, record.scratch_bytes, record.wave_size, false};
     }
 
 private:
@@ -273,7 +354,8 @@ private:
                 pal::require(index_.at(field).number() == expect, "ACO manifest configuration mismatch");
             };
             req_num("schema", 1);
-            req_num("wave_size", 32);
+            pkg_wave_size_ = index_.at("wave_size").number();
+            pal::require(pkg_wave_size_ == 32 || pkg_wave_size_ == 64, "ACO manifest wave_size mismatch");
             req_num("layout_push_bytes", 256);
             const uint64_t pv = index_.at("patch_version").number();
             pal::require(pv == 3 || pv == 4 || pv == 5, "unsupported ACO capture patch version");
@@ -316,8 +398,8 @@ private:
         return path_to_u8(fallback);
     }
 
-    const pal::Bytes& ensure_template(bool views, VkPipelineLayout layout, VkPipelineCreateFlags pipeline_flags) {
-        const size_t slot = views ? 1 : 0;
+    const pal::Bytes& ensure_template(bool views, VkPipelineLayout layout, VkPipelineCreateFlags pipeline_flags, uint32_t wave_size) {
+        const size_t slot = (views ? 1u : 0u) + (wave_size == 64u ? 2u : 0u);
         std::lock_guard lock(mu_);
         if (!templates_[slot].empty() && template_flags_[slot] == pipeline_flags)
             return templates_[slot];
@@ -332,7 +414,11 @@ private:
         detail_pbin::check_vk(vkCreateShaderModule(dev_, &sci, nullptr, &cap.mod), "vkCreateShaderModule(template)");
 
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        rss.requiredSubgroupSize = 32;
+        rss.requiredSubgroupSize = wave_size;
+        const uint32_t tmpl_lx = detail_pbin::spirv_local_size_x(spv.data(), spv.size());
+        // VUID-VkPipelineShaderStageCreateInfo-pNext-02757 & computeFullSubgroups device feature gate.
+        const VkPipelineShaderStageCreateFlags stage_flags =
+            (full_subgroups_ && tmpl_lx != 0 && (tmpl_lx % wave_size) == 0u) ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u;
 
         VkPipelineCreateFlags2CreateInfoKHR f2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
         f2.flags = VkPipelineCreateFlags2KHR(pipeline_flags) | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
@@ -340,7 +426,7 @@ private:
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &f2};
         ci.flags = pipeline_flags;
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &rss,
-                    VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+                    stage_flags,
                     VK_SHADER_STAGE_COMPUTE_BIT, cap.mod, "main", nullptr};
         ci.layout = layout;
 
@@ -379,7 +465,8 @@ private:
     }
 
     VkPipeline import_pipeline(VkPipelineLayout layout, VkPipelineCreateFlags pipeline_flags,
-                               const VkPipelineBinaryKeyKHR& key_in, const pal::Bytes& blob) const {
+                               const VkPipelineBinaryKeyKHR& key_in, const pal::Bytes& blob,
+                               const std::array<uint32_t, 3>& wg, uint32_t wave_size) const {
         VkPipelineBinaryKeyKHR key = key_in;
         VkPipelineBinaryDataKHR bd{blob.size(), const_cast<uint8_t*>(blob.data())};
         VkPipelineBinaryKeysAndDataKHR kd{1, &key, &bd};
@@ -394,7 +481,9 @@ private:
         detail_pbin::check_vk(fn_.create(dev_, &bi, nullptr, &hi), "vkCreatePipelineBinariesKHR(import)");
 
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        rss.requiredSubgroupSize = 32;
+        rss.requiredSubgroupSize = wave_size;
+        const VkPipelineShaderStageCreateFlags stage_flags =
+            (full_subgroups_ && wg[0] != 0 && (wg[0] % wave_size) == 0u) ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u;
 
         VkPipelineBinaryInfoKHR input{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR};
         input.binaryCount = 1;
@@ -403,7 +492,7 @@ private:
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &input};
         ci.flags = pipeline_flags;
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &rss,
-                    VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+                    stage_flags,
                     VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", nullptr};
         ci.layout = layout;
 
@@ -430,7 +519,8 @@ private:
     }
 
     uint64_t compute_cache_id(uint64_t spv_hash_val, uint64_t code_hash, uint64_t nrp_hash, uint64_t tmpl_hash,
-                              bool views, std::array<uint32_t, 3> wg, VkPipelineCreateFlags pipeline_flags) const {
+                              uint64_t tmpl_elf_hash, bool views, std::array<uint32_t, 3> wg,
+                              VkPipelineCreateFlags pipeline_flags, uint32_t wave_size) const {
 #ifdef OPENRR_BUILD_STAMP
         static constexpr char build_stamp[] = OPENRR_BUILD_STAMP;
 #else
@@ -439,14 +529,15 @@ private:
         const uint64_t gk_hash = pal::hash(global_key_.key, global_key_.keySize);
         const uint64_t stamp_hash = pal::hash(build_stamp, sizeof(build_stamp) - 1);
         const uint64_t words[] = {
-            0x4f4e52564b414331ull, // "ONRVKAC1" splice/cache version
+            0x4f4e52564b414332ull, // "ONRVKAC2" splice/cache version (includes live VkDevice template ELF hash)
             gk_hash,
             manifest_hash_,
             spv_hash_val,
             code_hash,
             nrp_hash,
             tmpl_hash,
-            (uint64_t(views ? 1 : 0) << 40) | (uint64_t(expected_mach_) << 16) | 32ull,
+            tmpl_elf_hash,
+            (uint64_t(full_subgroups_ ? 1 : 0) << 48) | (uint64_t(views ? 1 : 0) << 40) | (uint64_t(expected_mach_) << 16) | uint64_t(wave_size),
             (uint64_t(256u) << 32) | uint64_t(pipeline_flags),
             (uint64_t(wg[0]) << 32) | uint64_t(wg[1]),
             uint64_t(wg[2]),
@@ -515,10 +606,12 @@ private:
     VkDevice dev_ = VK_NULL_HANDLE;
     detail_pbin::PbinProcs fn_;
     bool ready_ = false;
+    bool full_subgroups_ = false;
     bool env_target_override_ = false;
     std::string reason_;
     std::string target_;
     uint32_t expected_mach_ = 0;
+    uint64_t pkg_wave_size_ = 32;
     std::string cache_base_, shader_dir_;
     std::filesystem::path root_, cache_dir_;
     std::string manifest_path_;
@@ -527,8 +620,8 @@ private:
     VkPipelineBinaryKeyKHR global_key_{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
     pal::Bytes sampled_tmpl_spv_, views_tmpl_spv_;
     mutable std::mutex mu_;
-    std::array<pal::Bytes, 2> templates_;
-    std::array<VkPipelineCreateFlags, 2> template_flags_{};
+    std::array<pal::Bytes, 4> templates_;
+    std::array<VkPipelineCreateFlags, 4> template_flags_{};
     mutable std::atomic<uint32_t> hits_{0}, misses_{0};
     mutable std::atomic<uint64_t> tmp_seq_{0};
 };

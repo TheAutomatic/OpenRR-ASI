@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -525,6 +526,16 @@ struct Ctx {
     // Vulkan host backend (ABI 5): dev is the game's device, the frames recorded into its command buffers
     bool vk_host = false;
     bool small_view = false;           // Vulkan host: a secondary view's feature, the colour scaled without the network
+    bool vk_direct_in_req = false;
+    bool vk_direct_out_req = false;
+    bool vk_direct_in_ok = false;
+    bool vk_direct_out_ok = false;
+    bool last_direct_in = false;
+    bool last_direct_out = false;
+    bool last_direct_out_downsample = false;
+    uint32_t last_direct_in_mask = 0;
+    std::string last_fallback_in;
+    std::string last_fallback_out;
     static constexpr uint32_t kHostSlots = 64;
     VkQueryPool hqp[kHostSlots] = {};
     uint32_t hq[kHostSlots] = {}, hqnet[kHostSlots][2] = {};
@@ -607,13 +618,15 @@ void build_lite(Ctx* c);
 void load_vk_net_all(Ctx* c, Kernels& k, const std::vector<std::string>& names) {
     const char* be = c->vk_host ? "vulkan-host" : "vulkan-bridge";
     load_named(c, k, c->dev, be, "base", names);
-    if (c->vk_host && c->direct_ok) {
+    if (c->vk_host && c->vk_direct_out_ok) {
         try {
             load_named(c, k, c->dev, be, "direct", {"d3d_downsample", "d3d_downsample_tl"});
         } catch (const std::exception& e) {
             if (c->aco) throw;
             g_log("downsample into the output image off: %s", e.what());
         }
+    }
+    if (c->vk_host && c->vk_direct_in_ok) {
         try {
             load_named(c, k, c->dev, be, "direct", {"d3d_enc0_attr_f", "d3d_ae"});
         } catch (const std::exception& e) {
@@ -702,7 +715,7 @@ void build_network(Ctx* c) {
     c->building = false;
 }
 
-// Build-declared fast-mode variants matching gpu/fastmode.cmake & asi/build/build_shaders.py (40 _lt, 4 _lx).
+// Build-declared fast-mode variants matching gpu/fastmode.cmake & asi/build/build_shaders.py (40 _lt, 16 _lx).
 static const std::vector<std::string>& declared_core_lt_stems() {
     static const std::vector<std::string> v = {
         "pooled_history2", "enc0_attr_f", "post_f", "downsample", "downsample_tl", "dfn_export", "dfn_import",
@@ -724,7 +737,11 @@ static const std::vector<std::string>& declared_direct_lt_stems() {
 }
 static const std::vector<std::string>& declared_lx_stems() {
     static const std::vector<std::string> v = {
+        "enc0_attr_f", "enc0_attr_f_w", "d3d_enc0_attr_f", "d3d_enc0_attr_f_w",
+        "post_f", "post_dlt_f",
         "enc0_stage_32_64_f", "dec_up_32_64_64_f", "dec_head_32_64_f", "enc0_stage_32_64_f_w",
+        "enc_stage_64_64_96_f", "dec_up_64_64_96_f", "dec_dfn_64_64_f",
+        "enc_stage_96_128_128_f", "dec_up_96_128_128_f", "dec_dfn_96_128_f",
     };
     return v;
 }
@@ -754,13 +771,19 @@ void build_lite(Ctx* c) {
             throw std::runtime_error(format_pipeline_error(c, be, "fast_lt", "<set>",
                 "loaded fast_lt kernel count mismatch (" + std::to_string(c->net_lite.names().size()) + "/" + std::to_string(lt_req.size()) + ")"));
         bool lx_ok = false;
+        size_t lx_loaded_count = 0;
         std::string lx_err;
         try {
-            const auto& lx_req = declared_lx_stems();
+            const std::unordered_set<std::string> lt_set(lt_req.begin(), lt_req.end());
+            std::vector<std::string> lx_req;
+            for (const auto& s : declared_lx_stems()) {
+                if (lt_set.count(s)) lx_req.push_back(s);
+            }
             load_named(c, c->net_lx, d, be, "fast_lx", lx_req, "_lx");
             if (c->net_lx.names().size() != lx_req.size())
                 throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
                     "loaded fast_lx kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lx_req.size()) + ")"));
+            lx_loaded_count = lx_req.size();
             std::vector<std::string> backfill;
             for (const auto& s : lt_req) {
                 if (!c->net_lx.has(s)) backfill.push_back(s);
@@ -803,7 +826,7 @@ void build_lite(Ctx* c) {
             return;
         }
         g_log("experimental level: %zu kernels of its own%s",
-              lx_ok ? declared_lx_stems().size() : size_t(0),
+              lx_ok ? lx_loaded_count : size_t(0),
               lx_ok ? "" : (std::string(" (unavailable: ") + lx_err + ")").c_str());
         g_log("fast mode kernels ready (%zu pipelines: %u from cache, %u built, compiler=%s) in %.2f s",
               c->net_lite.names().size(),
@@ -855,7 +878,8 @@ void ensure_guides(Ctx* c, Gpu& d, I2 render) {
             if (b.addr) c->guides_dev->destroy(b);
     size_t px = size_t(cap.x) * cap.y;
     const size_t bpp[G_COUNT] = {8, 4, 4, 8, 2, 4, 4, 2, 0, 8, 4, 4};   // the rest: on their first frame (record_frame)
-    if (!(c->use_d3d && c->direct_ok)) {
+    const bool skip_prealloc_guides = (c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_in_ok);
+    if (!skip_prealloc_guides) {
         struct BatchScope {
             Gpu& dev;
             ~BatchScope() { dev.end_batch(); }
@@ -1034,6 +1058,11 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
                 ingest = true;
             }
         }
+        // Reclaim the temporary colour buffer lazily created during BUILDING once steady-state direct guides take over.
+        if (!ingest && c->vk_host && c->guides[G_COLOR].addr) {
+            d.destroy(c->guides[G_COLOR]);
+            gt.buf[G_COLOR] = 0;
+        }
     }
     if (ingest) {
         rr_marker(r.diagnostic_list, L"OpenRR: ingest inputs");
@@ -1124,11 +1153,24 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         if (!img && !c->out16.addr) c->out16 = d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
         rr_marker(r.diagnostic_list, L"OpenRR: network and downsample");
         c->engine.record(ef, g, img ? uint64_t(r.out_pitch) : c->out16.addr);
+        c->last_direct_in = direct;
+        c->last_direct_out = (r.out_fmt != 0);
+        c->last_direct_out_downsample = img;
+        if (direct && !ingest && c->last_fallback_in.empty()) {
+            // fully direct core guides
+        } else if (!direct && c->vk_host && c->last_fallback_in.empty()) {
+            if (g_no_direct_guides) c->last_fallback_in = "ONR_RR_DIRECT_GUIDES=0";
+            else if (wide) c->last_fallback_in = "wide path (DOF/RESP) gated to copy";
+            else if (!c->engine.direct_guides_ok()) c->last_fallback_in = "d3d_enc0_attr_f/d3d_ae unavailable";
+            else c->last_fallback_in = "ingest kernel is copy path";
+        }
         const bool actual_sampler=EngineRuntimeTraceAccess::sampled(c->engine);
         const bool actual_flow=EngineRuntimeTraceAccess::flow(c->engine);
         const int paths=int(direct) | int(img)<<1 | int(actual_sampler)<<2 | int(actual_flow)<<3;
-        if(c->use_d3d && paths!=c->logged_paths) {
-            g_log("runtime paths: direct_guides=%u direct_output=%u sampler=%u flow=%u",unsigned(direct),unsigned(img),unsigned(actual_sampler),unsigned(actual_flow));
+        if((c->use_d3d || c->vk_host) && paths!=c->logged_paths) {
+            g_log("runtime paths (%s): direct_guides=%u direct_output=%u sampler=%u flow=%u",
+                  c->vk_host ? "vulkan-host" : "d3d12",
+                  unsigned(direct),unsigned(img),unsigned(actual_sampler),unsigned(actual_flow));
             c->logged_paths=paths;
         }
         c->engine.set_output_image(false);
@@ -1136,6 +1178,9 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         r.qnet[1] = d.queries();
         if (!img) record_pack(c, r, j);
     } else {
+        c->last_direct_in = false;
+        c->last_direct_out = (r.out_fmt != 0);
+        c->last_direct_out_downsample = false;
         d.barrier();
         PackPC pk{c->guides[G_COLOR].addr, r.output, render, c->out_size, r.out_fmt ? r.out_pitch : j.out_pitch, r.out_fmt ? r.out_fmt : uint32_t(j.out_tf)};
         d.dispatch(r.k[r.pack], &pk, sizeof pk, div_up(c->out_size.x, 16), div_up(c->out_size.y, 16));
@@ -1364,7 +1409,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
                     c->engine.output().y != c->out_size.y)) {
         idle();
         c->engine.resize(render, c->out_size, {std::max(render.x, c->max_render.x), std::max(render.y, c->max_render.y)});
-        if (!(c->use_d3d && c->direct_ok && c->engine.output_image_ok()) && !c->out16.addr)
+        const bool skip_prealloc_out16 = ((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) &&
+                                         c->engine.output_image_ok();
+        if (!skip_prealloc_out16 && !c->out16.addr)
             c->out16 = make_buffer(d, size_t(c->out_size.x) * c->out_size.y * 8);
         g_log("network sized: render %dx%d (grid %dx%d), output %dx%d, internal %dx%d", render.x, render.y, (render.x + 31) & ~31,
               (render.y + 31) & ~31, c->out_size.x, c->out_size.y, c->out_size.x * 3 / 2, c->out_size.y * 3 / 2);
@@ -1695,6 +1742,33 @@ std::mutex g_vk_setup_m;
 std::string g_vk_setup;
 
 void vk_selftest(Ctx* c);
+std::string vk_check_direct(Ctx* c);
+
+void parse_vk_direct_env(bool& want_in, bool& want_out, std::string& label) {
+    // Default is full-copy until real-game validation signs off; ONR_RR_DIRECT=1|on|both|in|out opts in explicitly.
+    want_in = want_out = false;
+    label = "full-copy (default)";
+    const char* e = getenv("ONR_RR_DIRECT");
+    if (!e || !*e) return;
+    if (!_stricmp(e, "0") || !_stricmp(e, "off") || !_stricmp(e, "copy") || !_stricmp(e, "full-copy")) {
+        want_in = want_out = false;
+        label = "full-copy (ONR_RR_DIRECT=0)";
+    } else if (!_stricmp(e, "in") || !_stricmp(e, "input") || !_stricmp(e, "input-only")) {
+        want_in = true;
+        want_out = false;
+        label = "input-only";
+    } else if (!_stricmp(e, "out") || !_stricmp(e, "output") || !_stricmp(e, "output-only")) {
+        want_in = false;
+        want_out = true;
+        label = "output-only";
+    } else if (!_stricmp(e, "1") || !_stricmp(e, "on") || !_stricmp(e, "both") || !_stricmp(e, "both-direct")) {
+        want_in = want_out = true;
+        label = "both-direct";
+    } else {
+        want_in = want_out = false;
+        label = std::string("full-copy (unrecognized ONR_RR_DIRECT=") + e + ")";
+    }
+}
 
 // Vulkan host backend: the game's device adopted, ingest and pack on it (and the self-test), the network built in the
 // background
@@ -1716,8 +1790,9 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     if (std::string why = gpu_reason(c->dev, c->shader_dir); !why.empty()) throw std::runtime_error(why);
     pick_kernels(c);
     resolve_compiler(c, true);
-    bool try_direct_vk = false;
-    if (const char* e = getenv("ONR_RR_DIRECT"); e && !strcmp(e, "1")) try_direct_vk = true;
+    std::string direct_label;
+    parse_vk_direct_env(c->vk_direct_in_req, c->vk_direct_out_req, direct_label);
+    const bool try_direct_vk = c->vk_direct_in_req || c->vk_direct_out_req;
     load_named(c, c->kern, c->dev, "vulkan-host", "utility", {"ingest", "pack", "selftest"});
     load_named(c, c->kern, c->dev, "vulkan-host", "sampler", {"selftest_tex"});
     try {
@@ -1725,17 +1800,31 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     } catch (const std::exception& e) {
         throw std::runtime_error(format_pipeline_error(c, "vulkan-host", "selftest", "selftest", e.what()));
     }
-    // the guides read through the game's views and the output written through its view (d3d_ kernels, set 0 = views)
-    // off unless asked for: reading the game's views hung the GPU in Indiana Jones after its features were made again
+    // Direct view path (d3d_ kernels, set 0 = per-recording retired views): enabled per ONR_RR_DIRECT after self-test.
     if (!try_direct_vk) {
-        g_log("Vulkan host backend: guides and output copied (the default; ONR_RR_DIRECT=1 reads them through the game's views)");
+        c->last_fallback_in = direct_label;
+        c->last_fallback_out = direct_label;
+        g_log("Vulkan host backend: %s (guides and output copied; ONR_RR_DIRECT=1|in|out enables direct views)", direct_label.c_str());
     } else {
         try {
             load_named(c, c->kern, c->dev, "vulkan-host", "direct", {"d3d_ingest", "d3d_pack"});
-            c->direct_ok = true;
-            g_log("Vulkan host backend: guides read through the game's views where their formats allow, output written in place when rgba16f");
+            const std::string why = vk_check_direct(c);
+            if (why.empty()) {
+                c->direct_ok = true;
+                c->vk_direct_in_ok = c->vk_direct_in_req;
+                c->vk_direct_out_ok = c->vk_direct_out_req;
+                if (!c->vk_direct_in_ok) c->last_fallback_in = "disabled (output-only mode)";
+                if (!c->vk_direct_out_ok) c->last_fallback_out = "disabled (input-only mode)";
+                g_log("Vulkan host backend: direct mode=%s enabled (self-test passed; narrow inputs + RGBA16F/STORAGE/GENERAL output)", direct_label.c_str());
+            } else {
+                c->last_fallback_in = "vk_check_direct failed: " + why;
+                c->last_fallback_out = c->last_fallback_in;
+                g_log("Vulkan host backend: direct mode=%s rejected by self-test (%s); falling back to copy", direct_label.c_str(), why.c_str());
+            }
         } catch (const std::exception& e) {
             if (c->aco) throw;
+            c->last_fallback_in = std::string("direct kernels unavailable: ") + e.what();
+            c->last_fallback_out = c->last_fallback_in;
             g_log("Vulkan host backend: guides and output copied (%s)", e.what());
         }
     }
@@ -1836,7 +1925,7 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
                 g_log("backend: D3D12 (%s), kernels recorded into the game's command list; ELF cache %s", choice == ONR_RR_BACKEND_CHOICE_D3D12 ? "asked for" : "auto",
                       utf8(c->cache_dir).c_str());
             } catch (const std::exception& e) {
-                if (c->aco_strict) throw;
+                if (c->aco_strict || choice == ONR_RR_BACKEND_CHOICE_D3D12) throw;
                 c->d3d_message = e.what();
                 g_log("backend: Vulkan, the D3D12 path is not usable here: %s", e.what());
                 resolve_compiler(c, true);
@@ -2082,6 +2171,16 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
                     g_log("guide %d has VkFormat %u (%ux%u), which is not read; it is left out", i, im->format, im->width, im->height);
                 }
                 continue;
+            }
+            const uint32_t req_w = i == G_TLMV ? 1u : j->f.render_width;
+            const uint32_t req_h = i == G_TLMV ? 1u : j->f.render_height;
+            if (tex[i]->x > 65535u || tex[i]->y > 65535u ||
+                uint64_t(tex[i]->x) + req_w > im->width || uint64_t(tex[i]->y) + req_h > im->height) {
+                return fail(ONR_RR_INVALID_ARGUMENT,
+                            "guide " + std::to_string(i) + " subrect at (" + std::to_string(tex[i]->x) + ", " +
+                                std::to_string(tex[i]->y) + ") of size " + std::to_string(req_w) + "x" +
+                                std::to_string(req_h) + " exceeds texture " + std::to_string(im->width) + "x" +
+                                std::to_string(im->height));
             }
             const UINT pitch = (im->width * tf_bytes(tf) + 255) & ~255u;
             j->in[i] = Copy{true, tf, off, pitch, tex[i]->x, tex[i]->y};
@@ -2358,6 +2457,171 @@ void vk_selftest(Ctx* c) {
         cleanup_tex();
         g_log("Vulkan host backend: separated texture+sampler probe passed (2 slots + linear midpoint)");
     }
+}
+
+// Mirrors d3d_check_direct on the adopted Vulkan host device: verifies d3d_ingest (SAMPLED_IMAGE views at binding 0)
+// and d3d_pack (STORAGE_IMAGE view at binding 1) produce bit-exact outputs on known RGBA16F (with denormals) and RGBA8 data.
+std::string vk_check_direct(Ctx* c) {
+    Device& d = c->dev;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(d.physical(), VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
+    const VkFormatFeatureFlags need_f16 = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if ((fp.optimalTilingFeatures & need_f16) != need_f16)
+        return "VK_FORMAT_R16G16B16A16_SFLOAT lacks SAMPLED_IMAGE/STORAGE_IMAGE optimal tiling features";
+
+    constexpr uint32_t W = 16, H = 4;
+    std::vector<uint16_t> half(W * H * 4);
+    std::vector<uint8_t> bytes(W * H * 4);
+    for (size_t i = 0; i < half.size(); ++i) {
+        uint16_t h = uint16_t(i * 2654435761u >> 7);
+        if ((h & 0x7c00) == 0x7c00) h &= 0xbfff;   // no inf / NaN
+        half[i] = i < 8 ? uint16_t(i + 1) : h;      // denormals first
+        bytes[i] = uint8_t(i);
+    }
+
+    struct TempImg {
+        VkImage img = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+    TempImg imgs[3]{};
+    auto destroy_temp = [&](TempImg& t) {
+        if (t.view) vkDestroyImageView(d.vk(), t.view, nullptr);
+        if (t.img) vkDestroyImage(d.vk(), t.img, nullptr);
+        if (t.mem) vkFreeMemory(d.vk(), t.mem, nullptr);
+        t = {};
+    };
+    auto make_temp = [&](VkFormat fmt, VkImageUsageFlags usage) -> TempImg {
+        TempImg t;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent = {W, H, 1};
+        ici.mipLevels = ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = usage;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(d.vk(), &ici, nullptr, &t.img) != VK_SUCCESS) throw std::runtime_error("vkCreateImage");
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(d.vk(), t.img, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = d.mem_type_index(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(d.vk(), &mai, nullptr, &t.mem) != VK_SUCCESS) {
+            destroy_temp(t);
+            throw std::runtime_error("vkAllocateMemory");
+        }
+        if (vkBindImageMemory(d.vk(), t.img, t.mem, 0) != VK_SUCCESS) {
+            destroy_temp(t);
+            throw std::runtime_error("vkBindImageMemory");
+        }
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = t.img;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(d.vk(), &vci, nullptr, &t.view) != VK_SUCCESS) {
+            destroy_temp(t);
+            throw std::runtime_error("vkCreateImageView");
+        }
+        return t;
+    };
+
+    Buffer src_h, src_b, out_h, out_b, rb_t;
+    std::string why;
+    try {
+        src_h = d.create(W * H * 8);
+        src_b = d.create(W * H * 4);
+        out_h = d.create(W * H * 8);
+        out_b = d.create(W * H * 4);
+        rb_t = d.create(W * H * 8);
+        d.upload(src_h, half.data(), W * H * 8);
+        d.upload(src_b, bytes.data(), W * H * 4);
+        imgs[0] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        imgs[1] = make_temp(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        imgs[2] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+        d.begin();
+        VkCommandBuffer cb = d.active_cmd();
+        auto img_bar = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL, VkPipelineStageFlags2 ss, VkAccessFlags2 sa,
+                           VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = ss, b.srcAccessMask = sa, b.dstStageMask = ds, b.dstAccessMask = da;
+            b.oldLayout = oldL, b.newLayout = newL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            return b;
+        };
+        VkImageMemoryBarrier2 b0[3] = {
+            img_bar(imgs[0].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            img_bar(imgs[1].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            img_bar(imgs[2].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT),
+        };
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 3;
+        di.pImageMemoryBarriers = b0;
+        vkCmdPipelineBarrier2(cb, &di);
+
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bic.imageExtent = {W, H, 1};
+        vkCmdCopyBufferToImage(cb, src_h.buf, imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        vkCmdCopyBufferToImage(cb, src_b.buf, imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+
+        VkImageMemoryBarrier2 b1[2] = {
+            img_bar(imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
+            img_bar(imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
+        };
+        di.imageMemoryBarrierCount = 2;
+        di.pImageMemoryBarriers = b1;
+        vkCmdPipelineBarrier2(cb, &di);
+
+        d.use_views(0);
+        d.set_view(G_COLOR, imgs[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        d.set_view(G_ALBEDO, imgs[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        d.set_view(16, imgs[2].view, VK_IMAGE_LAYOUT_GENERAL);
+
+        IngestPC ip{{}, 1.0f, 0, {}, {}, I2{int32_t(W), int32_t(H)}, {}};
+        ip.dst[G_COLOR] = out_h.addr, ip.dst[G_ALBEDO] = out_b.addr;
+        ip.g[G_COLOR][0] = G_COLOR, ip.g[G_COLOR][2] = TF_RGBA16F | 0u << 8 | 8u << 16;
+        ip.g[G_ALBEDO][0] = G_ALBEDO, ip.g[G_ALBEDO][2] = TF_RGBA8 | 1u << 8 | 8u << 16;
+        d.dispatch(c->kern["d3d_ingest"], &ip, sizeof ip, 1, 1);
+        d.barrier();
+
+        PackPC pk{out_h.addr, 0, I2{int32_t(W), int32_t(H)}, I2{int32_t(W), int32_t(H)}, 0, TF_RGBA16F | 256u};
+        d.dispatch(c->kern["d3d_pack"], &pk, sizeof pk, 1, 1);
+
+        VkImageMemoryBarrier2 b2 = img_bar(imgs[2].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b2;
+        vkCmdPipelineBarrier2(cb, &di);
+        vkCmdCopyImageToBuffer(cb, imgs[2].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_t.buf, 1, &bic);
+        d.submit();
+
+        std::vector<uint16_t> got_h(W * H * 4), got_t(W * H * 4);
+        std::vector<uint8_t> got_b(W * H * 4);
+        d.download(out_h, got_h.data(), W * H * 8);
+        d.download(out_b, got_b.data(), W * H * 4);
+        d.download(rb_t, got_t.data(), W * H * 8);
+        if (got_h != half) why = "rgba16f texel read through Vulkan view differs from bits";
+        else if (got_b != bytes) why = "rgba8 texel read through Vulkan view does not pack back to bytes";
+        else if (got_t != half) why = "rgba16f store through Vulkan storage image view changed bits";
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    for (auto& t : imgs) destroy_temp(t);
+    for (Buffer* b : {&src_h, &src_b, &out_h, &out_b, &rb_t})
+        if (b->addr) d.destroy(*b);
+    return why;
 }
 
 // The kernels' push constants must fit the root constants of the D3D12 path.
@@ -3332,52 +3596,124 @@ bool vk_direct_format(VkFormat f, int slot) {
     }
 }
 
-bool vk_sampled_layout(VkImageLayout l) {
-    return l == VK_IMAGE_LAYOUT_GENERAL || l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
-           l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL || l == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ||
-           l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+bool vk_sampled_layout(VkImageLayout l, VkFormat f) {
+    if (l == VK_IMAGE_LAYOUT_GENERAL || l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || l == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL)
+        return true;
+    if (vk_depth(f)) {
+        return l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+               l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+    return false;
 }
 
+struct VkSubresKey {
+    uint64_t image = 0;
+    uint32_t mip = 0;
+    uint32_t layer = 0;
+    bool operator==(const VkSubresKey& o) const { return image == o.image && mip == o.mip && layer == o.layer; }
+};
+
+VkSubresKey vk_subres_of(const OnrRrVkImage& im) { return {im.image, im.mip, im.layer}; }
+
 // the guides d3d_ingest (and the network) read through the game's views, at their slots of the recording's set; a
-// texture any guide must copy is copied for all of them
-void vk_plan_direct(Ctx* c, Job& j) {
+// subresource any guide must copy is copied for all of them. Returns bitmask of directly bound input slots (0..15).
+uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallback_reason) {
+    fallback_reason.clear();
+    if (!allow_direct_in) {
+        fallback_reason = c->vk_direct_in_req ? "direct input self-test unavailable" : "disabled (mode)";
+        return 0;
+    }
+    // Narrow-path gate: wide guides (DOF / Responsivity) stay on safe copy path until separately proven.
+    if (j.in[G_DOF].present || j.in[G_RESP].present) {
+        fallback_reason = "wide path (DOF/RESP) gated to copy";
+        return 0;
+    }
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(j.f, tex);
     bool ok[G_COUNT] = {};
     for (int i = 0; i < 16; ++i) {
         if (!j.in[i].present) continue;
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
-        ok[i] = im.view && (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && vk_sampled_layout(vk_layout(c, i, tex[i]->state)) &&
-                vk_direct_format(VkFormat(im.format), i);
+        const VkImageLayout lay = vk_layout(c, i, tex[i]->state);
+        const VkFormat fmt = VkFormat(im.format);
+        const bool view_ok = im.view != 0;
+        const bool usage_ok = (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+        const bool lay_ok = vk_sampled_layout(lay, fmt);
+        const bool fmt_ok = vk_direct_format(fmt, i);
+        const bool rect_ok = tex[i]->x <= 65535 && tex[i]->y <= 65535 &&
+                             uint64_t(tex[i]->x) + j.f.render_width <= im.width &&
+                             uint64_t(tex[i]->y) + j.f.render_height <= im.height;
+        ok[i] = view_ok && usage_ok && lay_ok && fmt_ok && rect_ok;
+        if (!ok[i] && i < 8 && fallback_reason.empty()) {
+            if (!view_ok) fallback_reason = "guide " + std::to_string(i) + ": null VkImageView";
+            else if (!usage_ok) fallback_reason = "guide " + std::to_string(i) + ": missing SAMPLED_BIT";
+            else if (!lay_ok) fallback_reason = "guide " + std::to_string(i) + ": incompatible layout " + std::to_string(unsigned(lay));
+            else if (!fmt_ok) fallback_reason = "guide " + std::to_string(i) + ": format " + std::to_string(im.format) + " needs copy";
+            else fallback_reason = "guide " + std::to_string(i) + ": subrect exceeds image or 16-bit origin";
+        }
     }
-    for (int i = 0; i < G_COUNT; ++i)
-        for (int k = 0; k < G_COUNT; ++k)
-            if (j.in[i].present && j.in[k].present && tex[i]->resource && tex[k]->resource &&
-                static_cast<const OnrRrVkImage*>(tex[i]->resource)->image == static_cast<const OnrRrVkImage*>(tex[k]->resource)->image && !ok[k])
+    for (int i = 0; i < G_COUNT; ++i) {
+        if (!j.in[i].present || !tex[i]->resource) continue;
+        const VkSubresKey ki = vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[i]->resource));
+        for (int k = 0; k < G_COUNT; ++k) {
+            if (!j.in[k].present || !tex[k]->resource || ok[k]) continue;
+            if (ki == vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[k]->resource))) {
+                if (ok[i] && i < 8 && fallback_reason.empty())
+                    fallback_reason = "guide " + std::to_string(i) + ": aliases copied subresource (slot " + std::to_string(k) + ")";
                 ok[i] = false;
+            }
+        }
+    }
+    uint32_t mask = 0;
     for (int i = 0; i < 16; ++i) {
         if (!ok[i]) continue;
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         j.in[i].direct = true;
+        mask |= (1u << uint32_t(i));
         c->dev.set_view(uint32_t(i), reinterpret_cast<VkImageView>(im.view), vk_layout(c, i, tex[i]->state));
     }
+    return mask;
 }
 
-// pack / downsample straight into the output: an rgba16f image with a storage view in GENERAL (the store keeps the
-// bits); r set up. False: the rows go through voutput and a copy.
-bool vk_direct_output(Ctx* c, const Job& j, Rec& r) {
-    auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
-    if (!c->direct_ok || j.out_tf != TF_RGBA16F || !im.view || !(im.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-        vk_layout(c, G_COUNT, j.f.output.state) != VK_IMAGE_LAYOUT_GENERAL || j.f.output.x > 65535 || j.f.output.y > 65535)
+// pack / downsample straight into the output: strictly an rgba16f image with a storage view in GENERAL (the store keeps
+// the bits) and no input/output subresource alias; r set up. False: the rows go through voutput and a copy.
+bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::string& fallback_reason) {
+    fallback_reason.clear();
+    if (!allow_direct_out) {
+        fallback_reason = c->vk_direct_out_req ? "direct output self-test unavailable" : "disabled (mode)";
         return false;
+    }
+    // Narrow-path gate: wide guides (DOF / Responsivity) stay on safe copy path for both input and output.
+    if (j.in[G_DOF].present || j.in[G_RESP].present) {
+        fallback_reason = "wide path (DOF/RESP) gated to copy";
+        return false;
+    }
+    auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
+    const VkImageLayout lay = vk_layout(c, G_COUNT, j.f.output.state);
+    if (j.out_tf != TF_RGBA16F) { fallback_reason = "output format != RGBA16F (" + std::to_string(im.format) + ")"; return false; }
+    if (!im.view) { fallback_reason = "output null VkImageView"; return false; }
+    if (!(im.usage & VK_IMAGE_USAGE_STORAGE_BIT)) { fallback_reason = "output missing STORAGE_BIT"; return false; }
+    if (lay != VK_IMAGE_LAYOUT_GENERAL) { fallback_reason = "output layout != GENERAL (" + std::to_string(unsigned(lay)) + ")"; return false; }
+    if (j.f.output.x > 65535 || j.f.output.y > 65535) { fallback_reason = "output subrect origin > 65535"; return false; }
+    // Never write output directly in-place if it aliases any input subresource.
+    const VkSubresKey ok_out = vk_subres_of(im);
+    const OnrRrTexture* tex[G_COUNT];
+    frame_textures(j.f, tex);
+    for (int i = 0; i < G_COUNT; ++i) {
+        if (!j.in[i].present || !tex[i]->resource) continue;
+        if (ok_out == vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[i]->resource))) {
+            fallback_reason = "output aliases input subresource (slot " + std::to_string(i) + ")";
+            return false;
+        }
+    }
     c->dev.set_view(16, reinterpret_cast<VkImageView>(im.view), VK_IMAGE_LAYOUT_GENERAL);
     r.out_fmt = TF_RGBA16F | 256u, r.out_pitch = j.f.output.x | j.f.output.y << 16;
     return true;
 }
 
-// the guides not read directly into vinput: every texture to TRANSFER_SRC in one barrier (a texture given twice moves
-// once), the copies, and back; GENERAL ones are copied where they are. The first barrier also orders the game's work
-// before our reads of its textures and our write of the output.
+// the guides not read directly into vinput: every subresource to TRANSFER_SRC in one barrier (a subresource given twice
+// moves once), the copies, and back; GENERAL ones are copied where they are. The first barrier also orders the game's
+// work before our reads of its textures and our write of the output.
 void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(j.f, tex);
@@ -3389,7 +3725,7 @@ void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
     }
     if (compact_off) vk_ensure(c, c->vinput, compact_off);
     std::vector<VkImageMemoryBarrier2> to, back;
-    std::vector<VkImage> moved;
+    std::vector<VkSubresKey> moved;
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
     // the transfer stages: also the fills and updates of the frame (clear stage), after the last frame's reads
@@ -3399,41 +3735,51 @@ void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
         if (!j.in[i].present || j.in[i].direct) continue;
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         const VkImageLayout l = vk_layout(c, i, tex[i]->state);
-        const VkImage img = reinterpret_cast<VkImage>(im.image);
-        if (l == VK_IMAGE_LAYOUT_GENERAL || l == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || std::find(moved.begin(), moved.end(), img) != moved.end()) continue;
-        moved.push_back(img);
+        const VkSubresKey key = vk_subres_of(im);
+        if (l == VK_IMAGE_LAYOUT_GENERAL || l == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || std::find(moved.begin(), moved.end(), key) != moved.end()) continue;
+        moved.push_back(key);
         to.push_back(vk_image_barrier(im, l, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
         back.push_back(vk_image_barrier(im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE,
                                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
     }
     vk_barrier(cb, mb, to);
+    bool any_copy = false;
     for (int i = 0; i < G_COUNT; ++i) {
         const Copy& cp = j.in[i];
         if (!cp.present || cp.direct) continue;
+        any_copy = true;
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         const VkImage img = reinterpret_cast<VkImage>(im.image);
-        const bool here = std::find(moved.begin(), moved.end(), img) == moved.end();
+        const VkSubresKey key = vk_subres_of(im);
+        const bool here = std::find(moved.begin(), moved.end(), key) == moved.end();
         VkBufferImageCopy r{};
         r.bufferOffset = cp.offset;
         r.bufferRowLength = cp.pitch / tf_bytes(cp.tf);
         r.imageSubresource = {vk_depth(VkFormat(im.format)) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
                               im.mip, im.layer, 1};
         r.imageExtent = {im.width, im.height, 1};
-        // only the part the kernels read (render size from the guide's origin, output size for the layer's MVs), at its
-        // place in the rows: a view's size from NGX larger than the image would copy past it
-        const uint32_t nw = i == G_TLMV ? uint32_t(c->out_size.x) : j.f.render_width, nh = i == G_TLMV ? uint32_t(c->out_size.y) : j.f.render_height;
+        // Only copy the part the kernels read (render size from the guide's origin, tlmv_extent for layer MVs).
+        // plan_job already rejects subrects exceeding image bounds or 16-bit origin; enforce defensively here so
+        // ingest can never read past the copied region of vinput.
+        const I2 tl_ext = i == G_TLMV ? tlmv_extent(c, j) : I2{int32_t(j.f.render_width), int32_t(j.f.render_height)};
+        const uint32_t nw = uint32_t(tl_ext.x), nh = uint32_t(tl_ext.y);
+        if (cp.x > 65535u || cp.y > 65535u || uint64_t(cp.x) + nw > im.width || uint64_t(cp.y) + nh > im.height) {
+            throw std::runtime_error("vk_copy_inputs: guide " + std::to_string(i) + " subrect exceeds image bounds");
+        }
         const UINT64 at = cp.offset + UINT64(cp.y) * cp.pitch + UINT64(cp.x) * tf_bytes(cp.tf);
-        if (cp.x < im.width && cp.y < im.height && at % 4 == 0) {
+        if (at % 4 == 0) {
             r.bufferOffset = at;
             r.imageOffset = {int32_t(cp.x), int32_t(cp.y), 0};
-            r.imageExtent = {std::min(nw, im.width - cp.x), std::min(nh, im.height - cp.y), 1};
+            r.imageExtent = {nw, nh, 1};
         }
         vkCmdCopyImageToBuffer(cb, img, here ? vk_layout(c, i, tex[i]->state) : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->vinput.buf, 1, &r);
     }
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-    vk_barrier(cb, mb, back);
+    if (any_copy || !back.empty()) {
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        vk_barrier(cb, mb, back);
+    }
 }
 
 // voutput's rows into the output image (to TRANSFER_DST and back, or where it is when GENERAL)
@@ -3520,16 +3866,21 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         }
         const uint64_t seq = ++c->hq_seq_gen;
         if (slot < Ctx::kHostSlots) c->hq_expect[slot] = seq;
-        d.bind(cb, c->hqp[slot]);
-        d.use_views(slot);
-        Rec r{d, c->kern, c->vinput.addr, c->voutput.addr, 0, c->hqnet[slot]};
+        bool bound = false;
         try {
+            d.bind(cb, c->hqp[slot]);
+            bound = true;
+            if (c->vk_direct_in_ok || c->vk_direct_out_ok) d.use_views(slot);
+            Rec r{d, c->kern, c->vinput.addr, c->voutput.addr, 0, c->hqnet[slot]};
             d.stamp();
-            if (c->direct_ok) {
-                r.ingest = "d3d_ingest", r.pack = "d3d_pack";
-                vk_plan_direct(c, *j);
-            }
-            const bool direct_out = vk_direct_output(c, *j, r);
+            std::string fb_in, fb_out;
+            const uint32_t direct_in_mask = vk_plan_direct(c, *j, c->vk_direct_in_ok, fb_in);
+            if (direct_in_mask != 0) r.ingest = "d3d_ingest";
+            const bool direct_out = vk_direct_output(c, *j, r, c->vk_direct_out_ok, fb_out);
+            if (direct_out) r.pack = "d3d_pack";
+            c->last_direct_in_mask = direct_in_mask;
+            c->last_fallback_in = fb_in;
+            c->last_fallback_out = fb_out;
             vk_copy_inputs(c, *j, cb);
             r.input = c->vinput.addr;
             if (!direct_out) {
@@ -3562,7 +3913,7 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
                 c->hq[slot] = 0;
                 c->hq_expect[slot] = 0;
             }
-            d.unbind();
+            if (bound) d.unbind();
             throw;
         }
         if (slot < Ctx::kHostSlots) c->hq[slot] = d.queries();
@@ -3736,6 +4087,39 @@ extern "C" int32_t OnrRrGetGpuTiming(void* context, float* raw_last, float* raw_
         for (float x : c->gpu_hist) avg += x;
         *clean_avg = c->gpu_hist.empty() ? 0 : avg / float(c->gpu_hist.size());
     }
+    return ONR_RR_OK;
+}
+
+extern "C" int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out) {
+    if (!context || !out || out->size < sizeof(OnrRrDirectStatus)) return ONR_RR_INVALID_ARGUMENT;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    const uint32_t sz = out->size;
+    std::memset(out, 0, sizeof(OnrRrDirectStatus));
+    out->size = sz;
+    out->direct_ok = c->direct_ok ? 1u : 0u;
+    out->direct_in_active = c->last_direct_in ? 1u : 0u;
+    out->direct_out_active = c->last_direct_out ? 1u : 0u;
+    out->direct_in_views_mask = c->last_direct_in_mask;
+    out->direct_out_downsample = c->last_direct_out_downsample ? 1u : 0u;
+    if (c->use_d3d && c->dx) {
+        out->self_vram_bytes = c->dx->bytes();
+        out->peak_self_vram_bytes = c->dx->bytes();
+        out->vinput_bytes = c->dinput.addr ? c->dinput.size : 0;
+        out->voutput_bytes = c->doutput.addr ? c->doutput.size : 0;
+    } else {
+        out->self_vram_bytes = c->dev.bytes();
+        out->peak_self_vram_bytes = c->dev.peak_bytes();
+        out->vinput_bytes = c->vinput.addr ? c->vinput.size : 0;
+        out->voutput_bytes = c->voutput.addr ? c->voutput.size : 0;
+    }
+    uint64_t gb = 0;
+    for (const auto& b : c->guides)
+        if (b.addr) gb += b.size;
+    out->guides_bytes = gb;
+    out->out16_bytes = c->out16.addr ? c->out16.size : 0;
+    copy_str(out->fallback_in, sizeof(out->fallback_in), c->last_fallback_in);
+    copy_str(out->fallback_out, sizeof(out->fallback_out), c->last_fallback_out);
     return ONR_RR_OK;
 }
 

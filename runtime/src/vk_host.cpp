@@ -56,6 +56,7 @@ struct Setup {
     VkPhysicalDevicePipelineBinaryFeaturesKHR pbin{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
     uint32_t qfam = 0, qindex = 0;
     bool binary_enabled = false;
+    bool compute_full_subgroups_enabled = false;
     bool saw_unknown = false;
     VkStructureType first_unknown_stype = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     std::string added;
@@ -411,6 +412,7 @@ int prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreateI
         s.core_on(S13, &V13::synchronization2, s.sync2, &VkPhysicalDeviceSynchronization2Features::synchronization2, "synchronization2");
         s.core_on(S13, &V13::subgroupSizeControl, s.ssc, &VkPhysicalDeviceSubgroupSizeControlFeatures::subgroupSizeControl, "subgroupSizeControl");
         s.core_on(S13, &V13::computeFullSubgroups, s.ssc, &VkPhysicalDeviceSubgroupSizeControlFeatures::computeFullSubgroups, "computeFullSubgroups");
+        s.compute_full_subgroups_enabled = true;
         {
             auto& n = s.ext(s.cm);
             s.on_node(&n, n.cooperativeMatrix, "cooperativeMatrix");
@@ -454,7 +456,10 @@ int prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreateI
 int finish(void* token, VkDevice device, uint32_t* family, uint32_t* index, std::string* added) {
     std::unique_ptr<Setup> st(static_cast<Setup*>(token));
     if (!st) return -1;
-    if (device) onr::vk_set_device_pipeline_binary(device, st->binary_enabled);
+    if (device) {
+        onr::vk_set_device_pipeline_binary(device, st->binary_enabled);
+        onr::vk_set_device_compute_full_subgroups(device, st->compute_full_subgroups_enabled);
+    }
     if (family) *family = st->qfam;
     if (index) *index = st->qindex;
     if (added) *added = st->added;
