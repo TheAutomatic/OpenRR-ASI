@@ -11,10 +11,12 @@ For details about the OpenRR network reimplementation, RDNA4 shader architecture
 
 ---
 
-This release (**v0.1.7.1plus2**) refactors OpenRR-ASI into a native **OptiScaler v0.10 nightly (Plugin API v1–v3)** plugin while keeping all fixes from **v0.1.7plus6** (Linux Wine / Proton + `vkd3d-proton` direct Vulkan interop), **v0.1.7plus5** (`NvAPI_GPU_GetGPUInfo` `0xafd1b02c` fallback compatibility and parallelized build/packaging), and **v0.1.7plus4** / **v0.1.7plus3** (ReShade + RenoDX D3D12 wrapper compatibility and D3D12 hook hardening):
-- **Native `OptiProvider_Dlssd` registration**: registers directly as a first-class OptiScaler Ray Reconstruction provider via Plugin API v3 `RegisterProvider(..., "OpenRR", OptiProvider_Dlssd, ...)`, removing ~30 outer `NVSDK_NGX_*` MinHooks, `SlCapsPatch`, and the separate `openrr-ngx-host.dll` bridge. Downstream OptiScaler features (`OptiFG`, `XeFG`, `HUDfix`, `OutputScaling`, `RCAS`, and live RR upscaler switching) now work natively without extra host DLL configuration or restarts.
-- **Native `PLUGINS -> OpenRR` tab inside OptiScaler**: removes the standalone DX11/DX12/Vulkan ImGui overlay, SwapChain / `Present` hooks, WndProc / User32 input interception, and bundled UI font. Settings now live directly in OptiScaler's `PLUGINS -> OpenRR` tab with a one-click `Re-init Upscaler` action and zero-hook CJK font configuration (`OptiScaler.ini [Menu] UseHQFont=true` + `TTFFontPath`, safely falling back to English until configured and restarted).
-- **Requirement**: requires **OptiScaler v0.10 nightly** (with Plugin API v3 `RegisterProvider`). Legacy `openrr-ngx-host.dll`, `OptiFGHost`, `MenuKey`, `MenuScale`, `TextScale`, and `Theme` options have been removed; clean up any old `openrr-ngx-host.dll` and replace `openrr-amd.ini` when upgrading.
+This release (**v0.1.7.1plus3**) builds on **v0.1.7.1plus2** (native **OptiScaler v0.10 nightly Plugin API v3** `OptiProvider_Dlssd` provider & embedded `PLUGINS -> OpenRR` tab) with **Wave E / Wave F RDNA4 kernel optimizations** and critical cross-backend stability fixes:
+- **RDNA4 kernel speedup (measured on RX 9070 XT / `gfx1201`)**: introduces native OCP E4M3 `enc0_attr`, end-to-end Wave64 ACO execution on the 4 `post` kernels, lossless `W1` ELO LDS reordering, and tiled `C=64/96/128` `W_out` FP8 (see [wave-f-fp8-surgery-eval.md](docs/test-evidence/wave-f-fp8-surgery-eval.md)). On RX 9070 XT, **4K Quality reaches `10.02–10.05 ms` (`New`) and `9.49–9.54 ms` (`Fast`)**, **1080p Quality reaches `2.68 ms` (`New`) and `2.49 ms` (`Fast`)**, and live **Minecraft RTX Remix (`1080p -> 4K`)** measures **`7.19 ms` (`New`) / `6.90 ms` (`Fast`)** OpenRR GPU time. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates only.
+- **Cross-game Vulkan cache & host stability fixes**:
+  - **Fix cross-game Vulkan `.nrb` cache ABI collision / startup TDR**: binds `ONRVKAC2` disk cache keys to the live `VkDevice` template ELF hash, preventing XGL user-data slot mismatches (`user_data_limit` 67 vs 66) when switching between RT-enabled Vulkan games (e.g., Minecraft RTX Remix) and standalone/bridge Vulkan apps, while preserving 100% warm cache hits on repeat launches of the same game.
+  - **D3D12 hook hardening & coexistence**: widens MinHook's trampoline search window to `±1.75 GiB` with RIP-relative overflow checks; probes Direct state hooks before `CreateFeature` with clean Vulkan fallback or single-line failure; freezes D3D12 split policy at `Create`; skips redundant Direct hooks on `vkd3d-proton`; caches `IDXGIAdapter3` to eliminate per-DRS VRAM query stalls; fixes UTF-8 crash dump and DRED log formatting (special thanks to **米卡欣** for reporting the issue and providing logs).
+- **Native `OptiProvider_Dlssd` & `PLUGINS -> OpenRR` tab (from `v0.1.7.1plus2`)**: requires **OptiScaler v0.10 nightly** (Plugin API v3 `RegisterProvider`), natively supports `OptiFG`, `XeFG`, `HUDfix`, `OutputScaling`, `RCAS`, and zero-hook CJK fonts; legacy `openrr-ngx-host.dll`, `OptiFGHost`, `MenuKey`, `MenuScale`, `TextScale`, and `Theme` options are removed.
 
 It continues to integrate upstream **v0.1.7** (including fixed RDNA4 ACO routing, RX 7000 / RDNA3 `shaders-gfx11` support, and a unified Windows + Linux Wine / Proton Mesa RADV >= 26.3 release), while retaining GPU resource lifetime protections and performance/VRAM optimizations. See **[v017plus-speed-quality-eval.en.md](docs/test-evidence/v017plus-speed-quality-eval.en.md)** ([简体中文](docs/test-evidence/v017plus-speed-quality-eval.md)) for the full v0.1.7plus speed, image quality, and VRAM evaluation, and [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md) for Stage 10 validation evidence; historical figures for earlier versions are retained at the bottom.
 
@@ -90,15 +92,15 @@ Use the **[dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-projec
 
 > When upgrading from `<= v0.1.7plus6`, remove any leftover `openrr-ngx-host.dll` from the game directory, clear any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`, and replace `openrr-amd.ini` with the new file from the archive.
 
-Place the build artifacts (the 392-file unified `stage/` package, or extract `dist/OpenRR-v0.1.7.1plus2-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
+Place the build artifacts (the 428-file unified `stage/` package, or extract `dist/OpenRR-v0.1.7.1plus3-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
 
 | File / directory | Destination relative to `OptiScaler.ini` |
 |---|---|
 | `openrr-amd.asi` | `OptiScaler/plugins/openrr-amd.asi` |
 | `openrr-amd.ini` | `openrr-amd.ini` |
-| `openrr-amd/shaders/*.spv` | `openrr-amd/shaders/*.spv` (`94` `.spv` files) |
-| `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`94` `.spv` files, required for RDNA3 / RDNA3.5) |
-| `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `94` `.nrp`, `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
+| `openrr-amd/shaders/*.spv` | `openrr-amd/shaders/*.spv` (`106` `.spv` files) |
+| `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`106` `.spv` files, required for RDNA3 / RDNA3.5) |
+| `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `100` deduplicated `.nrp` files (covering all `106` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
 | `openrr-amd/lang/`, `openrr-amd/OpenRR_*.{txt,md}` | `openrr-amd/lang/` (translations & `fonts/`) plus `OpenRR_LICENSE.txt`, `OpenRR_NOTICE.txt`, and `OpenRR_THIRD_PARTY.md` inside `openrr-amd/` |
 | `nvngx_dlssd.dll` (**310.9.1**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
 
