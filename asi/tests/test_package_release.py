@@ -227,6 +227,41 @@ class PackageReleaseTests(unittest.TestCase):
                     expected_mode = 0o100755 if info.filename.endswith((".asi", ".dll")) else 0o100644
                     self.assertEqual(info.external_attr >> 16, expected_mode)
 
+    def test_deduplicated_spv_records_validate_by_hash_set(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = _build_valid_stage(root, shader_count=94)
+            # Duplicate two SPV pairs (94 files -> 92 unique FNV hashes) and drop their stale records.
+            spv_dir = stage / "openrr-amd" / "shaders"
+            gfx_dir = stage / "openrr-amd" / "shaders-gfx11"
+            stale_keys = set()
+            for dst_idx, src_idx in ((92, 0), (93, 1)):
+                dst_spv = spv_dir / f"kernel_{dst_idx:03d}.spv"
+                src_bytes = (spv_dir / f"kernel_{src_idx:03d}.spv").read_bytes()
+                stale_keys.add(f"{fnv(dst_spv.read_bytes()):016x}")
+                dst_spv.write_bytes(src_bytes)
+                (gfx_dir / f"kernel_{dst_idx:03d}.spv").write_bytes(src_bytes)
+            for tgt in package_release.ACO_TARGETS:
+                pkg = stage / "openrr-amd" / "aco" / tgt / "openrr-d3d12-v1"
+                mani_path = pkg / "manifest.json"
+                mani = json.loads(mani_path.read_text(encoding="utf-8"))
+                for key in stale_keys:
+                    row = mani["records"].pop(key)
+                    (pkg / row["record"]).unlink()
+                mani_bytes = json.dumps(mani, indent=2).encode("utf-8")
+                mani_path.write_bytes(mani_bytes)
+            package_release.validate_stage(stage)
+
+            # Removing one active hash must still fail coverage validation.
+            tgt_pkg = stage / "openrr-amd" / "aco" / "gfx1201" / "openrr-d3d12-v1"
+            mani = json.loads((tgt_pkg / "manifest.json").read_text(encoding="utf-8"))
+            dropped_key = next(iter(mani["records"]))
+            dropped_row = mani["records"].pop(dropped_key)
+            (tgt_pkg / dropped_row["record"]).unlink()
+            (tgt_pkg / "manifest.json").write_bytes(json.dumps(mani, indent=2).encode("utf-8"))
+            with self.assertRaisesRegex(RuntimeError, "hash coverage mismatch"):
+                package_release.validate_stage(stage)
+
 
 if __name__ == "__main__":
     unittest.main()

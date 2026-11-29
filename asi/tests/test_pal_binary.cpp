@@ -11,6 +11,7 @@ static Bytes serialize(const Record& r) {
     write(b,56,int32_t(r.set0));write(b,60,int32_t(r.push));write(b,64,int32_t(r.grid));
     write(b,68,uint32_t(r.inlines.size()));write(b,72,uint32_t(r.code.size()));
     write(b,76,r.mach);write(b,80,r.scratch_bytes);
+    write(b,84,r.wave_size==64?64u:0u);
     for(auto [reg,dw]:r.inlines){word(b,uint32_t(reg));word(b,uint32_t(dw));}
     b.insert(b.end(),r.code.begin(),r.code.end()); return b;
 }
@@ -84,12 +85,19 @@ static void selftest() {
     rejects([&]{auto x=b;write(x,48,uint32_t(243));Record::parse(x);},"accepted unaligned push block");
     rejects([&]{auto x=b;write(x,64,int32_t(0));Record::parse(x);},"accepted overlapping grid");
     rejects([&]{auto x=b;write(x,52,uint32_t(2));Record::parse(x);},"accepted resource/user mismatch");
-    rejects([&]{auto x=b;write(x,84,uint32_t(1));Record::parse(x);},"accepted reserved field");
+    rejects([&]{auto x=b;write(x,84,uint32_t(1));Record::parse(x);},"accepted invalid wave size");
+    rejects([&]{auto x=b;write(x,88,uint32_t(1));Record::parse(x);},"accepted reserved field");
     rejects([&]{auto x=b;write(x,80,uint32_t(8));Record::parse(x);},"accepted scratch size without enable");
     rejects([&]{auto x=b;write(x,28,uint32_t(3));Record::parse(x);},"accepted scratch enable without size");
     r.inlines={{0,61}};r.push=-1;
     rejects([&]{Record::parse(serialize(r));},"accepted out-of-range push index");
-    std::printf("[PASS] %u gfx1201 prologue simulations and 10 malformed-record checks\n",cases);
+    // Wave64 record round-trip & workgroup divisibility check
+    Record r64;r64.mach=0x4e;r64.push_bytes=64;r64.wg=256;r64.exec=4;r64.user=1;r64.push=0;r64.rsrc1=17u;r64.rsrc2=2;r64.wave_size=64;word(r64.code,0xbfb00000);
+    auto parsed64 = Record::parse(serialize(r64));
+    require(parsed64.wave_size == 64 && parsed64.wg == 256, "Wave64 record parse failed");
+    Record r64_bad = r64; r64_bad.wg = 32;
+    rejects([&]{Record::parse(serialize(r64_bad));},"accepted Wave64 with wg=32");
+    std::printf("[PASS] %u gfx1201 prologue simulations, Wave64 record checks, and 12 malformed-record checks\n",cases);
 }
 
 int main(int argc, char** argv) {

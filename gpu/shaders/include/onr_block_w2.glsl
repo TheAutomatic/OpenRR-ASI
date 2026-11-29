@@ -8,19 +8,33 @@
 // the next level goes through the LDS. Same products, same K order, same roundings as the transposed body.
 
 #define MMA(acc, a, b) acc = coopMatMulAdd(a, b, acc);
-#define W2Q 0u   // Q_h [64 tokens][QST]
+#define W2Q 0u   // Q_h [64 tokens][QST] (or 1024 halves = 2048 B packed e4m3 under LT_W2_QK8)
+#if defined(LT_W2_QK8) && defined(LT_PV8) && FP8QV
+#define W2V 1024u // V_h^T packed e4m3 right after 2 KB Q_h (total 4 KB)
+#else
 #define W2V (64u * QST)   // V_h^T [32 dims][VST]
+#endif
 #ifdef PROF_NOGW
 // timing only: weight fragments read from the LDS (values meaningless)
 #define WLD(m, buf, off, stride, lay) coopMatLoad(m, lds, ((off) & 1023u) & ~15u, 16u, lay)
 #else
 #define WLD(m, buf, off, stride, lay) coopMatLoad(m, buf, off, stride, lay)
 #endif
-// the same 16 record bytes as REC2 (onr_block_fast.glsl) as e4m3 B tiles (OCP codes), for LT_UP8 / LT_MI8
+// the same 16 record bytes as REC2 (onr_block_fast.glsl) as e4m3 B tiles (OCP codes), for LT_UP8 / LT_MI8 / LT_MRG8
 #ifndef REC2Y
-#define REC2Y(ya, yb, w_) [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { uint o_ = OCP4(w_[k_]); \
-        ya[2 * k_] = uintBitsToFloate4m3EXT(uint8_t(o_ & 0xffu)), ya[2 * k_ + 1] = uintBitsToFloate4m3EXT(uint8_t((o_ >> 8) & 0xffu)); \
-        yb[2 * k_] = uintBitsToFloate4m3EXT(uint8_t((o_ >> 16) & 0xffu)), yb[2 * k_ + 1] = uintBitsToFloate4m3EXT(uint8_t(o_ >> 24)); }
+#define REC2Y(ya, yb, w_) { \
+        u16vec2 p0_ = unpack16(OCP4((w_)[0])), p1_ = unpack16(OCP4((w_)[1])), \
+                p2_ = unpack16(OCP4((w_)[2])), p3_ = unpack16(OCP4((w_)[3])); \
+        u8vec4 a0_ = unpack8(pack32(u16vec2(p0_.x, p1_.x))), a1_ = unpack8(pack32(u16vec2(p2_.x, p3_.x))); \
+        u8vec4 b0_ = unpack8(pack32(u16vec2(p0_.y, p1_.y))), b1_ = unpack8(pack32(u16vec2(p2_.y, p3_.y))); \
+        (ya)[0] = uintBitsToFloate4m3EXT(a0_.x); (ya)[1] = uintBitsToFloate4m3EXT(a0_.y); \
+        (ya)[2] = uintBitsToFloate4m3EXT(a0_.z); (ya)[3] = uintBitsToFloate4m3EXT(a0_.w); \
+        (ya)[4] = uintBitsToFloate4m3EXT(a1_.x); (ya)[5] = uintBitsToFloate4m3EXT(a1_.y); \
+        (ya)[6] = uintBitsToFloate4m3EXT(a1_.z); (ya)[7] = uintBitsToFloate4m3EXT(a1_.w); \
+        (yb)[0] = uintBitsToFloate4m3EXT(b0_.x); (yb)[1] = uintBitsToFloate4m3EXT(b0_.y); \
+        (yb)[2] = uintBitsToFloate4m3EXT(b0_.z); (yb)[3] = uintBitsToFloate4m3EXT(b0_.w); \
+        (yb)[4] = uintBitsToFloate4m3EXT(b1_.x); (yb)[5] = uintBitsToFloate4m3EXT(b1_.y); \
+        (yb)[6] = uintBitsToFloate4m3EXT(b1_.z); (yb)[7] = uintBitsToFloate4m3EXT(b1_.w); }
 #endif
 // channel tiles n (x0n, x1n: own token tiles a, b) and planes (pl: tiles a, b)
 #if NT > 4
@@ -237,12 +251,10 @@ void main() {
 #if FP8QV
     // and the same bytes as e4m3 B tiles (OCP codes), as the transposed body's XIN8
 #define XIN2Y(xa, xb, ya, yb, tp, pl) MH xa, xb; QB8 ya, yb; { uvec4 w_ = U32x4View(uint64_t(pc.x)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4]; \
+        REC2Y(ya, yb, w_) \
         [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
             f16vec2 a_ = unpackFloat2x16(e4m3_lo(w_[k_])), b_ = unpackFloat2x16(e4m3_hi(w_[k_])); \
-            xa[2 * k_] = a_.x, xa[2 * k_ + 1] = a_.y, xb[2 * k_] = b_.x, xb[2 * k_ + 1] = b_.y; \
-            uint o_ = OCP4(w_[k_]); \
-            ya[2 * k_] = uintBitsToFloate4m3EXT(uint8_t(o_ & 0xffu)), ya[2 * k_ + 1] = uintBitsToFloate4m3EXT(uint8_t((o_ >> 8) & 0xffu)); \
-            yb[2 * k_] = uintBitsToFloate4m3EXT(uint8_t((o_ >> 16) & 0xffu)), yb[2 * k_ + 1] = uintBitsToFloate4m3EXT(uint8_t(o_ >> 24)); } }
+            xa[2 * k_] = a_.x, xa[2 * k_ + 1] = a_.y, xb[2 * k_] = b_.x, xb[2 * k_ + 1] = b_.y; } }
 #endif
 #if FP8QV
 #define XIN_A(pl, a, b) XIN2Y(x0##a, x0##b, y0##a, y0##b, tpa, uint(pl))
@@ -257,8 +269,23 @@ void main() {
 #else
     W2P(XIN_A) W2P(XIN_B)
 #endif
+// FP8 W_out: head-major 16x16 tiled e4m3 (+5*C*X, stride=16) + cross-head full FP32 (QC8) accumulation.
+#if defined(LT_W2_WOUT8) && LT_W2_WOUT8
+#if ONR_GFX11 || !defined(LT_PV8) || !FP8QV || !defined(LT_MLP8)
+#error "LT_W2_WOUT8 requires RDNA4 && LT_PV8 && FP8QV && LT_MLP8"
+#endif
+#define WOUT8_ON 1
+#else
+#define WOUT8_ON 0
+#endif
+
+#if WOUT8_ON
+#define DECL_C0(n) QC8 c0##n = QC8(bias_acc_t(pc.out_b, uint(n) * 16u));
+#define DECL_C1(n) QC8 c1##n = c0##n;
+#else
 #define DECL_C0(n) ACC c0##n = bias_acc_t(pc.out_b, uint(n) * 16u);
 #define DECL_C1(n) ACC c1##n = c0##n;
+#endif
     W2T(DECL_C0) W2T(DECL_C1)
 #if DEC_UP
     // both subgroups have read U before head 0 overwrites it (a barrier inside the head loop costs the weight prefetch)
@@ -267,11 +294,45 @@ void main() {
     HD_UNROLL for (uint hd = 0u; hd < LT_HEADS; ++hd) {
         uint wq = hd * 32u * ENC_C;
 #if FP8QV
-        // Q^T, V^T [dim tile][token tile] = in_a x^T, in_b x^T on e4m3 x e4m3 -> fp32, one rounding to fp16
+        // Q^T, V^T [dim tile][token tile] = in_a x^T, in_b x^T on e4m3 x e4m3 -> fp32, one rounding to fp16 (or direct e4m3 under LT_W2_QK8)
+#if defined(LT_W2_QK8) && defined(LT_PV8)
+        QB8 q00, q01, q10, q11;
+#else
         ACC q00, q01, q10, q11;
+#endif
 #ifndef LT_PV8
         ACC v00, v01, v10, v11;
 #endif
+#if WOUT8_ON && defined(LT_W2_QK8) && defined(LT_PV8) && (NT > 4)
+        // C=96 cross-head FP32 c0..c5 (96 VGPR): split independent Q and V loops (-32 VGPR peak, 0 extra WMMAs/loads/barriers, 0-ULP identical Q/V)
+        {
+            uint64_t wa8 = uint64_t(pc.in_a) + uint64_t(QV8_OFF);
+            QC8 fq00 = QC8(0.0), fq01 = QC8(0.0), fq10 = QC8(0.0), fq11 = QC8(0.0);
+#define Q_K8(n, ya, yb) { QA8 a0_, a1_; \
+            coopMatLoad(a0_, E4View(wa8).v, wq + (n) * 16u, ENC_C, ROW); coopMatLoad(a1_, E4View(wa8).v, wq + 16u * ENC_C + (n) * 16u, ENC_C, ROW); \
+            MMA(fq00, a0_, ya) MMA(fq01, a1_, ya) MMA(fq10, a0_, yb) MMA(fq11, a1_, yb) }
+#define Q_K8N(n) Q_K8(uint(n), y0##n, y1##n)
+            W2T(Q_K8N)
+            if (hd > 0u) WG_SYNC();
+            QK8_PACK_Q(q00, fq00, (W2Q >> 2) + (2u * w) * 64u + ln)
+            QK8_PACK_Q(q01, fq01, (W2Q >> 2) + (2u * w) * 64u + 32u + ln)
+            QK8_PACK_Q(q10, fq10, (W2Q >> 2) + (2u * w + 1u) * 64u + ln)
+            QK8_PACK_Q(q11, fq11, (W2Q >> 2) + (2u * w + 1u) * 64u + 32u + ln)
+        }
+        {
+            uint64_t wb8 = uint64_t(pc.in_b) + uint64_t(QV8_OFF);
+            QC8 fv00 = QC8(0.0), fv01 = QC8(0.0), fv10 = QC8(0.0), fv11 = QC8(0.0);
+#define V_K8(n, ya, yb) { QA8 xa_, xb_; [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xa_[i_] = (ya)[i_]; xb_[i_] = (yb)[i_]; } \
+            QB8 b0_, b1_; coopMatLoad(b0_, E4View(wb8).v, wq + (n) * 16u, ENC_C, COL); coopMatLoad(b1_, E4View(wb8).v, wq + 16u * ENC_C + (n) * 16u, ENC_C, COL); \
+            MMA(fv00, xa_, b0_) MMA(fv01, xa_, b1_) MMA(fv10, xb_, b0_) MMA(fv11, xb_, b1_) }
+#define V_K8N(n) V_K8(uint(n), y0##n, y1##n)
+            W2T(V_K8N)
+            lds2[(W2V >> 2) + (2u * w) * 64u + ln] = pv8_pack(fv00);
+            lds2[(W2V >> 2) + (2u * w) * 64u + 32u + ln] = pv8_pack(fv01);
+            lds2[(W2V >> 2) + (2u * w + 1u) * 64u + ln] = pv8_pack(fv10);
+            lds2[(W2V >> 2) + (2u * w + 1u) * 64u + 32u + ln] = pv8_pack(fv11);
+        }
+#else
         {
             uint64_t wa8 = uint64_t(pc.in_a) + uint64_t(QV8_OFF), wb8 = uint64_t(pc.in_b) + uint64_t(QV8_OFF);
             QC8 fq00 = QC8(0.0), fq01 = QC8(0.0), fq10 = QC8(0.0), fq11 = QC8(0.0);
@@ -292,17 +353,29 @@ void main() {
 #endif
 #define QV_K8N(n) QV_K8(uint(n), y0##n, y1##n)
             W2T(QV_K8N)
+#if defined(LT_W2_QK8) && defined(LT_PV8)
+            if (hd > 0u) WG_SYNC();
+            QK8_PACK_Q(q00, fq00, (W2Q >> 2) + (2u * w) * 64u + ln)
+            QK8_PACK_Q(q01, fq01, (W2Q >> 2) + (2u * w) * 64u + 32u + ln)
+            QK8_PACK_Q(q10, fq10, (W2Q >> 2) + (2u * w + 1u) * 64u + ln)
+            QK8_PACK_Q(q11, fq11, (W2Q >> 2) + (2u * w + 1u) * 64u + 32u + ln)
+            lds2[(W2V >> 2) + (2u * w) * 64u + ln] = pv8_pack(fv00);
+            lds2[(W2V >> 2) + (2u * w) * 64u + 32u + ln] = pv8_pack(fv01);
+            lds2[(W2V >> 2) + (2u * w + 1u) * 64u + ln] = pv8_pack(fv10);
+            lds2[(W2V >> 2) + (2u * w + 1u) * 64u + 32u + ln] = pv8_pack(fv11);
+#elif defined(LT_PV8)
             q00 = MH(fq00), q01 = MH(fq01), q10 = MH(fq10), q11 = MH(fq11);
-#ifdef LT_PV8
             if (hd > 0u) WG_SYNC();
             lds2[(W2V >> 2) + (2u * w) * 64u + ln] = pv8_pack(fv00);
             lds2[(W2V >> 2) + (2u * w) * 64u + 32u + ln] = pv8_pack(fv01);
             lds2[(W2V >> 2) + (2u * w + 1u) * 64u + ln] = pv8_pack(fv10);
             lds2[(W2V >> 2) + (2u * w + 1u) * 64u + 32u + ln] = pv8_pack(fv11);
 #else
+            q00 = MH(fq00), q01 = MH(fq01), q10 = MH(fq10), q11 = MH(fq11);
             v00 = MH(fv00), v01 = MH(fv01), v10 = MH(fv10), v11 = MH(fv11);
 #endif
         }
+#endif
 #define VLAY ROW
 #else
 #define VLAY COL
@@ -323,19 +396,33 @@ void main() {
         if (hd > 0u) WG_SYNC();
 #endif
         // Q rows: Q^T stored column-major; V^T rows: V stored column-major (FP8QV: V^T row-major)
+#if !(FP8QV && defined(LT_PV8) && defined(LT_W2_QK8))
         coopMatStore(q00, lds, W2Q + ra * QST, QST, COL); coopMatStore(q01, lds, W2Q + ra * QST + 16u, QST, COL);
         coopMatStore(q10, lds, W2Q + rb * QST, QST, COL); coopMatStore(q11, lds, W2Q + rb * QST + 16u, QST, COL);
+#endif
 #if !(FP8QV && defined(LT_PV8))
         coopMatStore(v00, lds, W2V + ra, VST, VLAY); coopMatStore(v01, lds, W2V + 16u * VST + ra, VST, VLAY);
         coopMatStore(v10, lds, W2V + rb, VST, VLAY); coopMatStore(v11, lds, W2V + 16u * VST + rb, VST, VLAY);
 #endif
+#if WOUT8_ON
+        uint64_t wout8_hd_ = uint64_t(pc.wout) + uint64_t(5u * ENC_C * ENC_X) + uint64_t(hd) * uint64_t(32u * ENC_C);
+#define WOUT8_LD(f_, n, hl) coopMatLoad(f_, E4View(wout8_hd_).v, uint(n) * 512u + uint(hl) * 256u, 16u, ROW);
+#endif
 #if !W2_DEFER
+#if WOUT8_ON
+        QA8 wo00, wo01, wo10, wo11, wo20, wo21, wo30, wo31;
+        WOUT8_LD(wo00, 0, 0) WOUT8_LD(wo01, 0, 1)
+        WOUT8_LD(wo10, 1, 0) WOUT8_LD(wo11, 1, 1)
+        WOUT8_LD(wo20, 2, 0) WOUT8_LD(wo21, 2, 1)
+        WOUT8_LD(wo30, 3, 0) WOUT8_LD(wo31, 3, 1)
+#else
         // out projection fragments of the head: [channel tile][dim tile], K = 32 hd + dims
         MA wo00, wo01, wo10, wo11, wo20, wo21, wo30, wo31;
         WLD(wo00, pc.wout.v, WT_OUT(hd * 32u), WS_OUT, ROW); WLD(wo01, pc.wout.v, WT_OUT(hd * 32u + 16u), WS_OUT, ROW);
         WLD(wo10, pc.wout.v, WT_OUT(16u * ENC_X + hd * 32u), WS_OUT, ROW); WLD(wo11, pc.wout.v, WT_OUT(16u * ENC_X + hd * 32u + 16u), WS_OUT, ROW);
         WLD(wo20, pc.wout.v, WT_OUT(32u * ENC_X + hd * 32u), WS_OUT, ROW); WLD(wo21, pc.wout.v, WT_OUT(32u * ENC_X + hd * 32u + 16u), WS_OUT, ROW);
         WLD(wo30, pc.wout.v, WT_OUT(48u * ENC_X + hd * 32u), WS_OUT, ROW); WLD(wo31, pc.wout.v, WT_OUT(48u * ENC_X + hd * 32u + 16u), WS_OUT, ROW);
+#endif
 #endif
         WG_SYNC();
         // own token tile: S^T [64 keys][16] = Q_keys Q_own^T + bias^T, softmax in registers (the transposed body's
@@ -346,6 +433,17 @@ void main() {
                 pb_[e_] = q_.x, pb_[e_ + 1] = q_.y; } \
             QA8 va_; PV8_LOAD_A(va_, (W2V >> 2) + (kt) * 64u + ln) o0_8 = coopMatMulAdd(va_, pb_, o0_8); \
             PV8_LOAD_A(va_, (W2V >> 2) + (kt) * 64u + 32u + ln) o1_8 = coopMatMulAdd(va_, pb_, o1_8); }
+#if WOUT8_ON
+// Direct single-rounding f32 -> e4m3 from PV8's QC8 accumulator straight into W_out8 QB8 operands (no f16 round-trip, no v_perm phi).
+#define W2_ATT_PV(o0, o1) { float r256_ = float(RCP_SUM(sum)) * 256.0; \
+            QC8 o0_8 = QC8(0.0), o1_8 = QC8(0.0); \
+            IFK((r0_) >> 4, 0u) W2_PV8_T(p0, 0u) IFK((r0_) >> 4, 1u) W2_PV8_T(p1, 1u) \
+            IFK((r0_) >> 4, 2u) W2_PV8_T(p2, 2u) IFK((r0_) >> 4, 3u) W2_PV8_T(p3, 3u) \
+            [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
+                fe4m3vec2 q0_ = qe4_pair32(vec2(o0_8[i_], o0_8[i_ + 1]) * (1.0 / 256.0)); \
+                fe4m3vec2 q1_ = qe4_pair32(vec2(o1_8[i_], o1_8[i_ + 1]) * (1.0 / 256.0)); \
+                (o0)[i_] = q0_.x, (o0)[i_ + 1] = q0_.y, (o1)[i_] = q1_.x, (o1)[i_ + 1] = q1_.y; } }
+#else
 #define W2_ATT_PV(o0, o1) { float r256_ = float(RCP_SUM(sum)) * 256.0; \
             QC8 o0_8 = QC8(0.0), o1_8 = QC8(0.0); \
             IFK((r0_) >> 4, 0u) W2_PV8_T(p0, 0u) IFK((r0_) >> 4, 1u) W2_PV8_T(p1, 1u) \
@@ -353,6 +451,7 @@ void main() {
             MH o0_h_, o1_h_; [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { \
                 o0_h_[i_] = float16_t(o0_8[i_] * (1.0 / 256.0)); o1_h_[i_] = float16_t(o1_8[i_] * (1.0 / 256.0)); } \
             o0 = ACC(o0_h_); o1 = ACC(o1_h_); }
+#endif
 #else
 #define W2_ATT_PV(o0, o1) { float16_t r = RCP_SUM(sum); \
             [[unroll]] for (int e = 0; e < 8; e += 2) { \
@@ -367,6 +466,32 @@ void main() {
               IFK((r0_) >> 4, 2u) { CPB(b_, p2) coopMatLoad(a_, lds, W2V + 32u, VST, ROW); MMA(o0, a_, b_) coopMatLoad(a_, lds, W2V + 16u * VST + 32u, VST, ROW); MMA(o1, a_, b_) } \
               IFK((r0_) >> 4, 3u) { CPB(b_, p3) coopMatLoad(a_, lds, W2V + 48u, VST, ROW); MMA(o0, a_, b_) coopMatLoad(a_, lds, W2V + 16u * VST + 48u, VST, ROW); MMA(o1, a_, b_) } } }
 #endif
+#if defined(LT_W2_QK8) && defined(LT_PV8) && FP8QV
+#define W2_QK8_S(rr_, p, kt, boff, qo0, qo1) MH p; { \
+            QC8 s_ = QC8(0.0); \
+            IFK((rr_) >> 4, kt) { \
+                QA8 qa_; PV8_LOAD_A(qa_, (W2Q >> 2) + (kt) * 64u + ln) s_ = coopMatMulAdd(qa_, qo0, s_); \
+                PV8_LOAD_A(qa_, (W2Q >> 2) + (kt) * 64u + 32u + ln) s_ = coopMatMulAdd(qa_, qo1, s_); } \
+            MH bh_; coopMatLoad(bh_, pc.bias.v, hd * 4096u + (rr_) * 64u + (boff), 64u, COL); \
+            const float invs2_ = float(1.0 / (float(LT_W2_QSCALE) * float(LT_W2_QSCALE))); \
+            [[unroll]] for (int e_ = 0; e_ < 8; ++e_) p[e_] = float16_t(fma(s_[e_], invs2_, float(bh_[e_]))); }
+#define ATT(r0_, qo0, qo1, o0, o1) { \
+            W2_QK8_S(r0_, p0, 0u, 0u, qo0, qo1) W2_QK8_S(r0_, p1, 1u, 16u, qo0, qo1) \
+            W2_QK8_S(r0_, p2, 2u, 32u, qo0, qo1) W2_QK8_S(r0_, p3, 3u, 48u, qo0, qo1) \
+            f16vec2 e2[4]; \
+            [[unroll]] for (int e = 0; e < 8; e += 2) { \
+                f16vec2 t0 = TK((r0_) >> 4, 0u, unpackFloat2x16(exp_bits2(f16vec2(p0[e], p0[e + 1])))); \
+                f16vec2 t1 = TK((r0_) >> 4, 1u, unpackFloat2x16(exp_bits2(f16vec2(p1[e], p1[e + 1])))); \
+                f16vec2 t2 = TK((r0_) >> 4, 2u, unpackFloat2x16(exp_bits2(f16vec2(p2[e], p2[e + 1])))); \
+                f16vec2 t3 = TK((r0_) >> 4, 3u, unpackFloat2x16(exp_bits2(f16vec2(p3[e], p3[e + 1])))); \
+                p0[e] = t0.x, p0[e + 1] = t0.y, p1[e] = t1.x, p1[e + 1] = t1.y; \
+                p2[e] = t2.x, p2[e + 1] = t2.y, p3[e] = t3.x, p3[e + 1] = t3.y; \
+                precise f16vec2 sm = (t0 + t1) + (t2 + t3); \
+                e2[e >> 1] = sm; \
+            } \
+            SM_SUM(sum, e2, p0, p1, p2, p3) \
+            W2_ATT_PV(o0, o1) }
+#else
 #define ATT(r0_, qo0, qo1, o0, o1) { \
             MH bh; \
             coopMatLoad(bh, pc.bias.v, hd * 4096u + (r0_) * 64u, 64u, COL); ACC s0 = ACC(bh); \
@@ -393,7 +518,29 @@ void main() {
             } \
             SM_SUM(sum, e2, p0, p1, p2, p3) \
             W2_ATT_PV(o0, o1) }
+#endif
 #if W2_DEFER
+#if WOUT8_ON
+        // C=96 deferred out projection on head-major tiled e4m3 W_out + cross-head FP32 accumulation
+        QB8 oa0, oa1, ob0, ob1;
+        ATT(ra, q00, q01, oa0, oa1)
+        ATT(rb, q10, q11, ob0, ob1)
+        {
+#define OMM8(n, f0_, f1_) MMA(c0##n, f0_, oa0) MMA(c1##n, f0_, ob0) MMA(c0##n, f1_, oa1) MMA(c1##n, f1_, ob1)
+#if NT == 6
+            { QA8 p0, p1, q0, q1;
+              WOUT8_LD(p0, 0, 0) WOUT8_LD(p1, 0, 1) WOUT8_LD(q0, 1, 0) WOUT8_LD(q1, 1, 1)
+              OMM8(0, p0, p1) WOUT8_LD(p0, 2, 0) WOUT8_LD(p1, 2, 1)
+              OMM8(1, q0, q1) WOUT8_LD(q0, 3, 0) WOUT8_LD(q1, 3, 1)
+              OMM8(2, p0, p1) WOUT8_LD(p0, 4, 0) WOUT8_LD(p1, 4, 1)
+              OMM8(3, q0, q1) WOUT8_LD(q0, 5, 0) WOUT8_LD(q1, 5, 1)
+              OMM8(4, p0, p1) OMM8(5, q0, q1) }
+#else
+#define OUTP8(n) { QA8 f0_, f1_; WOUT8_LD(f0_, n, 0) WOUT8_LD(f1_, n, 1) OMM8(n, f0_, f1_) }
+            W2T(OUTP8)
+#endif
+        }
+#else
         // both token tiles first, then the out projection with each fragment serving both
         ACC oa0 = ACC(0.0), oa1 = ACC(0.0), ob0 = ACC(0.0), ob1 = ACC(0.0);
         ATT(ra, q00, q01, oa0, oa1)
@@ -418,12 +565,21 @@ void main() {
             W2T(OUTP)
 #endif
         }
+#endif
+#else
+#if WOUT8_ON
+#define OUT4(o0, o1, ca0, ca1, ca2, ca3) { \
+            MMA(ca0, wo00, o0) MMA(ca1, wo10, o0) MMA(ca2, wo20, o0) MMA(ca3, wo30, o0) \
+            MMA(ca0, wo01, o1) MMA(ca1, wo11, o1) MMA(ca2, wo21, o1) MMA(ca3, wo31, o1) }
+        { QB8 o0, o1; ATT(ra, q00, q01, o0, o1) OUT4(o0, o1, c00, c01, c02, c03) }
+        { QB8 o0, o1; ATT(rb, q10, q11, o0, o1) OUT4(o0, o1, c10, c11, c12, c13) }
 #else
 #define OUT4(o0, o1, ca0, ca1, ca2, ca3) { MB b_; \
             MH oh = MH(o0); CPB(b_, oh) MMA(ca0, wo00, b_) MMA(ca1, wo10, b_) MMA(ca2, wo20, b_) MMA(ca3, wo30, b_) \
             oh = MH(o1); CPB(b_, oh) MMA(ca0, wo01, b_) MMA(ca1, wo11, b_) MMA(ca2, wo21, b_) MMA(ca3, wo31, b_) }
         { ACC o0 = ACC(0.0), o1 = ACC(0.0); ATT(ra, q00, q01, o0, o1) OUT4(o0, o1, c00, c01, c02, c03) }
         { ACC o0 = ACC(0.0), o1 = ACC(0.0); ATT(rb, q10, q11, o0, o1) OUT4(o0, o1, c10, c11, c12, c13) }
+#endif
 #endif
     }
     // x1 = fma(O out^T + b, ls1, x)

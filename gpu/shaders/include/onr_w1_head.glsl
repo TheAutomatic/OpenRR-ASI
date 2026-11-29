@@ -265,7 +265,13 @@
             [[unroll]] for (int e = 0; e < 8; e += 2) { f16vec2 t_ = unpackFloat2x16(exp_bits2(f16vec2(p[e], p[e + 1]))); p[e] = t_.x, p[e + 1] = t_.y; } }
 #define E_UP(T, K) MH e##T##K = MH(0.0); if (KEPT(uint(T), uint(K)) && (lv##T || lv##K)) E_DIR(e##T##K, T, K)
 #define E_OWN(p, T) MH p = MH(0.0); E_DIR(p, T, T)
+#ifdef LT_W1_ELO_LDS
+// Bit-exact 0-ULP LDS transpose of upper exp(S) tile (stride=16 -> single ds_write_b128; frees idb)
+#define E_LO(p, T, K) MH p = MH(0.0); if (KEPT(uint(T), uint(K))) { \
+            coopMatStore(e##K##T, lds, 0u, 16u, COL); SG_SYNC(); coopMatLoad(p, lds, 0u, 16u, ROW); }
+#else
 #define E_LO(p, T, K) MH p = MH(0.0); if (KEPT(uint(T), uint(K))) { MA a_; CPA(a_, e##K##T) MMA(p, a_, idb) }
+#endif
         E_UP(0, 1) E_UP(0, 2) E_UP(0, 3) E_UP(1, 2) E_UP(1, 3) E_UP(2, 3)
 #define ATT_N(r0_, ca0, ca1) { \
             SM_E2(e2, p0, p1, p2, p3) \

@@ -9,6 +9,19 @@
 #extension GL_GOOGLE_include_directive : require
 #include "onr_common.glsl"
 #extension GL_EXT_control_flow_attributes : require
+#ifdef LT_ATTR_E8
+#extension GL_EXT_float_e4m3 : require
+fe4m3vec2 qe4_pair32(vec2 x) {
+    fe4m3vec2 r;
+    saturatedConvertEXT(r, mix(x, vec2(uintBitsToFloat(0x7FC00000u)),
+                              equal(abs(x), vec2(uintBitsToFloat(0x7F800000u)))));
+    return r;
+}
+uint qe4_pack2(fe4m3vec2 a, fe4m3vec2 b) {
+    return pack32(u8vec4(floate4m3BitsToUintEXT(a.x), floate4m3BitsToUintEXT(a.y),
+                         floate4m3BitsToUintEXT(b.x), floate4m3BitsToUintEXT(b.y)));
+}
+#endif
 // Fast non-wide _lt builds (LT_ATTR_TAB, no ATTR_WIDE): release the legacy
 // exact-rounding `precise` handcuffs. The wide guide variant keeps `precise`
 // everywhere (703271f determinism fix), and Legacy never defines LT_ATTR_TAB.
@@ -26,9 +39,13 @@ layout(local_size_x = 64) in;
 // ACCESS_NON_WRITEABLE -> ACCESS_CAN_REORDER and hoist the scalar loads to s_load (SMEM).
 // No restrict: that would need cross-pointer aliasing guarantees we do not own.
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RoF32Buf { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RoF16x2Buf { f16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RoU32Buf { uint v[]; };
 #define ATTR_RO_F32 RoF32Buf
+#define ATTR_RO_U32 RoU32Buf
 #else
 #define ATTR_RO_F32 F32Buf
+#define ATTR_RO_U32 U32Buf
 #endif
 #ifdef D3D_GUIDES
 #include "onr_guides.glsl"
@@ -253,17 +270,21 @@ vec2 mv_at(ivec2 p) {
 
 // texel fetches of the filtered textures (clamped), f32 (widened to f64 in the reference blend's fallback)
 vec4 tex_pm1(ivec2 p) { p = clampi(p, pc.size); F16Buf b = AT32(F16Buf, pc.pm1, pix(p), 8u); return vec4(b.v[0], b.v[1], b.v[2], b.v[3]); }
+#if defined(LT_ATTR_RO) && ENC_F32 && !defined(ATTR_WIDE)
+vec2 tex_pm1_xy(ivec2 p) { p = clampi(p, pc.size); return vec2(AT32(RoF16x2Buf, pc.pm1, pix(p), 8u).v[0]); }
+vec2 tex_pm1_zw(ivec2 p) { p = clampi(p, pc.size); return vec2(AT32(RoF16x2Buf, pc.pm1, pix(p), 8u).v[1]); }
+#endif
 vec4 tex_hid(ivec2 p) {
     p = clampi(p, pc.size);
     uint i = pix(p) * 4u;
 #ifdef LT_ATTR_TAB
-    return max(vec4(i8vec4(unpack8(AT32(U32Buf, pc.hidden, pix(p), 4u).v[0]))) * (1.0 / 127.0), vec4(-1.0));
+    return max(vec4(i8vec4(unpack8(AT32(ATTR_RO_U32, pc.hidden, pix(p), 4u).v[0]))) * (1.0 / 127.0), vec4(-1.0));
 #endif
     return vec4(AT32(ATTR_RO_F32, pc.tab, 1024u + pc.hidden.v[i], 4u).v[0], AT32(ATTR_RO_F32, pc.tab, 1024u + pc.hidden.v[i + 1u], 4u).v[0], AT32(ATTR_RO_F32, pc.tab, 1024u + pc.hidden.v[i + 2u], 4u).v[0], AT32(ATTR_RO_F32, pc.tab, 1024u + pc.hidden.v[i + 3u], 4u).v[0]);
 }
 vec4 tex_10(U32Buf b, ivec2 sz, ivec2 p) {
     p = clampi(p, sz);
-    uint w = AT32(U32Buf, b, uint(p.y * sz.x + p.x), 4u).v[0];
+    uint w = AT32(ATTR_RO_U32, b, uint(p.y * sz.x + p.x), 4u).v[0];
 #ifdef LT_ATTR_TAB
     return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), 0.0) * (1.0 / 1023.0);
 #endif
@@ -326,6 +347,22 @@ float blend1(vec4 t, uvec2 k, inout bool ok) {
 #endif
 #else
 #define BLEND4(T, n) {         vec4 ta = T(p), tb = T(p + ivec2(1, 0)), tc = T(p + ivec2(0, 1)), td = T(p + ivec2(1, 1));         bool ok = true;         for (int i = 0; i < n; ++i) r[i] = blend1(vec4(ta[i], tb[i], tc[i], td[i]), k, ok);         if (!ok) {             dvec2 f = dvec2(k) / 256.0lf;             AP dvec4 e = (dvec4(ta) * (1.0lf - f.x) + dvec4(tb) * f.x) * (1.0lf - f.y) + (dvec4(tc) * (1.0lf - f.x) + dvec4(td) * f.x) * f.y;             r = vec4(e);         } }
+#endif
+#if defined(LT_ATTR_RO) && ENC_F32 && !defined(ATTR_WIDE)
+vec2 bl_pm1_xy(float u, float v) {
+    ivec2 p; uvec2 k;
+    bl_setup(u, v, pc.size, p, k);
+    vec2 ta = tex_pm1_xy(p), tb = tex_pm1_xy(p + ivec2(1, 0)), tc = tex_pm1_xy(p + ivec2(0, 1)), td = tex_pm1_xy(p + ivec2(1, 1));
+    vec2 f = vec2(k) * (1.0 / 256.0);
+    return (ta * (1.0 - f.x) + tb * f.x) * (1.0 - f.y) + (tc * (1.0 - f.x) + td * f.x) * f.y;
+}
+vec2 bl_pm1_zw(float u, float v) {
+    ivec2 p; uvec2 k;
+    bl_setup(u, v, pc.size, p, k);
+    vec2 ta = tex_pm1_zw(p), tb = tex_pm1_zw(p + ivec2(1, 0)), tc = tex_pm1_zw(p + ivec2(0, 1)), td = tex_pm1_zw(p + ivec2(1, 1));
+    vec2 f = vec2(k) * (1.0 / 256.0);
+    return (ta * (1.0 - f.x) + tb * f.x) * (1.0 - f.y) + (tc * (1.0 - f.x) + td * f.x) * f.y;
+}
 #endif
 vec4 bl_pm1(float u, float v) {
     ivec2 p; uvec2 k; vec4 r = vec4(0.0);
@@ -553,12 +590,21 @@ void main() {
     AP float ea0 = mv_near.x * s8, ea1 = mv_near.y * s9, r0 = refl.x * s8, r1 = refl.y * s9;
     AP float ua = (ea0 + bx) * C(0x308), va = (ea1 + by) * C(0x30c);
     AP float ur = (bx + r0) * C(0x308), vr0 = (by + r1) * C(0x30c);
+#if defined(LT_ATTR_RO) && ENC_F32 && !defined(ATTR_WIDE)
+    vec2 pma = bl_pm1_xy(ua, va), pmr = bl_pm1_zw(ur, vr0);
+    float sc = C(0x39c), g = C(0x590);
+    AP float d0 = clamp_nan(fma(-pma.x, s8, ea0) * g, 1000.0) * sc;
+    AP float d1 = clamp_nan(fma(-pma.y, s9, ea1) * g, 1000.0) * sc;
+    AP float d2 = clamp_nan(fma(-pmr.x, s8, r0) * g, 1000.0) * sc;
+    AP float d3 = clamp_nan(fma(-pmr.y, s9, r1) * g, 1000.0) * sc;
+#else
     vec4 pma = bl_pm1(ua, va), pmr = bl_pm1(ur, vr0);
     float sc = C(0x39c), g = C(0x590);
     AP float d0 = clamp_nan(fma(-pma.x, s8, ea0) * g, 1000.0) * sc;
     AP float d1 = clamp_nan(fma(-pma.y, s9, ea1) * g, 1000.0) * sc;
     AP float d2 = clamp_nan(fma(-pmr.z, s8, r0) * g, 1000.0) * sc;
     AP float d3 = clamp_nan(fma(-pmr.w, s9, r1) * g, 1000.0) * sc;
+#endif
     AP float m1 = fma(d0, d0, d1 * d1), m2 = fma(d2, d2, d3 * d3);
     AP float l1 = m1 > 0.0 ? sqrt_c(m1) + 1.0 : 1.0, l2 = m2 > 0.0 ? sqrt_c(m2) + 1.0 : 1.0;
     // the disocclusion mask's red channel goes into both logs (0 without one: l + 0 is l)
@@ -727,7 +773,38 @@ void main() {
 #endif
 #ifdef ATTR64
     // the dither of enc0 (DITH in onr_block_w1.glsl), two attributes per word
-    uint nn = noise | noise << 16, hb[12], pl[2] = uint[2](0u, 0u), dprev = 0u;
+    uint nn = noise | noise << 16;
+#ifdef LT_ATTR_E8
+    uint dd[24];
+    [[unroll]] for (uint q = 0u; q < 24u; ++q) {
+        if (q >= 22u) { dd[q] = 0u; continue; }
+#ifndef ATTR_WIDE
+        if (q == 16u) { dd[q] = 0u; continue; }
+#endif
+        uint w = attr_pair(2u * q, 2u * q + 1u);
+        // Zero attributes must remain zero after the bit-based dither. A signed
+        // zero otherwise selects a negative exponent mask and creates noise.
+        if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
+        if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+        if (q == 21u) w &= 0x0000ffffu;
+        uint m = w & 0xfc00fc00u;
+        AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
+        AP f16vec2 r = tt - unpackFloat2x16(m);
+        // Zero low 7 mantissa bits per half so native E4M3 quantization matches the 8-bit hb+pl record bit-for-bit.
+        dd[q] = packFloat2x16(r) & 0xff80ff80u;
+    }
+    uint b0_[4], b1_[4], b2_[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        b0_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[2u * i + 1u]))));
+        b1_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i + 1u]))));
+        b2_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i + 1u]))));
+    }
+    // Unified 48-byte OCP E4M3 record for both normal and ATTR_WIDE paths.
+    o.v[gid * 3u] = uvec4(b0_[0], b0_[1], b1_[0], b1_[1]);
+    o.v[gid * 3u + 1u] = uvec4(b0_[2], b0_[3], b1_[2], b1_[3]);
+    o.v[gid * 3u + 2u] = uvec4(b2_[0], b2_[1], b2_[2], b2_[3]);
+#else
+    uint hb[12], pl[2] = uint[2](0u, 0u), dprev = 0u;
     [[unroll]] for (uint q = 0u; q < 24u; ++q) {
         uint w = attr_pair(2u * q, 2u * q + 1u);
         // Zero attributes must remain zero after the bit-based dither. A signed
@@ -758,6 +835,7 @@ void main() {
     o.v[gid * 3u] = uvec4(hb[0], hb[1], hb[2], hb[3]);
     o.v[gid * 3u + 1u] = uvec4(hb[6], hb[7], hb[8], hb[9]);
     o.v[gid * 3u + 2u] = uvec4(hb[4] | (pl[1] & 0xfffu) | (((pl[1] >> 24) & 1u) << 12), hb[5], pl[0], hb[10] | (((pl[1] >> 16) & 0xffu) << 24));
+#endif
 #endif
 #else
     [[unroll]] for (uint q = 0u; q < 6u; ++q)

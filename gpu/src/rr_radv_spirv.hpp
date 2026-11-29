@@ -1,5 +1,5 @@
 // In-memory SPIR-V precision hardener for system Mesa RADV (Vulkan) without a patched Mesa binary.
-// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs 37 native-only *_lt/*_lx kernels)
+// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs 49 native-only *_lt/*_lx kernels)
 // by attaching SpvDecorationNoContraction to target arithmetic and FP conversion result IDs in SPIR-V.
 // In Mesa spirv_to_nir (vtn_alu.c / vtn_glsl450.c), SpvDecorationNoContraction sets nir_fp_exact, preserving
 // f32<->f16 conversion rounding (half_rz) and preventing ffma_weak contraction splits on stock RADV.
@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -15,18 +16,215 @@ namespace onr {
 
 inline bool is_radv_native_precision_stem(const std::string& stem) {
     static const std::unordered_set<std::string> kNativeOnly = {
-        "post_f_lt", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_w_lt", "enc0_attr_f_lt", "enc0_attr_f_w_lt",
-        "post_dlt_f_lt", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
+        "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt",
+        "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx", "enc0_attr_f_w_lt", "enc0_attr_f_w_lx",
+        "post_dlt_f_lt", "post_dlt_f_lx", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
         "enc0_stage_32_64_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx", "dec_up_32_64_64_f_lt",
-        "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt", "dec_up_64_64_96_f_lt", "dec_dfn_64_64_f_lt",
-        "enc_stage_96_128_128_f_lt", "enc_stage_96_128_128_fl_lt", "dec_up_96_128_128_f_lt",
-        "dec_up_96_128_128_fl_lt", "dec_dfn_96_128_f_lt", "dec_dfn_96_128_fl_lt", "enc_stage_128_128_160_f_lt",
+        "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt", "enc_stage_64_64_96_f_lx",
+        "dec_up_64_64_96_f_lt", "dec_up_64_64_96_f_lx", "dec_dfn_64_64_f_lt", "dec_dfn_64_64_f_lx",
+        "enc_stage_96_128_128_f_lt", "enc_stage_96_128_128_f_lx", "enc_stage_96_128_128_fl_lt",
+        "dec_up_96_128_128_f_lt", "dec_up_96_128_128_f_lx", "dec_up_96_128_128_fl_lt",
+        "dec_dfn_96_128_f_lt", "dec_dfn_96_128_f_lx", "dec_dfn_96_128_fl_lt", "enc_stage_128_128_160_f_lt",
         "enc_stage_128_128_160_fl_lt", "dec_up_128_128_160_fl_lt", "dec_up_128_128_160_f_lt",
         "dec_dfn_128_128_f_lt", "dec_dfn_128_128_fl_lt", "dec_dfn_160_256_fl_lt", "dec_dfn_160_256_f_lt",
         "enc_stage_160_256_0_fl_lt", "enc_stage_160_256_0_f_lt", "enc_stage_160_256_160_fl_lt",
         "enc_stage_160_256_160_f_lt", "dec_up_160_256_160_f_lt", "dec_up_160_256_160_fl_lt",
     };
     return kNativeOnly.count(stem) != 0;
+}
+
+// Inspect an enc0_attr SPIR-V binary to determine whether it was compiled with LT_ATTR_NODS2:
+// returns true iff the PushConstant block accesses Enc0AttrPC::ds (offset 80) and never accesses
+// Enc0AttrPC::ds2 (offset 88) or Enc0AttrPC::ds2_size (offset 176). Fail-safe false on any ambiguity,
+// whole-block OpLoad of a PushConstant variable, escaped/re-indexed derived pointer, or unresolved offset.
+inline bool spirv_enc0_attr_no_ds2(const uint8_t* bytes, size_t byte_len) {
+    if (!bytes || byte_len < 20 || (byte_len % 4) != 0) return false;
+    const size_t n = byte_len / 4;
+    auto word = [&](size_t idx) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes + idx * 4, 4);
+        return v;
+    };
+    constexpr uint32_t kSpvMagic = 0x07230203u;
+    if (word(0) != kSpvMagic) return false;
+
+    constexpr uint32_t kOpExtInst = 12u;
+    constexpr uint32_t kOpTypeInt = 21u;
+    constexpr uint32_t kOpTypePointer = 32u;
+    constexpr uint32_t kOpConstant = 43u;
+    constexpr uint32_t kOpVariable = 59u;
+    constexpr uint32_t kOpLoad = 61u;
+    constexpr uint32_t kOpStore = 62u;
+    constexpr uint32_t kOpCopyMemory = 63u;
+    constexpr uint32_t kOpCopyMemorySized = 64u;
+    constexpr uint32_t kOpAccessChain = 65u;
+    constexpr uint32_t kOpInBoundsAccessChain = 66u;
+    constexpr uint32_t kOpMemberDecorate = 72u;
+    constexpr uint32_t kOpGroupMemberDecorate = 75u;
+    constexpr uint32_t kOpVectorShuffle = 79u;
+    constexpr uint32_t kOpCompositeExtract = 81u;
+    constexpr uint32_t kOpCompositeInsert = 82u;
+    constexpr uint32_t kOpSwitch = 251u;
+    constexpr uint32_t kStoragePushConstant = 9u;
+    constexpr uint32_t kDecOffset = 35u;
+    constexpr uint32_t kDsOff = 80u;
+    constexpr uint32_t kDs2Off = 88u;
+    constexpr uint32_t kDs2SizeOff = 176u;
+
+    auto is_non_exec_or_metadata = [](uint32_t op) -> bool {
+        if (op >= 19u && op <= 39u) return true;  // OpType*
+        if (op >= 41u && op <= 52u) return true;  // OpConstant* / OpSpecConstant*
+        switch (op) {
+            case 1:    // OpUndef
+            case 2:    // OpSourceContinued
+            case 3:    // OpSource
+            case 4:    // OpSourceExtension
+            case 5:    // OpName
+            case 6:    // OpMemberName
+            case 7:    // OpString
+            case 8:    // OpLine
+            case 10:   // OpExtension
+            case 11:   // OpExtInstImport
+            case 14:   // OpMemoryModel
+            case 15:   // OpEntryPoint
+            case 16:   // OpExecutionMode
+            case 17:   // OpCapability
+            case 71:   // OpDecorate
+            case 72:   // OpMemberDecorate
+            case 73:   // OpDecorationGroup
+            case 74:   // OpGroupDecorate
+            case 75:   // OpGroupMemberDecorate
+            case 317:  // OpNoLine
+            case 330:  // OpModuleProcessed
+            case 331:  // OpExecutionModeId
+            case 332:  // OpDecorateId
+            case 5632: // OpDecorateString
+            case 5633: // OpMemberDecorateString
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    std::unordered_set<uint32_t> i32_types;
+    std::unordered_map<uint32_t, uint32_t> i32_consts;
+    std::unordered_map<uint32_t, uint32_t> pc_ptr_pointee;
+    std::unordered_map<uint32_t, uint32_t> pc_vars;
+    std::unordered_map<uint64_t, uint32_t> member_offsets;
+
+    // Pass 1: collect types, 32-bit integer constants, PushConstant variables, and member offsets.
+    for (size_t i = 5; i < n;) {
+        const uint32_t hdr = word(i);
+        const uint32_t wc = hdr >> 16;
+        const uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0 || i + wc > n) return false;
+        if (op == kOpGroupMemberDecorate) return false;
+        if (op == kOpTypeInt && wc >= 4 && word(i + 2) == 32u) {
+            i32_types.insert(word(i + 1));
+        } else if (op == kOpConstant && wc >= 4 && i32_types.count(word(i + 1))) {
+            i32_consts[word(i + 2)] = word(i + 3);
+        } else if (op == kOpTypePointer && wc >= 4 && word(i + 2) == kStoragePushConstant) {
+            pc_ptr_pointee[word(i + 1)] = word(i + 3);
+        } else if (op == kOpVariable && wc >= 4 && word(i + 3) == kStoragePushConstant) {
+            auto it = pc_ptr_pointee.find(word(i + 1));
+            if (it == pc_ptr_pointee.end()) return false;
+            pc_vars[word(i + 2)] = it->second;
+        } else if (op == kOpMemberDecorate && wc >= 5 && word(i + 3) == kDecOffset) {
+            const uint64_t key = (uint64_t(word(i + 1)) << 32) | uint64_t(word(i + 2));
+            member_offsets[key] = word(i + 4);
+        }
+        i += wc;
+    }
+    if (pc_vars.empty()) return false;
+
+    // Pass 2a: validate every direct AccessChain from a PushConstant variable and record derived pointers.
+    std::unordered_set<uint32_t> derived_pc_ptrs;
+    bool accessed_ds = false;
+    bool accessed_ds2 = false;
+    for (size_t i = 5; i < n;) {
+        const uint32_t hdr = word(i);
+        const uint32_t wc = hdr >> 16;
+        const uint32_t op = hdr & 0xFFFFu;
+        if (op == kOpAccessChain || op == kOpInBoundsAccessChain) {
+            if (wc >= 4) {
+                auto vit = pc_vars.find(word(i + 3));
+                if (vit != pc_vars.end()) {
+                    if (wc < 5) return false;
+                    auto cit = i32_consts.find(word(i + 4));
+                    if (cit == i32_consts.end()) return false;
+                    const uint64_t key = (uint64_t(vit->second) << 32) | uint64_t(cit->second);
+                    auto oit = member_offsets.find(key);
+                    if (oit == member_offsets.end()) return false;  // Unresolved member offset: fail-safe.
+                    if (oit->second == kDsOff) accessed_ds = true;
+                    else if (oit->second == kDs2Off || oit->second == kDs2SizeOff) accessed_ds2 = true;
+                    derived_pc_ptrs.insert(word(i + 2));
+                }
+            }
+        }
+        i += wc;
+    }
+
+    auto is_tracked_pc = [&](uint32_t id) -> bool {
+        return pc_vars.count(id) != 0 || derived_pc_ptrs.count(id) != 0;
+    };
+
+    // Pass 2b: fail-safe reject any whole-block OpLoad, escaped/passed/re-indexed PushConstant pointer, or unexpected op.
+    for (size_t i = 5; i < n;) {
+        const uint32_t hdr = word(i);
+        const uint32_t wc = hdr >> 16;
+        const uint32_t op = hdr & 0xFFFFu;
+        if (is_non_exec_or_metadata(op)) {
+            i += wc;
+            continue;
+        }
+        if (op == kOpVariable) {
+            if (wc >= 5 && is_tracked_pc(word(i + 4))) return false;
+            i += wc;
+            continue;
+        }
+        if (op == kOpAccessChain || op == kOpInBoundsAccessChain) {
+            if (wc < 4) return false;
+            const uint32_t base = word(i + 3);
+            if (derived_pc_ptrs.count(base)) return false;  // Re-indexing a derived PushConstant pointer: fail-safe.
+            for (size_t k = 4; k < wc; ++k) {
+                if (is_tracked_pc(word(i + k))) return false;
+            }
+            i += wc;
+            continue;
+        }
+        if (op == kOpLoad) {
+            if (wc < 4) return false;
+            const uint32_t ptr = word(i + 3);
+            if (pc_vars.count(ptr)) return false;  // Whole-block OpLoad of PushConstant variable: fail-safe.
+            // Loading through a validated derived PushConstant pointer is allowed.
+            i += wc;
+            continue;
+        }
+        if (op == kOpCompositeExtract) {
+            if (wc >= 4 && is_tracked_pc(word(i + 3))) return false;
+        } else if (op == kOpCompositeInsert || op == kOpVectorShuffle) {
+            if ((wc >= 4 && is_tracked_pc(word(i + 3))) || (wc >= 5 && is_tracked_pc(word(i + 4)))) return false;
+        } else if (op == kOpSwitch) {
+            if (wc >= 2 && is_tracked_pc(word(i + 1))) return false;
+        } else if (op == kOpExtInst) {
+            for (size_t k = 5; k < wc; ++k) {
+                if (is_tracked_pc(word(i + k))) return false;
+            }
+        } else if (op == kOpStore || op == kOpCopyMemory) {
+            if ((wc >= 2 && is_tracked_pc(word(i + 1))) || (wc >= 3 && is_tracked_pc(word(i + 2)))) return false;
+        } else if (op == kOpCopyMemorySized) {
+            if ((wc >= 2 && is_tracked_pc(word(i + 1))) || (wc >= 3 && is_tracked_pc(word(i + 2))) ||
+                (wc >= 4 && is_tracked_pc(word(i + 3))))
+                return false;
+        } else {
+            // OpFunctionCall, OpPtrAccessChain, OpInBoundsPtrAccessChain, OpCopyObject, OpBitcast, OpSelect, OpPhi, etc.
+            for (size_t k = 1; k < wc; ++k) {
+                if (is_tracked_pc(word(i + k))) return false;
+            }
+        }
+        i += wc;
+    }
+    return accessed_ds && !accessed_ds2;
 }
 
 inline std::vector<uint32_t> harden_spirv_for_radv(const uint8_t* bytes, size_t byte_len, const std::string& stem,

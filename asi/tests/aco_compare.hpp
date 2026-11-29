@@ -37,6 +37,9 @@ struct EngineTestAccess {
     }
     // WP-D1/D5: the packed weight blob the stage buffers address into (D3D12: res == null, addr only)
     static const std::vector<Buffer>& fixed(const Engine& e) { return e.fixed_; }
+    static size_t attr_wide_size(const Engine& e) { return e.attr_wide_.size; }
+    static bool last_ds2_ran(const Engine& e) { return e.last_ds2_ran_; }
+    static void set_no_ds2(Kernels& k, const std::string& name, bool v) { k.k_.at(name).no_ds2 = v; }
 };
 }
 

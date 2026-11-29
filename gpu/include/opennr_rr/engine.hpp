@@ -184,6 +184,7 @@ private:
     bool lite_on_ = false, frame_lite_ = false;   // frame_lite_: this frame's, taken in record_net
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;
+    bool last_ds2_ran_ = false;   // whether the last record_net() dispatched pooled_history2 (tests)
     std::vector<Buffer> fixed_, sized_;
     StageBufs enc_[6], dec0_[5], dec1_[5];
     Buffer embed_w_, embed_b_, lut_, masks_, tab_, bicubic_, gtab_;

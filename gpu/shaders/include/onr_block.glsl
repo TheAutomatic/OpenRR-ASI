@@ -365,11 +365,20 @@ layout(push_constant, scalar) uniform P {
 #define SCR2 0u
 #endif
 #if W1
+#ifdef LT_W1_ELO_LDS
+#define LDS_BASE_N (DEC_UP != 0 ? 64u * ENC_C : 256u)   // DEC_UP: U [4][16][C]; E_LO LDS transpose: 16x16 halves (ds_write_b128)
+#else
 #define LDS_BASE_N (DEC_UP != 0 ? 64u * ENC_C : 8u)   // DEC_UP: U [4][16][C]
+#endif
 #elif W2
+#if defined(LT_W2_QK8) && defined(LT_PV8) && FP8QV
+// Compact FP8 Q_h (2 KB) + FP8 V_h^T (2 KB) = 4 KB (2048 halves); DEC_UP / ENC_MERGE still need 64 * C halves (8 KB at C=64, 12 KB at C=96).
+#define LDS_BASE_N (DEC_DFN != 0 ? 2048u : max(2048u, 64u * ENC_C))
+#else
 // Q_h | V_h^T with padded rows (9.5 KB: 6 windows per CU, measured faster than 8 at 8 KB); also the
 // DEC_UP U [4][16][C] and the enc1 merge rows [16][4 C] before / after
 #define LDS_BASE_N (DEC_DFN != 0 ? 64u * QST + 32u * VST : max(64u * QST + 32u * VST, 64u * ENC_C))
+#endif
 #elif XS_ALIAS
 #define LDS_BASE_N max(QV_BUFS * QVB, PR + max(4u * PRS, SCR))
 #else
@@ -597,6 +606,20 @@ f16vec3 upsample_below(ivec2 p) {
     ivec2 a = max((p - 1) >> 1, ivec2(0)), b = min(a + 1, pc.lo_size - 1);
     f16vec2 f = f16vec2(p.x == 0 ? 0.0hf : ((p.x & 1) != 0 ? 0.25hf : 0.75hf), p.y == 0 ? 0.0hf : ((p.y & 1) != 0 ? 0.25hf : 0.75hf));
     f16vec2 g = f16vec2(1.0hf) - f;
+#ifdef LT_HM
+    uint ra = uint(a.y * pc.lo_size.x), rb = uint(b.y * pc.lo_size.x);
+    f16vec3 p00 = AT32(F16x4Buf, pc.below, ra + uint(a.x), 8u).v[0].xyz;
+    f16vec3 p01 = AT32(F16x4Buf, pc.below, ra + uint(b.x), 8u).v[0].xyz;
+    f16vec3 p10 = AT32(F16x4Buf, pc.below, rb + uint(a.x), 8u).v[0].xyz;
+    f16vec3 p11 = AT32(F16x4Buf, pc.below, rb + uint(b.x), 8u).v[0].xyz;
+    precise f16vec3 m00 = p00 * g.x, m01 = p01 * f.x, m01y = m01 * g.y;
+    precise f16vec3 acc = fma(m00, f16vec3(g.y), m01y);
+    precise f16vec3 m10 = p10 * g.x;
+    acc = fma(m10, f16vec3(f.y), acc);
+    precise f16vec3 m11 = p11 * f.x;
+    precise f16vec3 o = fma(m11, f16vec3(f.y), acc);
+    return o;
+#else
     f16vec3 r;
     for (int c = 0; c < 3; ++c) {
         float16_t p00 = pc.below.v[uint(a.y * pc.lo_size.x + a.x) * 4u + uint(c)];
@@ -612,6 +635,7 @@ f16vec3 upsample_below(ivec2 p) {
         r[c] = o;
     }
     return r;
+#endif
 }
 
 // surface stores of the reference: value cut to 12 (unorm8) / 11 (snorm8) fraction bits, then nearest code

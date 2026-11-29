@@ -334,10 +334,34 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
         }
         pack_bytes(dev_, fixed_, d.data(), d.size(), &dst);
     };
-    // WP-D5/D6: the out matrix keeps its fp16 + tiles prefix byte-identical and carries the exact
-    // e4m3 codes of the ORIGINAL [row][K] matrix after it (4 * C * X bytes in), for the FP8 W_out
-    // products (natural ROW loads, same shape as the fc1/fc2 tails above)
-    UT8(b.out, with_tiles(s.b.out, s.b.X), s.b.out);
+    // WP-D5/D6 + Stage 1: keep [0, 4*C*X) fp16+tiles and [4*C*X, 5*C*X) natural e4m3 byte-identical,
+    // and append [5*C*X, 6*C*X) head-major 16x16 tiled e4m3 [hd][n][hl][lr][lk] (256 B/tile)
+    // so all 2*(C/16) tiles of head hd are contiguous and tile offsets fit immediate load offsets.
+    auto UT8_OUT = [&](Buffer& dst, const H16& tiled, const H16& orig, int C, int X) {
+        if (orig.empty()) { dst = {}; return; }
+        const size_t n = orig.size();
+        if (pack_fp8 && ((C % 16) != 0 || (X % 32) != 0 || n != size_t(C) * size_t(X)))
+            throw std::runtime_error("W_out dimensions not aligned to 16x32 head tiles");
+        std::vector<uint8_t> d(tiled.size() * 2 + (pack_fp8 ? 2 * n : 0));
+        std::memcpy(d.data(), tiled.data(), tiled.size() * 2);
+        if (pack_fp8) {
+            const size_t nat_off = tiled.size() * 2;
+            const size_t til_off = nat_off + n;
+            const size_t NT = size_t(C) / 16;
+            for (size_t r = 0; r < size_t(C); ++r) {
+                const size_t row_tile = r >> 4, lr = r & 15;
+                for (size_t k = 0; k < size_t(X); ++k) {
+                    const uint8_t code = e4m3_rne(orig[r * size_t(X) + k]);
+                    d[nat_off + r * size_t(X) + k] = code;
+                    const size_t hd = k >> 5, hl = (k >> 4) & 1, lk = k & 15;
+                    const size_t tile_idx = (hd * NT + row_tile) * 2 + hl;
+                    d[til_off + tile_idx * 256 + lr * 16 + lk] = code;
+                }
+            }
+        }
+        pack_bytes(dev_, fixed_, d.data(), d.size(), &dst);
+    };
+    UT8_OUT(b.out, with_tiles(s.b.out, s.b.X), s.b.out, s.b.C, s.b.X);
     U(b.out_b, s.b.out_b);
     UT8(b.fc1, with_tiles(s.b.fc1, s.b.C), s.b.fc1);
     U(b.fc1_b, s.b.fc1_b);
@@ -699,17 +723,28 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         d.fill(flow_, 0, 10 * 1280 * 4, 0);
     }
 
+    // Resolve the exact enc0_attr / enc0_stage_32_64 kernels for this frame before launch 0 so pooled_history2
+    // is skipped strictly according to the selected enc0_attr kernel object's LT_ATTR_NODS2 capability.
+    static_assert(offsetof(Enc0AttrPC, ds) == 80 && offsetof(Enc0AttrPC, ds2) == 88 && offsetof(Enc0AttrPC, ds2_size) == 176,
+                  "Enc0AttrPC ds/ds2 offsets must match spirv_enc0_attr_no_ds2");
+    const std::string fx = sfx();
+    std::string attr_k = dg ? "d3d_enc0_attr_f" : "enc0_attr" + fx;
+    std::string stage_k = "enc0_stage_32_64" + fx;
+    const bool want_wide = f.depth_of_field || f.responsivity;
+    const bool wide = want_wide && fast_ && K.has(attr_k + "_w") && K.has(stage_k + "_w");
+    if (wide) attr_k += "_w", stage_k += "_w";
+    // Native OCP E4M3 attributes (_lt/_lx) share a 48 B layout across normal and wide paths.
+    // Pair writer/reader kernel sets so a partial lk_ never mixes E4M3 and e5m3 records.
+    const bool pair_lite = frame_lite_ && lk_ && lk_->has(attr_k) && lk_->has(stage_k);
+    const bool pair_e8 = pair_lite && fp8_ok_;
+    const Kernel& attr_kernel = (pair_lite ? *lk_ : K)[attr_k];
+
     // launches 0 and 1: DownsampledHistory2 and the exposure (one dispatch; its last block leaves acc_ at +0)
-#ifdef ONR_LT_NODS2
-    // the mode's enc0_attr reads DownsampledHistory where the other reads DownsampledHistory2 (LT_ATTR_NODS2 in
-    // fastmode.cmake): a frame on that kernel does not need the pooling
-    const std::string an = dg ? "d3d_enc0_attr_f" : "enc0_attr_f";
-    const bool an_w = (f.depth_of_field || f.responsivity) && K.has(an + "_w") && K.has("enc0_stage_32_64_f_w");
-    const bool ds2 = !(frame_lite_ && lk_->has(an + (an_w ? "_w" : "")));
-#else
-    const bool ds2 = true;
-#endif
-    if (!fresh_ && ds2) (frame_lite_ && lk_->has("pooled_history2") ? *lk_ : K).pooled_history2(d, PooledHistory2PC{down_[old].addr, pdst_.addr, ds_, ds2_});
+    // Skip pooled_history2 only when the selected enc0_attr kernel object was compiled with LT_ATTR_NODS2
+    // (never reads pc.ds2). Default New=1 (_lt) and _lt-backfilled sets keep attr_kernel.no_ds2 == false.
+    const bool ds2 = !attr_kernel.no_ds2;
+    last_ds2_ran_ = !fresh_ && ds2;
+    if (last_ds2_ran_) (frame_lite_ && lk_ && lk_->has("pooled_history2") ? *lk_ : K).pooled_history2(d, PooledHistory2PC{down_[old].addr, pdst_.addr, ds_, ds2_});
     AePC ae{dg ? gtab_.addr : g.color, acc_.addr, f.render, {0, 0}, {f.render.x - 1, f.render.y - 1}, expo_[cur].addr, expo_[old].addr, blk_.addr,
             float(1.0 / (429496.71875 * double(f.render.x) * double(f.render.y))), reset ? 1u : 0u,
             uint32_t(div_up(f.render.x, 16) * div_up(f.render.y, 16))};
@@ -717,7 +752,6 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     d.barrier();
 
     // rr2_enc0
-    const std::string fx = sfx();
     auto dims = [](const BlockWeights& b) { return std::to_string(b.C) + "_" + std::to_string(b.X); };
     Enc0AttrPC a{g.color, g.albedo, g.spec, g.normals, g.rough, g.depth, g.mv, g.hit, pmv2_[old].addr, hidden_[old].addr,
                  down_[old].addr, pdst_.addr, blk_.addr, prm_.addr, tab_.addr, attr_.addr, pmv2_[cur].addr, ero_.addr, nond_.addr,
@@ -729,18 +763,14 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     }
     // the optional guide table after the block (enc0_attr.comp, OPT_*), only when something is in it; attributes 32 / 33
     // need the 64-byte record in the fast mode, without its kernels those two guides are left out
-    std::string attr_k = dg ? "d3d_enc0_attr_f" : "enc0_attr" + fx;
-    bool wide = false;
     {
-        const bool want = f.depth_of_field || f.responsivity;
-        wide = want && fast_ && K.has(attr_k + "_w") && K.has("enc0_stage_32_64_f_w");
         const uint64_t keep = !fast_ || wide;
         uint64_t t[8] = {f.responsivity * keep, f.color_before_transparency, f.depth_of_field * keep, f.specular_motion, f.no_hit ? 1u : 0u};
         if (t[0] || t[1] || t[2] || t[3] || t[4]) {
             d.update(prm_, kBlockBytes, sizeof t, t);
             a.hist_off |= 2u;
         }
-        if (wide) {
+        if (wide && !pair_e8) {
             const I2 apad = {(alloc_render_.x + 31) & ~31, (alloc_render_.y + 31) & ~31};
             // Wide attributes must not relocate views inside the lifetime arena.
             if (!attr_wide_.addr) {
@@ -748,10 +778,9 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                 sized_.push_back(attr_wide_);
             }
             a.attr = attr_wide_.addr;
-            attr_k += "_w";
         }
     }
-    run(d, attr_k, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), 64));
+    d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), 64), 1);
     d.barrier();
     {
         const StageWeights& s = W.enc[0];
@@ -759,8 +788,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         Enc0StagePC e{};
         e.s = EncStagePC{block_pc(s, b, 0, enc_l_[0].tensor.addr, pad_, sh_enc), b.dfn_w.addr, b.dfn_b.addr, embed_w_.addr, embed_b_.addr,
                          img_.addr, enc_l_[0].dfn.addr, enc_l_[0].dfn_pool.addr, 0, s.s_dfn, I2{}};
-        e.attr = wide ? attr_wide_.addr : attr_.addr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
-        run(d, "enc0_stage_32_64" + fx + (wide ? "_w" : ""), &e, sizeof e, windows(e.s.b));
+        e.attr = (wide && !pair_e8) ? attr_wide_.addr : attr_.addr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
+        d.dispatch((pair_lite ? *lk_ : K)[stage_k], &e, sizeof e, windows(e.s.b), 1);
         d.barrier();
     }
     // enc1..enc5

@@ -10,4 +10,7 @@
 #define ENC_STAGE 1
 #define ENC_CO 0
 #define ENC_EMBED 1
+#if defined(LT_MLP8)
+#define MLP_SLICE_LOOP [[dont_unroll]]
+#endif
 #include "onr_block.glsl"

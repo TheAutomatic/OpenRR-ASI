@@ -17,7 +17,15 @@ work=${OPENRR_MESA_263_WORK:-$HOME/work/openrr-mesa-263-comparison}
 source=${OPENRR_MESA_263_SOURCE:-$work/mesa-26.3.0}
 build=$work/build
 tools=$repo/build/mesa-comparison/mesa-263-drirc-toolchain
-tarball=${OPENRR_MESA_263_TARBALL:-/mnt/c/Users/Kenny/Downloads/OpenRR/build/mesa-version-review/mesa-26.3.0.tar.xz}
+default_ci_tarball=${OPENRR_CI_CACHE_DIR:-$HOME/.cache/openrr-ci}/mesa-26.3.0.tar.xz
+legacy_tarball=/mnt/c/Users/Kenny/Downloads/OpenRR/build/mesa-version-review/mesa-26.3.0.tar.xz
+if [[ -n ${OPENRR_MESA_263_TARBALL:-} ]]; then
+    tarball=$OPENRR_MESA_263_TARBALL
+elif [[ -f $default_ci_tarball || ! -f $legacy_tarball ]]; then
+    tarball=$default_ci_tarball
+else
+    tarball=$legacy_tarball
+fi
 # mesa-26.3.0 release tag commit (gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0)
 pinned_commit=0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4
 [[ -d $source ]] || { echo "missing Mesa 26.3.0 source at $source" >&2; exit 1; }
@@ -43,6 +51,7 @@ patched=(src/amd/vulkan/radv_shader.c
          src/amd/vulkan/nir/radv_nir_lower_cooperative_matrix.c
          src/amd/compiler/aco_assembler.cpp
          src/amd/compiler/aco_insert_waitcnt.cpp
+         src/amd/compiler/aco_insert_fp_mode.cpp
          src/amd/compiler/aco_elf.cpp
          src/amd/common/amdgpu_devices.c
          src/amd/common/ac_gpu_info.h
@@ -69,6 +78,7 @@ verify_patched_markers() {
     grep -q ONR_ACO_WGP_MODE "$source/src/amd/vulkan/radv_shader.c" || { echo "FATAL: ONR_ACO_WGP_MODE missing after patching" >&2; exit 1; }
     grep -q nir_float_muladd_support_fuse "$source/src/amd/vulkan/radv_shader.c" || { echo "FATAL: nir_float_muladd_support_fuse missing after patching" >&2; exit 1; }
     grep -q ONR_ACO_SAMPLE_WAIT_ZERO "$source/src/amd/compiler/aco_insert_waitcnt.cpp" || { echo "FATAL: ONR_ACO_SAMPLE_WAIT_ZERO missing after patching" >&2; exit 1; }
+    grep -q ONR_ACO_STICKY_FP16_OVFL "$source/src/amd/compiler/aco_insert_fp_mode.cpp" || { echo "FATAL: ONR_ACO_STICKY_FP16_OVFL missing after patching" >&2; exit 1; }
     grep -q '"gfx1200"' "$source/src/amd/common/amdgpu_devices.c" || { echo "FATAL: gfx1200 missing in amdgpu_devices.c" >&2; exit 1; }
     grep -q is_gfx1200 "$source/src/amd/compiler/aco_elf.cpp" || { echo "FATAL: is_gfx1200 missing in aco_elf.cpp" >&2; exit 1; }
 }

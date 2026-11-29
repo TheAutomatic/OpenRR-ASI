@@ -413,6 +413,25 @@ assert old.count(anc_elf) == 1, "GFX12 anchor in aco_elf.cpp not found"
 new = old.replace(anc_elf, "   case GFX12: return (compiler_info && compiler_info->is_gfx1200) ? 0x48 /* EF_AMDGPU_MACH_AMDGCN_GFX1200 */ : EF_AMDGPU_MACH_AMDGCN_GFX1201;", 1)
 changes.append((p, old, new))
 
+# ONR_ACO_STICKY_FP16_OVFL: keep MODE.FP16_OVFL = 1 across compute kernels on GFX12
+# so v_cvt_pk_fp8_f32 never emits mid-shader s_setreg toggles (one s_setreg at entry).
+p = ROOT / "src/amd/compiler/aco_insert_fp_mode.cpp"
+old = p.read_text()
+anc_fpi = "#include <vector>\n"
+assert old.count(anc_fpi) == 1, "aco_insert_fp_mode include anchor not found"
+new = old.replace(anc_fpi, "#include <cstdlib>\n#include <cstring>\n" + anc_fpi, 1)
+anc_fps = "   const fp_mode_state default_state(block->fp_mode);\n"
+assert new.count(anc_fps) == 1, "aco_insert_fp_mode default_state anchor not found"
+new = new.replace(anc_fps, """   const char* onr_ovfl =
+      ctx->program->gfx_level >= GFX12 && ctx->program->stage == compute_cs
+         ? std::getenv("ONR_ACO_STICKY_FP16_OVFL")
+         : nullptr;
+   fp_mode_state default_state(block->fp_mode);
+   if (onr_ovfl && std::strcmp(onr_ovfl, "1") == 0)
+      default_state.fields[mode_fp16_ovfl] = 1;
+""", 1)
+changes.append((p, old, new))
+
 patch = []
 for p, old, new in changes:
     rel = p.relative_to(ROOT).as_posix()

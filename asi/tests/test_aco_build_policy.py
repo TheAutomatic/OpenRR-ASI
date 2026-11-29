@@ -38,12 +38,14 @@ class BuildPolicyTests(unittest.TestCase):
         self.out = self.root/'records'
         self.raw = self.root/'raw'
         self.calls = []
+        self.ovfl_calls = []
 
     def fake_capture(self, args, **kwargs):
         env = kwargs['env']
         self.calls.append((Path(args[1]).stem, env.get('ONR_ACO_CMAT_ADDRESS'),
                            env.get('ONR_ACO_CU_MODE'), env.get('ONR_ACO_WGP_MODE'),
                            env.get('ONR_ACO_SAMPLE_WAIT_ZERO'), env.get('ONR_ACO_SHARED_CMAT')))
+        self.ovfl_calls.append((Path(args[1]).stem, env.get('ONR_ACO_STICKY_FP16_OVFL')))
         prefix = Path(env['ONR_ACO_CAPTURE'])
         info = dict(inline=[], rsrc1=0, rsrc2=0, rsrc3=0, exec_bytes=4, workgroup_size=32,
             shared_bytes=0, push_bytes=0, user_sgprs=0, set0=-1, push=-1, grid=-1,
@@ -53,17 +55,19 @@ class BuildPolicyTests(unittest.TestCase):
         prefix.with_suffix('.layouts').write_bytes(b'layout')
         return subprocess.CompletedProcess(args, 0, 'ONR_M0 subst=0 writes=0 constdata=0 pc_relative=0\n', '')
 
-    def build(self, selected=('selected',), cu=(), wgp=(), swz=(), shared_cmat_shaders=(), shared_cmat_mode='load'):
+    def build(self, selected=('selected',), cu=(), wgp=(), swz=(), sticky=(), shared_cmat_shaders=(), shared_cmat_mode='load'):
         args = ['records', str(self.inputs), '--out', str(self.out), '--toolchain', str(self.cfg),
             '--capture', str(self.capture), '--capture-dir', str(self.raw),
             '--precision', 'global', '--matrix-loads', 'vector8', '--cmat-address-shaders', *selected,
             '--cu-mode-shaders', *cu, '--wgp-mode-shaders', *wgp, '--sample-wait-zero-shaders', *swz,
+            '--sticky-fp16-ovfl-shaders', *sticky,
             '--shared-cmat', shared_cmat_mode if (shared_cmat_shaders or shared_cmat_mode != 'load') else 'off']
         if shared_cmat_shaders:
             args += ['--shared-cmat-shaders', *shared_cmat_shaders]
         with patch.object(sys, 'argv', args), patch.object(producer.subprocess, 'run', self.fake_capture), \
              patch.dict(os.environ, {'ONR_ACO_CMAT_ADDRESS': '1', 'ONR_ACO_CU_MODE': '1',
-                                     'ONR_ACO_WGP_MODE': '1', 'ONR_ACO_SAMPLE_WAIT_ZERO': '1'}), \
+                                     'ONR_ACO_WGP_MODE': '1', 'ONR_ACO_SAMPLE_WAIT_ZERO': '1',
+                                     'ONR_ACO_STICKY_FP16_OVFL': '1'}), \
              contextlib.redirect_stdout(io.StringIO()):
             producer.main()
         self.manifest_path = self.out/'gfx1201/openrr-d3d12-v1/manifest.json'
@@ -435,6 +439,17 @@ class BuildPolicyTests(unittest.TestCase):
             for suffix in ('f_lt', 'fl_lt'):
                 self.assertEqual(producer.dimensions((out_g12/f'dec_up_96_128_128_{suffix}.spv').read_bytes()), (64, 1, 1))
                 self.assertEqual(producer.dimensions((out_g11/f'dec_up_96_128_128_{suffix}.spv').read_bytes()), (128, 1, 1))
+            for lx_stem in (
+                'enc0_attr_f', 'enc0_attr_f_w', 'd3d_enc0_attr_f', 'd3d_enc0_attr_f_w',
+                'post_f', 'post_dlt_f',
+                'enc0_stage_32_64_f', 'enc0_stage_32_64_f_w', 'dec_up_32_64_64_f', 'dec_head_32_64_f',
+                'enc_stage_64_64_96_f', 'dec_up_64_64_96_f', 'dec_dfn_64_64_f',
+                'enc_stage_96_128_128_f', 'dec_up_96_128_128_f', 'dec_dfn_96_128_f',
+            ):
+                self.assertTrue((out_g12/f'{lx_stem}_lx.spv').is_file(), f'missing gfx12 {lx_stem}_lx.spv')
+                g11_spv = out_g11/f'{lx_stem}_lx.spv'
+                self.assertTrue(g11_spv.is_file(), f'missing gfx11 {lx_stem}_lx.spv')
+                self.assertNotIn(b'SPV_EXT_shader_float8', g11_spv.read_bytes(), f'FP8 leaked into gfx11 {lx_stem}_lx.spv')
 
     def test_gfx1200_target_and_mach_consistency(self):
         cfg = json.loads(self.cfg.read_text())
@@ -489,7 +504,8 @@ class BuildPolicyTests(unittest.TestCase):
         lt_flow = set(re.findall(r'"([^"]+)"', flow_match.group(1)))
         all_lt = lt_core | lt_wide | lt_direct | lt_flow
         self.assertEqual(len(all_lt), 40, f'expected 40 _lt stems, got {len(all_lt)}')
-        self.assertEqual(len(lx_stems), 4, f'expected 4 _lx stems, got {len(lx_stems)}')
+        self.assertEqual(len(lx_stems), 16, f'expected 16 _lx stems, got {len(lx_stems)}')
+        self.assertTrue(lx_stems.issubset(all_lt), f'_lx stems not in _lt: {sorted(lx_stems - all_lt)}')
         sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
         if sh.is_dir():
             for s in all_lt:
@@ -553,6 +569,84 @@ class BuildPolicyTests(unittest.TestCase):
                     '--capture', str(self.capture), '--jobs', '0']
         with patch.object(sys, 'argv', args_bad), contextlib.redirect_stderr(io.StringIO()), \
              self.assertRaises(SystemExit):
+            producer.main()
+
+    def test_sticky_fp16_ovfl_opt_in_and_fingerprint(self):
+        self.ovfl_calls.clear()
+        a = self.build(selected=(), sticky=('selected',))
+        self.assertEqual(sorted(self.ovfl_calls), [('ordinary', None), ('ordinary', None), ('selected', '1'), ('selected', '1')])
+        self.assertEqual(a['compile_options']['sticky_fp16_ovfl_shaders'], ['selected'])
+        by_spv = {r['spv']: r for r in a['records'].values()}
+        self.assertTrue(by_spv['selected.spv']['sticky_fp16_ovfl'])
+        self.assertFalse(by_spv['ordinary.spv']['sticky_fp16_ovfl'])
+        self.ovfl_calls.clear()
+        b = self.build(selected=(), sticky=())
+        self.assertNotEqual(a['fingerprint'], b['fingerprint'])
+        self.assertEqual(sorted(self.ovfl_calls), [('ordinary', None), ('ordinary', None), ('selected', None), ('selected', None)])
+
+    def test_wave64_and_precision_local_only_selection_isolation(self):
+        # Replace inputs with wg=64 so Wave64 is valid
+        for i, name in enumerate(('selected_lx', 'ordinary_lt')):
+            words = [0x07230203, 0x00010300, 0, 80 + i, 0, (6 << 16) | 16, 1, 17, 64, 1, 1]
+            (self.inputs / f'{name}.spv').write_bytes(struct.pack('<11I', *words))
+        seen = []
+        def cap_w64(args, **kwargs):
+            env = kwargs['env']
+            stem = Path(args[1]).stem
+            ws = int(env.get('ONR_ACO_WAVE_SIZE', '32'))
+            seen.append((stem, env.get('ONR_ACO_PRECISION'), env.get('ONR_ACO_WAVE_SIZE')))
+            prefix = Path(env['ONR_ACO_CAPTURE'])
+            wg = 64 if stem.endswith(('_lx', '_lt')) else 32
+            info = dict(inline=[], rsrc1=17 if ws == 64 else 11, rsrc2=0, rsrc3=0, exec_bytes=4, workgroup_size=wg,
+                shared_bytes=0, push_bytes=0, user_sgprs=0, set0=-1, push=-1, grid=-1,
+                scratch_bytes=0, wave_size=ws, vgprs=72 if ws == 64 else 96)
+            prefix.with_suffix('.json').write_text(json.dumps(info))
+            prefix.with_suffix('.code').write_bytes(struct.pack('<I', 0xbfb00000))
+            prefix.with_suffix('.layouts').write_bytes(b'layout')
+            return subprocess.CompletedProcess(args, 0, 'ONR_M0 subst=0 writes=0 constdata=0 pc_relative=0\n', '')
+
+        args = ['records', str(self.inputs), '--out', str(self.out), '--toolchain', str(self.cfg),
+                '--capture', str(self.capture), '--capture-dir', str(self.raw),
+                '--precision', 'global', '--precision-split',
+                '--precision-native-only', 'ordinary_lt',
+                '--precision-local-only', 'selected_lx',
+                '--wave64-shaders', 'selected_lx',
+                '--matrix-loads', 'vector8']
+        with patch.object(sys, 'argv', args), patch.object(producer.subprocess, 'run', cap_w64), \
+             patch.dict(os.environ, {'ONR_ACO_WAVE_SIZE': '64'}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            producer.main()
+        pkg = self.out / 'gfx1201/openrr-d3d12-v1'
+        self.assertTrue(producer._is_consistent_package(pkg, 'gfx1201'))
+        m = json.loads((pkg / 'manifest.json').read_text())
+        self.assertEqual(m['compile_options']['wave64_shaders'], ['selected_lx'])
+        by_spv = {r['spv']: r for r in m['records'].values()}
+        self.assertEqual(by_spv['selected_lx.spv']['wave_size'], 64)
+        self.assertEqual(by_spv['selected_lx.spv']['precision'], 'local')
+        self.assertEqual(by_spv['ordinary_lt.spv']['wave_size'], 32)
+        self.assertEqual(by_spv['ordinary_lt.spv']['precision'], 'native')
+        # Verify NRPAL002 header bytes 84..87: 64 for Wave64, 0 for Wave32
+        raw_64 = (pkg / by_spv['selected_lx.spv']['record']).read_bytes()
+        raw_32 = (pkg / by_spv['ordinary_lt.spv']['record']).read_bytes()
+        self.assertEqual(struct.unpack_from('<I', raw_64, 84)[0], 64)
+        self.assertEqual(struct.unpack_from('<I', raw_32, 84)[0], 0)
+        # Verify msgpack index carries wave_size=64 only for Wave64 record
+        idx = producer._unpack_msgpack((pkg / 'manifest.msgpack').read_bytes())
+        self.assertEqual(idx['records'][by_spv['selected_lx.spv']['spv_hash']]['wave_size'], 64)
+        self.assertNotIn('wave_size', idx['records'][by_spv['ordinary_lt.spv']['spv_hash']])
+        # Verify parent ONR_ACO_WAVE_SIZE=64 did NOT leak to ordinary shaders
+        for stem, prec, ws_env in seen:
+            if stem == 'selected_lx':
+                self.assertEqual((prec, ws_env), ('local', '64'))
+            elif stem == 'ordinary_lt':
+                self.assertEqual((prec, ws_env), ('native', None))
+            else:
+                self.assertEqual((prec, ws_env), ('global', None))
+
+        # Identical SPIR-V requesting conflicting wave64 vs wave32 must be rejected
+        (self.inputs / 'ordinary_lt.spv').write_bytes((self.inputs / 'selected_lx.spv').read_bytes())
+        with patch.object(sys, 'argv', args), patch.object(producer.subprocess, 'run', cap_w64), \
+             contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             producer.main()
 
 if __name__ == '__main__':

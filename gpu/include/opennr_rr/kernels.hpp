@@ -143,6 +143,7 @@ public:
     void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, uint32_t groups) const;
 
 private:
+    friend struct EngineTestAccess;
     std::map<std::string, Kernel> k_;
 };
 

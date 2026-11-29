@@ -81,7 +81,23 @@ bool g_bad = false;   // some rounding of this thread was not provably exact
 #define HBLEND(w, a, b, c, d) blend_half_fast(w, a, b, c, d, g_bad)
 #endif
 
+#ifdef LT_POST_BPAIR
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RoF32Buf { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoVec4Buf { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoU32x4Buf { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RoU32Buf { uint v[]; };
+#endif
+
+#if defined(LT_POST_LDS) && defined(LT_POST_LDSBC) && !defined(POST_DELTA)
+// 513 x vec4 bicubic phase table cached in LDS (8,208 B); paired with 16 x 25 tile LDS (8,000 B)
+// fits within 16,384 B (4 WGs/CU = 16 Wave32s/SIMD on GFX12) with zero extra barriers.
+shared uvec4 ls_bc[513];
+vec4 bicubic_row(int i) { return uintBitsToFloat(ls_bc[i]); }
+#elif defined(LT_POST_BPAIR)
+vec4 bicubic_row(int i) { return AT32(RoVec4Buf, pc.bicubic, i, 16u).v[0]; }
+#else
 vec4 bicubic_row(int i) { F32Buf b = AT32(F32Buf, pc.bicubic, i, 16u); return vec4(b.v[0], b.v[1], b.v[2], b.v[3]); }
+#endif
 
 vec3 hist_texel(int x, int y) { return vec3(AT32(F16x4Buf, pc.hist_in, y * pc.size.x + x, 8u).v[0].xyz); }
 #ifdef POST_PLAIN
@@ -108,6 +124,57 @@ vec3 bicubic_sum(vec4 tx, vec4 ty, vec3 T0, vec3 T1, vec3 T2, vec3 T3, vec3 T4) 
     PP vec3 r = rcp_rn(S) * c;
     return r;
 }
+
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+// Paired vertical bicubic history lookup for (px, py) and (px, py + 1.0): shares the X-axis phase/coords,
+// skips the second Y-axis table lookup whenever iy1 == iy0, and issues all 10 bilinear taps back-to-back
+// so the lower pixel hits the upper pixel's L0 rows and ACO overlaps both taps in a single 10-tap clause.
+void bicubic_hist_pair(float px, float py, uint tex_idx, out vec3 r0, out vec3 r1) {
+    PP float bx = floor(px - 0.5) + 0.5;
+    PP float fx = clamp(px - bx, 0.0, 1.0);
+    int ix = clamp(int(trunc(fma(fx, 512.0, 0.5))), 0, 512);
+    vec4 tx = bicubic_row(ix);
+    PP float xm = pc.inv_size.x * (bx + tx.w);
+    int i = int(bx - 0.5);
+    float xq = float(fixed8_coord(xm, pc.size.x)) * (1.0 / 256.0) + 0.5;
+    float xl = float(i - 1) + 0.5, xr = float(i + 2) + 0.5;
+
+    PP float by0 = floor(py - 0.5) + 0.5;
+    PP float fy0 = clamp(py - by0, 0.0, 1.0);
+    int iy0 = clamp(int(trunc(fma(fy0, 512.0, 0.5))), 0, 512);
+    vec4 ty0 = bicubic_row(iy0);
+
+    PP float py1 = py + 1.0;
+    PP float by1 = floor(py1 - 0.5) + 0.5;
+    PP float fy1 = clamp(py1 - by1, 0.0, 1.0);
+    int iy1 = clamp(int(trunc(fma(fy1, 512.0, 0.5))), 0, 512);
+    vec4 ty1 = ty0;
+    if (iy1 != iy0) ty1 = bicubic_row(iy1);
+
+    PP float ym0 = pc.inv_size.y * (by0 + ty0.w);
+    int j0 = int(by0 - 0.5);
+    float yq0 = float(fixed8_coord(ym0, pc.size.y)) * (1.0 / 256.0) + 0.5;
+    float yt0 = float(j0 - 1) + 0.5, yb0 = float(j0 + 2) + 0.5;
+
+    PP float ym1 = pc.inv_size.y * (by1 + ty1.w);
+    int j1 = int(by1 - 0.5);
+    float yq1 = float(fixed8_coord(ym1, pc.size.y)) * (1.0 / 256.0) + 0.5;
+    float yt1 = float(j1 - 1) + 0.5, yb1 = float(j1 + 2) + 0.5;
+
+    r0 = bicubic_sum(tx, ty0,
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xl, yq0), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yt0), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yq0), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yb0), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xr, yq0), 0.0).xyz)));
+    r1 = bicubic_sum(tx, ty1,
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xl, yq1), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yt1), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yq1), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yb1), 0.0).xyz)),
+        vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xr, yq1), 0.0).xyz)));
+}
+#endif
 
 vec3 bicubic_hist(float px, float py) {
     PP float bx = floor(px - 0.5) + 0.5;
@@ -257,13 +324,18 @@ f16vec2 lt_exp2(f16vec2 e) {
 
 #ifdef LT_POST_LDS
 // The tile texels of the workgroup in shared memory, each read once from the buffer: a pair reads 16 of them, the same few
-// for all the group's threads. Rows of 16, clamped texel (x, y) at (y - ls_o.y) * 16 + x - ls_o.x; at most 16 x 26 (render /
-// internal up to 2/3).
+// for all the group's threads. Rows of 16, clamped texel (x, y) at (y - ls_o.y) * 16 + x - ls_o.x; for render / internal <= 2/3
+// e.x <= 14 and e.y <= 24 (at most 16 x 25 = 400 texels, 8,000 B; leaving room for ls_bc[513] = 8,208 B within 16,384 B).
+#if defined(LT_POST_LDSBC) && !defined(POST_DELTA)
+shared f16vec4 ls_t[800];
+shared f16vec2 ls_n[400];
+#else
 shared f16vec4 ls_t[832];
 #ifdef POST_DELTA
 shared f16vec4 ls_n[416];
 #else
 shared f16vec2 ls_n[416];
+#endif
 #endif
 ivec2 ls_o;
 void ls_fill(ivec2 g) {
@@ -279,6 +351,12 @@ void ls_fill(ivec2 g) {
     if (x <= e.x)
         for (int r = int(li >> 4); r <= e.y; r += 16) {
             uint q = uint(r * 16 + x);
+#if defined(LT_POST_BPAIR) && !defined(POST_DELTA)
+            uint64_t taddr = uint64_t(pc.tile) + uint64_t(uint((ls_o.y + r) * pc.lr_size.x + ls_o.x + x) * 24u);
+            F16x4Buf tb = F16x4Buf(taddr);
+            ls_t[2u * q] = tb.v[0], ls_t[2u * q + 1u] = tb.v[1];
+            ls_n[q] = unpackFloat2x16(RoU32Buf(taddr + 16ul).v[0]);
+#else
             F16x4Buf tb = AT32(F16x4Buf, pc.tile, (ls_o.y + r) * pc.lr_size.x + ls_o.x + x, 24u);
             ls_t[2u * q] = tb.v[0], ls_t[2u * q + 1u] = tb.v[1];
 #ifdef POST_DELTA
@@ -286,7 +364,13 @@ void ls_fill(ivec2 g) {
 #else
             ls_n[q] = tb.v[2].xy;
 #endif
+#endif
         }
+#if defined(LT_POST_LDSBC) && !defined(POST_DELTA)
+    ls_bc[li] = AT32(RoU32x4Buf, pc.bicubic, int(li), 16u).v[0];
+    ls_bc[li + 256u] = AT32(RoU32x4Buf, pc.bicubic, int(li + 256u), 16u).v[0];
+    if (li == 0u) ls_bc[512u] = AT32(RoU32x4Buf, pc.bicubic, 512, 16u).v[0];
+#endif
     barrier();
 }
 #endif
@@ -401,6 +485,10 @@ float sat[4], rs;
 int g_nl, g_ns, g_sl[4];
 vec2 g_q[4];
 float g_wc[4], g_cum;
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+bool g_need_neth;
+vec3 g_smt0, g_smt1, g_smt2, g_smt3, g_smb0, g_smb1, g_smb2, g_smb3;
+#endif
 void pair_cands(int X, int Y0, float fx, float fy) {
     PP float lu = fx * pc.lr_inv_size.x;
     PP float lv = fy * pc.lr_inv_size.y;
@@ -436,6 +524,12 @@ void pair_cands(int X, int Y0, float fx, float fy) {
     PP float fx7 = float(X) + 0.5, fy10 = float(Y0) + 0.5;
     PP float cum = 0.0;
     bool live = true;
+#ifdef LT_POST_BPAIR
+    bool no_reset = (pc.reset & 1u) == 0u;
+#endif
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+    g_need_neth = false;
+#endif
     g_nl = 0, g_ns = 0;
     g_q = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
     [[unroll]] for (int i = 0; i < 4; ++i) {
@@ -447,7 +541,11 @@ void pair_cands(int X, int Y0, float fx, float fy) {
         g_wc[i] = w;
         PP float px = fx7 + cs[i].mx;
         PP float py = cs[i].my + fy10;
+#ifdef LT_POST_BPAIR
+        bool ok = no_reset && px >= 0.0 && px <= float(pc.size.x) && py >= 0.0 && py <= float(pc.size.y);
+#else
         bool ok = px >= 0.0 && px <= float(pc.size.x) && py >= 0.0 && py <= float(pc.size.y) && (pc.reset & 1u) == 0u;
+#endif
         bool same = false;
         [[unroll]] for (int k = 0; k < i; ++k)
             if (!same && cs[k].mx == cs[i].mx && cs[k].my == cs[i].my) { g_sl[i] = g_sl[k]; same = true; }
@@ -456,8 +554,15 @@ void pair_cands(int X, int Y0, float fx, float fy) {
             g_sl[i] = g_ns;
             g_ns = g_ns + 1;
         }
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+        if (g_sl[i] < 0) g_need_neth = true;
+#endif
         if (i == 0) cum = w; else cum = cum + w;
+#ifdef LT_POST_CUM
+        live = !(cum >= float(LT_POST_CUM)) && !isnan(cum);
+#else
         live = !(cum >= uintBitsToFloat(0x3f666666u)) && !isnan(cum);
+#endif
     }
     g_cum = cum;
 #if defined(POST_DELTA) && defined(LT_DLT_PAIR)
@@ -489,12 +594,21 @@ void pixel(int X, int Y, float fx, float fy, Splat sp, out vec3 out1, out vec3 o
     PP vec3 nrm = inv_w * vec3(accc);
     PP vec3 nra = inv_w * vec3(acca);
     vec3 net = post_decode(nrm);
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR) && !defined(LT_POST_NETH)
+    // net_h is only referenced when a live candidate has g_sl[i] < 0 (reset or OOB MV); compute lazily (0-ULP).
+    vec3 net_h = vec3(0.0);
+    if (g_need_neth) {
+        PP vec3 net_e = e1 * (e2 * net);
+        net_h = post_encode(net_e);
+    }
+#else
     PP vec3 net_e = e1 * (e2 * net);
 #ifdef LT_POST_NETH
     // only where no history candidate is valid; the exposure's change over one frame left out
     vec3 net_h = (pc.reset & 1u) != 0u ? post_encode(net_e) : nrm;
 #else
     vec3 net_h = post_encode(net_e);
+#endif
 #endif
 #ifdef POST_DELTA
     const bool edited = (pc.reset & 8u) == 0u;
@@ -538,12 +652,19 @@ void pixel(int X, int Y, float fx, float fy, Splat sp, out vec3 out1, out vec3 o
     // per lane into slots 0 .. ns - 1; then one bicubic per slot (the wave runs max ns of them, not one per candidate
     // index any lane needs), then the sum in candidate order
 #ifdef LT_POST_PAIR
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+    vec3 sm0 = (Y & 1) == 0 ? g_smt0 : g_smb0;
+    vec3 sm1 = (Y & 1) == 0 ? g_smt1 : g_smb1;
+    vec3 sm2 = (Y & 1) == 0 ? g_smt2 : g_smb2;
+    vec3 sm3 = (Y & 1) == 0 ? g_smt3 : g_smb3;
+#else
     float pl = float(Y & 1);
     vec3 sm0 = vec3(0.0), sm1 = vec3(0.0), sm2 = vec3(0.0), sm3 = vec3(0.0);
     if (g_ns > 0) sm0 = bicubic_hist(g_q[0].x, g_q[0].y + pl);
     if (g_ns > 1) sm1 = bicubic_hist(g_q[1].x, g_q[1].y + pl);
     if (g_ns > 2) sm2 = bicubic_hist(g_q[2].x, g_q[2].y + pl);
     if (g_ns > 3) sm3 = bicubic_hist(g_q[3].x, g_q[3].y + pl);
+#endif
 #ifdef POST_DELTA
 #ifdef LT_DLT_PAIR
     dacc = g_sl[0] == 0 ? g_d[Y & 1] : dcur;
@@ -654,7 +775,12 @@ void main() {
     // then one quad swap for the column sum, the reference's order.
     uint li = gl_LocalInvocationIndex;
 #ifdef LT_POST_EXPO
+#ifdef LT_POST_BPAIR
+    RoF32Buf exp_ro = RoF32Buf(uint64_t(pc.exposure));
+    g_e0 = exp_ro.v[0], g_e1 = exp_ro.v[1], g_e2 = exp_ro.v[2];
+#else
     g_e0 = pc.exposure.v[0], g_e1 = pc.exposure.v[1], g_e2 = pc.exposure.v[2];
+#endif
 #endif
 #ifdef POST_FIXUP
     uint item = gl_WorkGroupID.x * 128u + (li >> 1);
@@ -680,7 +806,26 @@ void main() {
     Splat s0, s1;
     if (v0) splat_pair(X, fx, fy0, fy1, s0, s1);
 #ifdef LT_POST_PAIR
-    if (v0) pair_cands(X, Y0, fx, 0.5 * (fy0 + fy1));
+    if (v0) {
+        pair_cands(X, Y0, fx, 0.5 * (fy0 + fy1));
+#if defined(POST_PLAIN) && defined(LT_POST_HW) && defined(LT_POST_BPAIR)
+        uint ti = (pc.reset >> 5) & 1u;
+        g_smt0 = vec3(0.0); g_smb0 = vec3(0.0);
+        g_smt1 = vec3(0.0); g_smb1 = vec3(0.0);
+        g_smt2 = vec3(0.0); g_smb2 = vec3(0.0);
+        g_smt3 = vec3(0.0); g_smb3 = vec3(0.0);
+        if (g_ns > 0) {
+            bicubic_hist_pair(g_q[0].x, g_q[0].y, ti, g_smt0, g_smb0);
+            if (g_ns > 1) {
+                bicubic_hist_pair(g_q[1].x, g_q[1].y, ti, g_smt1, g_smb1);
+                if (g_ns > 2) {
+                    bicubic_hist_pair(g_q[2].x, g_q[2].y, ti, g_smt2, g_smb2);
+                    if (g_ns > 3) bicubic_hist_pair(g_q[3].x, g_q[3].y, ti, g_smt3, g_smb3);
+                }
+            }
+        }
+#endif
+    }
 #endif
     vec3 o1t = vec3(0.0), o1b = vec3(0.0);
     #ifdef LT_POST_PAIR
@@ -734,6 +879,11 @@ void main() {
     PP vec3 m = s * rcp_rn(float(max(c, 1)));
     vec3 v = post_encode(m);
     PP vec3 qv = v * uintBitsToFloat(0x3ed0fac6u);            // 1/2.45
+#ifdef LT_POST_BPAIR
+    uint dw = uint(pc.size.x + 1) >> 1;
+    AT32(U32Buf, pc.down, int((uint(Y0) >> 1) * dw + (uint(X) >> 1)), 4u).v[0] = pack1010102(qv);
+#else
     int dw = (pc.size.x + 1) / 2;
     AT32(U32Buf, pc.down, (Y0 / 2) * dw + X / 2, 4u).v[0] = pack1010102(qv);
+#endif
 }

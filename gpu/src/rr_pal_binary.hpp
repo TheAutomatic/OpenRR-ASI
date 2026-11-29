@@ -112,6 +112,7 @@ struct Record {
     int set0=-1,push=-1,grid=-1;
     uint32_t mach=0;
     uint32_t scratch_bytes=0;
+    uint32_t wave_size=32;
     bool scratch_en=false;
     std::vector<std::pair<int,int>> inlines;
     Bytes code;
@@ -131,12 +132,16 @@ struct Record {
             for(size_t i=76;i<96;++i)require(b[i]==0,"adapter reserved field");
             r.mach = 0;
             r.scratch_bytes = 0;
+            r.wave_size = 32;
             r.scratch_en = false;
         } else {
             r.mach = read<uint32_t>(b,76);
             r.scratch_bytes = read<uint32_t>(b,80);
+            const uint32_t ws_raw = read<uint32_t>(b,84);
+            require(ws_raw == 0 || ws_raw == 32 || ws_raw == 64, "adapter wave size unsupported");
+            r.wave_size = (ws_raw == 0) ? 32u : ws_raw;
             r.scratch_en = (r.rsrc2 & 1) != 0;
-            for(size_t i=84;i<96;++i)require(b[i]==0,"adapter reserved field");
+            for(size_t i=88;i<96;++i)require(b[i]==0,"adapter reserved field");
             if (r.scratch_en) {
                 require(r.scratch_bytes > 0, "scratch_en set but scratch_bytes is 0");
             }
@@ -147,7 +152,7 @@ struct Record {
         require(hash(r.code.data(),r.code.size())==r.code_hash,"adapter code checksum");
         require(!(r.rsrc2&~uint32_t(0x00ff9fbf)) && !(r.rsrc3&~uint32_t(0xff0)) &&
                 r.user==((r.rsrc2>>1)&31),"unsupported scratch/config");
-        require(r.exec && r.exec<=sz && r.exec%4==0 && r.wg && r.wg<=1024 && r.push_bytes<=256 && r.push_bytes%4==0,"adapter resource limits");
+        require(r.exec && r.exec<=sz && r.exec%4==0 && r.wg && r.wg<=1024 && (r.wg % r.wave_size) == 0 && r.push_bytes<=256 && r.push_bytes%4==0,"adapter resource limits");
         require(r.set0>=-1 && r.push>=-1 && r.grid>=-1,"invalid adapter argument sentinel");
         require(r.shared <= (((r.rsrc2>>15)&511)*512),"adapter LDS allocation mismatch");
         std::vector<bool> used(r.user,false);
@@ -398,7 +403,10 @@ inline Bytes splice_impl(Elf& e, const Record& r, unsigned push_bytes, unsigned 
                 p.at(".type").s=="Cs","unsupported XGL user-data layout");
         p.set(".user_data_limit",Value(descriptor_slot+1));
         auto& cs=p.at(".hardware_stages").at(".cs");
-        require(cs.at(".wavefront_size").number()==32 && cs.at(".entry_point_symbol").s=="_amdgpu_cs_main","PAL compute ABI");
+        const uint64_t tmpl_ws = cs.at(".wavefront_size").number();
+        require((tmpl_ws == 32 || tmpl_ws == 64) && tmpl_ws == r.wave_size &&
+                cs.at(".entry_point_symbol").s=="_amdgpu_cs_main","PAL compute ABI");
+        cs.set(".wavefront_size", Value(r.wave_size));
         const auto& dims=cs.at(".threadgroup_dimensions");
         require(dims.kind==Value::Array && dims.items.size()==3,"invalid PAL workgroup dimensions");
         if(workgroup[0]) {
@@ -415,7 +423,8 @@ inline Bytes splice_impl(Elf& e, const Record& r, unsigned push_bytes, unsigned 
         cs.set(".shader_spill_threshold",Value(a.spill>=0?1:65535));
         cs.set(".user_sgprs",Value(a.user));
         cs.set(".sgpr_count",Value(106));
-        cs.set(".vgpr_count",Value(((r.rsrc1&63)+1)*8));
+        const uint32_t vgpr_step = (r.wave_size == 64) ? 4u : 8u;
+        cs.set(".vgpr_count",Value(((r.rsrc1&63)+1)*vgpr_step));
         cs.set(".lds_size",Value(((r.rsrc2>>15)&511)*512));cs.set(".float_mode",Value((r.rsrc1>>12)&255));
         cs.set(".wgp_mode",Value::boolean((r.rsrc1>>29)&1));
         // GFX12 RSRC1 carries no MEM_ORDERED (radv_shader.c writes it only up to GFX11_7); the

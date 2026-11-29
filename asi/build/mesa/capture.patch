@@ -443,3 +443,29 @@
     case GFX12_1: // TODO
     default: UNREACHABLE("");
     }
+--- a/src/amd/compiler/aco_insert_fp_mode.cpp
++++ b/src/amd/compiler/aco_insert_fp_mode.cpp
+@@ -7,6 +7,8 @@
+ #include "aco_builder.h"
+ #include "aco_ir.h"
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <vector>
+ 
+ namespace aco {
+@@ -357,7 +359,13 @@
+ void
+ emit_set_mode_block(fp_mode_ctx* ctx, Block* block)
+ {
+-   const fp_mode_state default_state(block->fp_mode);
++   const char* onr_ovfl =
++      ctx->program->gfx_level >= GFX12 && ctx->program->stage == compute_cs
++         ? std::getenv("ONR_ACO_STICKY_FP16_OVFL")
++         : nullptr;
++   fp_mode_state default_state(block->fp_mode);
++   if (onr_ovfl && std::strcmp(onr_ovfl, "1") == 0)
++      default_state.fields[mode_fp16_ovfl] = 1;
+    fp_mode_state fp_state = default_state;
+ 
+    if (block->kind & block_kind_end_with_regs) {

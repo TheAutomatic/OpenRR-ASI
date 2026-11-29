@@ -96,7 +96,8 @@ def main():
         glsl_extra = ["-DONR_GFX11=1", "-DFP8QV=0", "-DSPLIT_C=128"]
         strip_defs = {"LT_UP8=1", "LT_MI8=1", "LT_MLP8=1", "LT_MRG8=1", "LT_EMB8=1",
                       "LT_QV8=1", "LT_DFN8=1", "LT_E8RAW=1", "LT_VO8=1", "LT_W1A8=1", "LT_PV8=1", "FP8QV=1",
-                      "W2_96UP=1", "LT_ATTR_RCP=1", "LT_POST_EXPO=1"}
+                      "LT_W2_QK8=1", "LT_W2_WOUT8=1", "LT_W4_WOUT8=1",
+                      "W2_96UP=1", "LT_ATTR_RCP=1", "LT_POST_EXPO=1", "LT_ATTR_E8=1"}
         lt_defs = {k: [x for x in v if x not in strip_defs] for k, v in lt_defs.items()}
         lx_defs = {k: [x for x in v if x not in strip_defs] for k, v in lx_defs.items()}
     plain_runtime, flow_kernels = parse_shader_lists(gpu_dir)
@@ -140,9 +141,15 @@ def main():
 
         if name in lx_defs:  # the experimental level: the same kernels again as _lx (as gpu/CMakeLists.txt)
             lxd = [f"-D{x}" for x in lx_defs[name]]
-            add_spv(f"{name}_f_lx", src, ["-DENC_F32=1"] + lxd)
-            if name == "enc0_stage_32_64":
-                add_spv(f"{name}_f_w_lx", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + lxd)
+            if name == "enc0_attr":
+                add_spv("enc0_attr_f_lx", src, ["-DENC_F32=1"] + lxd)
+                add_spv("enc0_attr_f_w_lx", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + lxd)
+                add_spv("d3d_enc0_attr_f_lx", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + lxd)
+                add_spv("d3d_enc0_attr_f_w_lx", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"] + lxd)
+            else:
+                add_spv(f"{name}_f_lx", src, ["-DENC_F32=1"] + lxd)
+                if name == "enc0_stage_32_64":
+                    add_spv(f"{name}_f_w_lx", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + lxd)
 
         if name in plain_runtime:
             add_spv(name, src, [])

@@ -35,6 +35,14 @@ _ZIP32_LIMIT = 0xFFFFFFFF
 _ZIP_MAX_COUNT = 0xFFFF
 
 
+def _fnv64_hex(data: bytes) -> str:
+    """Return lowercase 16-hex FNV-1a 64-bit hash matching build_aco_records.fnv."""
+    h = 1469598103934665603
+    for b in data:
+        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
 def _resolve_jobs(cli_jobs: int | None) -> int:
     if cli_jobs is not None:
         if cli_jobs < 1:
@@ -170,6 +178,7 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
 
     aco_dir = _require_exact_child(data_dir, "aco", expect_dir=True, dir_cache=dir_cache)
     nrp_checks: list[tuple[Path, str]] = []
+    manifest_record_keys: list[tuple[str, Path, set[str]]] = []
     for target in ACO_TARGETS:
         tgt_dir = _require_exact_child(aco_dir, target, expect_dir=True, dir_cache=dir_cache)
         pkg_dir = _require_exact_child(tgt_dir, "openrr-d3d12-v1", expect_dir=True, dir_cache=dir_cache)
@@ -183,10 +192,7 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         if manifest.get("failures"):
             raise RuntimeError(f"ACO manifest contains failures for {target}: {manifest['failures']}")
         records = manifest.get("records", {})
-        if len(records) != len(spvs):
-            raise RuntimeError(
-                f"Expected {len(spvs)} ACO records for {target}, found {len(records)} in {mani_json}"
-            )
+        manifest_record_keys.append((target, mani_json, set(records.keys())))
         expected.add(mani_json.relative_to(stage).as_posix())
         expected.add(mani_mpk.relative_to(stage).as_posix())
         for row in records.values():
@@ -245,6 +251,16 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
                 for _, fut in nrp_futs:
                     fut.cancel()
                 raise
+
+    expected_spv_hashes = {_fnv64_hex(prefetched[p]) for p in spvs}
+    for target, mani_json, record_keys in manifest_record_keys:
+        if record_keys != expected_spv_hashes:
+            missing = sorted(expected_spv_hashes - record_keys)
+            extra = sorted(record_keys - expected_spv_hashes)
+            raise RuntimeError(
+                f"ACO manifest SPV hash coverage mismatch for {target} in {mani_json}: "
+                f"missing={missing[:5]}, extra={extra[:5]}"
+            )
 
     lang_dir = _require_exact_child(data_dir, "lang", expect_dir=True, dir_cache=dir_cache)
     for lname in LANG_FILES:

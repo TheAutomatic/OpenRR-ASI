@@ -71,11 +71,16 @@ def pack(info, code, spv_hash, mach=0x4e):
     pairs = info['inline']
     fields = [info[k] for k in ('rsrc1', 'rsrc2', 'rsrc3', 'exec_bytes', 'workgroup_size',
                                 'shared_bytes', 'push_bytes', 'user_sgprs')]
-    header = struct.pack('<8sQQ8I3i4I', b'NRPAL002', spv_hash, fnv(code), *fields,
+    ws = int(info.get('wave_size', 32))
+    if ws not in (32, 64):
+        raise ValueError(f'unsupported wave size: {ws}')
+    # Bytes 84..87 encode wave_size (0 means default Wave32 so Wave32 records stay byte-identical).
+    ws_field = 64 if ws == 64 else 0
+    header = struct.pack('<8sQQ8I3i5I', b'NRPAL002', spv_hash, fnv(code), *fields,
                          info['set0'], info['push'], info['grid'], len(pairs), len(code),
-                         mach, info['scratch_bytes'])
-    assert len(header) == 84
-    return header + b'\0'*12 + b''.join(struct.pack('<ii', *p) for p in pairs) + code
+                         mach, info['scratch_bytes'], ws_field)
+    assert len(header) == 88
+    return header + b'\0'*8 + b''.join(struct.pack('<ii', *p) for p in pairs) + code
 
 def msgpack(value):
     if isinstance(value, int):
@@ -172,8 +177,13 @@ def _expected_index(m: dict, manifest_bytes: bytes) -> dict:
     recs = m['records']
     index = {k: m[k] for k in ('schema', 'target', 'layout_version', 'wave_size', 'layout_push_bytes', 'mesa_commit', 'patch_version')}
     index['manifest_hash'] = fnv(manifest_bytes)
-    index['records'] = {k: {f: r[f] for f in ('spv_hash', 'code_hash', 'workgroup', 'layout', 'record')}
-                        for k, r in recs.items()}
+    idx_recs = {}
+    for k, r in recs.items():
+        entry = {f: r[f] for f in ('spv_hash', 'code_hash', 'workgroup', 'layout', 'record')}
+        if r.get('wave_size', 32) != 32:
+            entry['wave_size'] = int(r['wave_size'])
+        idx_recs[k] = entry
+    index['records'] = idx_recs
     return index
 
 def _is_consistent_package(pkg_dir: Path, expected_target=None) -> bool:
@@ -196,7 +206,7 @@ def _is_consistent_package(pkg_dir: Path, expected_target=None) -> bool:
                 or (pkg_dir.parent.name in TARGETS and target != pkg_dir.parent.name)):
             return False
         if (m.get('schema') != 1 or m.get('layout_version') != LAYOUT
-                or m.get('wave_size') != 32 or m.get('layout_push_bytes') != 256
+                or m.get('wave_size') not in (32, 64) or m.get('layout_push_bytes') != 256
                 or m.get('patch_version') not in (3, 4, 5)
                 or not isinstance(m.get('mesa_commit'), str) or not m['mesa_commit']):
             return False
@@ -204,9 +214,11 @@ def _is_consistent_package(pkg_dir: Path, expected_target=None) -> bool:
             if not isinstance(r, dict):
                 return False
             wg = r.get('workgroup')
+            r_ws = r.get('wave_size', 32)
             if (r.get('spv_hash') != k or r.get('record') != f'{k}.nrp'
                     or not isinstance(r.get('code_hash'), str) or not r['code_hash']
                     or r.get('layout') not in ('views', 'sampled')
+                    or r_ws not in (32, 64) or isinstance(r_ws, bool)
                     or not isinstance(wg, list) or len(wg) != 3
                     or not all(isinstance(x, int) and not isinstance(x, bool) and 0 < x <= 1024 for x in wg)):
                 return False
@@ -223,6 +235,11 @@ def _is_consistent_package(pkg_dir: Path, expected_target=None) -> bool:
             if hashlib.sha256(raw).hexdigest() != r['record_sha256']:
                 return False
             if len(raw) < 96 or struct.unpack_from('<I', raw, 76)[0] != expected_mach:
+                return False
+            ws_raw = struct.unpack_from('<I', raw, 84)[0]
+            if ws_raw not in (0, 32, 64):
+                return False
+            if (32 if ws_raw == 0 else ws_raw) != r.get('wave_size', 32):
                 return False
         return True
     except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
@@ -284,6 +301,10 @@ def main():
                     help='Capture *_lt/_lx variants at native precision; all other shaders keep --precision')
     ap.add_argument('--precision-native-only', nargs='*', default=[],
                     help='With --precision-split, restrict native precision to these exact stems; all other shaders keep --precision')
+    ap.add_argument('--precision-local-only', nargs='*', default=[],
+                    help='With --precision-split, capture these exact stems at local precision (keeps f2f16/f2f32 exactness for d16)')
+    ap.add_argument('--wave64-shaders', nargs='*', default=[],
+                    help='Exact shader stems compiled as Wave64 (all other shaders stay Wave32)')
     ap.add_argument('--matrix-loads', choices=('scalar', 'vector8'), default='scalar')
     ap.add_argument('--refresh', action='store_true')
     ap.add_argument('--capture-dir', type=Path, help='Build-only capture diagnostics (outside the package stage)')
@@ -295,6 +316,8 @@ def main():
                     help='Compute kernels forced onto WGP mode at compile time (rsrc1 bit 29 = 1)')
     ap.add_argument('--sample-wait-zero-shaders', nargs='*', default=[],
                     help='Compute kernels coalescing GFX12 sampler waits to s_wait_samplecnt 0x0')
+    ap.add_argument('--sticky-fp16-ovfl-shaders', nargs='*', default=[],
+                    help='Compute kernels keeping GFX12 MODE.FP16_OVFL=1 from shader entry')
     ap.add_argument('--shared-cmat', choices=('off', 'load', 'loadstore'), default='off',
                     help='Vectorize same-lane contiguous shared-memory coopmat runs: loads only (load) or loads+stores (loadstore)')
     ap.add_argument('--shared-cmat-shaders', nargs='*', default=[],
@@ -329,10 +352,16 @@ def main():
     files = sorted({p.resolve() for arg in ns.inputs for p in (arg.rglob('*.spv') if arg.is_dir() else [arg])})
     stems = {p.stem for p in files}
     for label, selected in (('shared-cmat', ns.shared_cmat_shaders), ('cmat address', ns.cmat_address_shaders), ('cu-mode', ns.cu_mode_shaders),
-                            ('wgp-mode', ns.wgp_mode_shaders), ('sample-wait-zero', ns.sample_wait_zero_shaders)):
+                            ('wgp-mode', ns.wgp_mode_shaders), ('sample-wait-zero', ns.sample_wait_zero_shaders),
+                            ('sticky-fp16-ovfl', ns.sticky_fp16_ovfl_shaders),
+                            ('precision-local-only', ns.precision_local_only),
+                            ('wave64', ns.wave64_shaders)):
         missing = set(selected) - stems
         if missing:
             ap.error(f'{label} shader inputs missing: ' + ', '.join(sorted(missing)))
+    overlap_prec = set(ns.precision_native_only) & set(ns.precision_local_only)
+    if overlap_prec:
+        ap.error('shaders cannot request both precision-native-only and precision-local-only: ' + ', '.join(sorted(overlap_prec)))
     overlap = set(ns.cu_mode_shaders) & set(ns.wgp_mode_shaders)
     if overlap:
         ap.error('shaders cannot request both cu-mode and wgp-mode: ' + ', '.join(sorted(overlap)))
@@ -352,7 +381,10 @@ def main():
     for _, spv, _, key in spv_items:
         stem_pol = (spv.stem in ns.cmat_address_shaders, spv.stem in ns.cu_mode_shaders,
                     spv.stem in ns.wgp_mode_shaders, spv.stem in ns.sample_wait_zero_shaders,
-                    spv.stem in ns.shared_cmat_shaders)
+                    spv.stem in ns.sticky_fp16_ovfl_shaders,
+                    spv.stem in ns.shared_cmat_shaders,
+                    spv.stem in ns.precision_local_only,
+                    spv.stem in ns.wave64_shaders)
         if key in input_policies and input_policies[key] != stem_pol:
             ap.error('identical SPIR-V requests conflicting per-stem policies: ' + spv.name)
         input_policies[key] = stem_pol
@@ -365,13 +397,17 @@ def main():
         def _is_fast(stem):
             return stem.endswith('_lt') or stem.endswith('_lx')
         native_only = set(ns.precision_native_only)
+        local_only = set(ns.precision_local_only)
         legacy_keys = {key for _, spv, _, key in spv_items if not _is_fast(spv.stem)}
         for _, spv, _, key in spv_items:
-            is_native = (spv.stem in native_only) if native_only else _is_fast(spv.stem)
-            if not is_native or key in legacy_keys:
+            is_local = spv.stem in local_only
+            is_native = (not is_local) and ((spv.stem in native_only) if native_only else _is_fast(spv.stem))
+            if (not is_native and not is_local) or key in legacy_keys:
                 precision_by_stem[spv.stem] = ns.precision
-                if is_native:
+                if is_native or is_local:
                     print(f'{spv.name}: hash shared with a legacy input; keeping precision={ns.precision}', flush=True)
+            elif is_local:
+                precision_by_stem[spv.stem] = 'local'
             else:
                 precision_by_stem[spv.stem] = 'native'
     records = {}
@@ -391,6 +427,10 @@ def main():
         policy['wgp_mode_shaders'] = sorted(set(ns.wgp_mode_shaders))
     if ns.sample_wait_zero_shaders:
         policy['sample_wait_zero_shaders'] = sorted(set(ns.sample_wait_zero_shaders))
+    if ns.sticky_fp16_ovfl_shaders:
+        policy['sticky_fp16_ovfl_shaders'] = sorted(set(ns.sticky_fp16_ovfl_shaders))
+    if ns.wave64_shaders:
+        policy['wave64_shaders'] = sorted(set(ns.wave64_shaders))
     target_salt = b'' if ns.target == 'gfx1201' else (b'\0' + ns.target.encode())
     fingerprint = hashlib.sha256(ns.capture.read_bytes() + ns.toolchain.read_bytes() + Path(__file__).read_bytes() + json.dumps(policy,sort_keys=True).encode() + target_salt).hexdigest()
     stage_root = root.parent / f'.{LAYOUT}.staging.{os.getpid()}'
@@ -408,7 +448,7 @@ def main():
         base_env.pop('ONR_ACO_SHARED_CMAT', None)
         if ns.matrix_loads == 'vector8':
             base_env['ONR_ACO_VECTOR_LOADS'] = '1'
-        for env_k in ('ONR_ACO_CMAT_ADDRESS', 'ONR_ACO_CU_MODE', 'ONR_ACO_WGP_MODE', 'ONR_ACO_SAMPLE_WAIT_ZERO'):
+        for env_k in ('ONR_ACO_CMAT_ADDRESS', 'ONR_ACO_CU_MODE', 'ONR_ACO_WGP_MODE', 'ONR_ACO_SAMPLE_WAIT_ZERO', 'ONR_ACO_STICKY_FP16_OVFL', 'ONR_ACO_WAVE_SIZE'):
             base_env.pop(env_k, None)
 
         for idx, spv, data, key in spv_items:
@@ -427,9 +467,12 @@ def main():
             for env_k, flag_set in (('ONR_ACO_CMAT_ADDRESS', ns.cmat_address_shaders),
                                     ('ONR_ACO_CU_MODE', ns.cu_mode_shaders),
                                     ('ONR_ACO_WGP_MODE', ns.wgp_mode_shaders),
-                                    ('ONR_ACO_SAMPLE_WAIT_ZERO', ns.sample_wait_zero_shaders)):
+                                    ('ONR_ACO_SAMPLE_WAIT_ZERO', ns.sample_wait_zero_shaders),
+                                    ('ONR_ACO_STICKY_FP16_OVFL', ns.sticky_fp16_ovfl_shaders)):
                 if spv.stem in flag_set:
                     env[env_k] = '1'
+            if spv.stem in ns.wave64_shaders:
+                env['ONR_ACO_WAVE_SIZE'] = '64'
             if ns.shared_cmat != 'off' and (not ns.shared_cmat_shaders or spv.stem in ns.shared_cmat_shaders):
                 env['ONR_ACO_SHARED_CMAT'] = ns.shared_cmat
             miss_items.append((idx, spv, data, key, env))
@@ -523,11 +566,14 @@ def main():
             try:
                 (info, code, log, layouts), (other_info, other, other_log, other_layouts) = captured_by_idx[idx]
                 if layouts != other_layouts: raise ValueError('descriptor layouts differ between sentinel captures')
-                if info['wave_size'] != 32 or info['push_bytes'] > 244:
-                    raise ValueError('unsupported wave size or push range')
+                expected_ws = 64 if spv.stem in ns.wave64_shaders else 32
+                if info['wave_size'] != expected_ws or info['push_bytes'] > 244:
+                    raise ValueError(f'unsupported wave size ({info["wave_size"]} != {expected_ws}) or push range')
                 dims = dimensions(data)
                 if dims[0]*dims[1]*dims[2] != info['workgroup_size']:
                     raise ValueError('workgroup mismatch')
+                if info['workgroup_size'] % info['wave_size'] != 0:
+                    raise ValueError(f'workgroup size {info["workgroup_size"]} not divisible by wave_size {info["wave_size"]}')
                 code, address_report = adapt_code(code, other, info['exec_bytes'], info, other_info, (log, other_log))
                 record_data = pack(info, code, fnv(data), expected_mach)
                 (stage_root/(key+'.nrp')).write_bytes(record_data)
@@ -537,11 +583,12 @@ def main():
                                     cu_mode=spv.stem in ns.cu_mode_shaders,
                                     wgp_mode=spv.stem in ns.wgp_mode_shaders,
                                     sample_wait_zero=spv.stem in ns.sample_wait_zero_shaders,
+                                    sticky_fp16_ovfl=spv.stem in ns.sticky_fp16_ovfl_shaders,
                                     shared_cmat=ns.shared_cmat if (ns.shared_cmat != 'off' and (not ns.shared_cmat_shaders or spv.stem in ns.shared_cmat_shaders)) else 'off',
                                     record_sha256=hashlib.sha256(record_data).hexdigest(),
                                     address_report=address_report, record=key+'.nrp',
                                     precision=precision_by_stem.get(spv.stem, ns.precision))
-                print(f'{spv.name}: {key} {len(code)} bytes, {info["vgprs"]} VGPR, set0={info["set0"]}', flush=True)
+                print(f'{spv.name}: {key} {len(code)} bytes, {info["vgprs"]} VGPR (w{info["wave_size"]}), set0={info["set0"]}', flush=True)
             except (ValueError, KeyError, OSError, subprocess.SubprocessError) as e:
                 failures.append(dict(spv=str(spv), error=str(e)))
                 print(f'{spv.name}: FAILED: {e}', flush=True)

@@ -114,7 +114,7 @@ void main() {
     // token tiles with no written token (rows outside the grid, or from out_h on in dec0_1) are only keys: no S, P V,
     // out or MLP (dec0_0 measured slower with the test). RX 7000 sets (XRB): no test, every tile runs the whole block, so
     // the compiler shares each operand move between the own tiles; a tile with no written token makes values nobody stores
-#if DEC_UP || XRB
+#if DEC_UP || XRB || defined(LT_MLP8)
     const bool lv0 = true, lv1 = true, lv2 = true, lv3 = true;
 #else
     bool lv0 = tile_live(0, win), lv1 = tile_live(1, win), lv2 = tile_live(2, win), lv3 = tile_live(3, win);
@@ -136,11 +136,19 @@ void main() {
 #define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(8u * ENC_C * ENC_CP)).v
         QB8 a0, a1, a2, a3;
         REC2Y(a0, a1, w0) REC2Y(a2, a3, w1)
-#define UP_T(p, n) { QC8 u = QC8(bias_acc_t(pc.up_b, (p) * ENC_C + (n) * 16u)); QA8 w_; uint o_ = ((p) * ENC_C + (n) * 16u) * ENC_CP; \
-            coopMatLoad(w_, UP8_W, o_, ENC_CP, ROW); MMA(u, w_, a0) coopMatLoad(w_, UP8_W, o_ + 16u, ENC_CP, ROW); MMA(u, w_, a1) \
-            coopMatLoad(w_, UP8_W, o_ + 32u, ENC_CP, ROW); MMA(u, w_, a2) coopMatLoad(w_, UP8_W, o_ + 48u, ENC_CP, ROW); MMA(u, w_, a3) \
-            ROWS8(h_, MH(u)) lds4[(((p) * 16u + (ln & 15u)) * ENC_C + (n) * 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
-                packFloat2x16(f16vec2(h_[2], h_[3])), packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
+#define UP_PAIR(p) { \
+            QC8 u0_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C)), u1_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C + 16u)); \
+            QA8 w0_, w1_; uint o0_ = ((p) * ENC_C) * ENC_CP, o1_ = ((p) * ENC_C + 16u) * ENC_CP; \
+            coopMatLoad(w0_, UP8_W, o0_, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_, ENC_CP, ROW); MMA(u0_, w0_, a0) MMA(u1_, w1_, a0) \
+            coopMatLoad(w0_, UP8_W, o0_ + 16u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 16u, ENC_CP, ROW); MMA(u0_, w0_, a1) MMA(u1_, w1_, a1) \
+            coopMatLoad(w0_, UP8_W, o0_ + 32u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 32u, ENC_CP, ROW); MMA(u0_, w0_, a2) MMA(u1_, w1_, a2) \
+            coopMatLoad(w0_, UP8_W, o0_ + 48u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 48u, ENC_CP, ROW); MMA(u0_, w0_, a3) MMA(u1_, w1_, a3) \
+            ROWS8(h0_, MH(u0_)) ROWS8(h1_, MH(u1_)) \
+            lds4[(((p) * 16u + (ln & 15u)) * ENC_C + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h0_[0], h0_[1])), \
+                packFloat2x16(f16vec2(h0_[2], h0_[3])), packFloat2x16(f16vec2(h0_[4], h0_[5])), packFloat2x16(f16vec2(h0_[6], h0_[7]))); \
+            lds4[(((p) * 16u + (ln & 15u)) * ENC_C + 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h1_[0], h1_[1])), \
+                packFloat2x16(f16vec2(h1_[2], h1_[3])), packFloat2x16(f16vec2(h1_[4], h1_[5])), packFloat2x16(f16vec2(h1_[6], h1_[7]))); }
+        UP_PAIR(0u) UP_PAIR(1u) UP_PAIR(2u) UP_PAIR(3u)
 #else
         MB a0, a1, a2, a3;
         REC2B(a0, a1, w0) REC2B(a2, a3, w1)
@@ -149,8 +157,8 @@ void main() {
             coopMatLoad(w_, pc.up_w.v, o_ + 32u, ENC_CP, ROW); MMA(u, w_, a2) coopMatLoad(w_, pc.up_w.v, o_ + 48u, ENC_CP, ROW); MMA(u, w_, a3) \
             ROWS8(h_, MH(u)) lds4[(((p) * 16u + (ln & 15u)) * ENC_C + (n) * 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
                 packFloat2x16(f16vec2(h_[2], h_[3])), packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
-#endif
         UP_T(0u, 0u) UP_T(0u, 1u) UP_T(1u, 0u) UP_T(1u, 1u) UP_T(2u, 0u) UP_T(2u, 1u) UP_T(3u, 0u) UP_T(3u, 1u)
+#endif
     }
     SG_SYNC();
     // x^T = fma(skip, s, U) per lane: the skip's record bytes as in XIN, U of the token (position, low-res pixel)
@@ -231,6 +239,29 @@ void main() {
         uint d4_ = hh == 0u ? s_.x & 0xffff0000u : s_.w & 0x00ffffffu, d5_ = hh == 0u ? s_.y : 0u; \
         uint pl_ = hh == 0u ? s_.z : (s_.x & 0xfffu) | ((s_.w >> 8) & 0xff0000u) | ((s_.x & 0x1000u) << 12);
 #endif
+#if defined(LT_EMB8) && defined(LT_ATTR_E8)
+#define E8_UNPACK(b, u0, u1) { \
+        u8vec4 c0_ = unpack8(u0), c1_ = unpack8(u1); \
+        b[0] = uintBitsToFloate4m3EXT(c0_.x); b[1] = uintBitsToFloate4m3EXT(c0_.y); \
+        b[2] = uintBitsToFloate4m3EXT(c0_.z); b[3] = uintBitsToFloate4m3EXT(c0_.w); \
+        b[4] = uintBitsToFloate4m3EXT(c1_.x); b[5] = uintBitsToFloate4m3EXT(c1_.y); \
+        b[6] = uintBitsToFloate4m3EXT(c1_.z); b[7] = uintBitsToFloate4m3EXT(c1_.w); }
+#define EMB_TOK(xa, xb, tp) MH xa, xb; { \
+        uint ab_ = uint(tp.y * pc.size.x + tp.x) * 3u; \
+        uvec4 r0_ = av.v[ab_ + hh]; \
+        uvec2 r2_ = U32x2View(uint64_t(pc.attr) + uint64_t(ab_) * 16u + 32u + uint64_t(hh) * 8u).v[0]; \
+        QB8 b0_, b1_, b2_; \
+        E8_UNPACK(b0_, r0_.x, r0_.y) E8_UNPACK(b1_, r0_.z, r0_.w) E8_UNPACK(b2_, r2_.x, r2_.y) \
+        QC8 e0 = eb0, e1 = eb1, e2 = eb2, e3 = eb3; \
+        MMA(e0, ew00, b0_) MMA(e1, ew10, b0_) MMA(e2, ew20, b0_) MMA(e3, ew30, b0_) \
+        MMA(e0, ew01, b1_) MMA(e1, ew11, b1_) MMA(e2, ew21, b1_) MMA(e3, ew31, b1_) \
+        MMA(e0, ew02, b2_) MMA(e1, ew12, b2_) MMA(e2, ew22, b2_) MMA(e3, ew32, b2_) \
+        GELUB(e0, g0_) GELUB(e1, g1_) GELUB(e2, g2_) GELUB(e3, g3_) \
+        QC8 f0 = fb0, f1 = fb1; \
+        MMA(f0, fw00, g0_) MMA(f1, fw10, g0_) MMA(f0, fw01, g1_) MMA(f1, fw11, g1_) \
+        MMA(f0, fw02, g2_) MMA(f1, fw12, g2_) MMA(f0, fw03, g3_) MMA(f1, fw13, g3_) \
+        xa = MH(f0), xb = MH(f1); }
+#else
 #ifdef LT_EMB8
 #define EMB_TOK(xa, xb, tp) MH xa, xb; { \
         EMB_REC(tp) \
@@ -263,6 +294,7 @@ void main() {
         MMA(f0, fw00, g0_) MMA(f1, fw10, g0_) MMA(f0, fw01, g1_) MMA(f1, fw11, g1_) \
         MMA(f0, fw02, g2_) MMA(f1, fw12, g2_) MMA(f0, fw03, g3_) MMA(f1, fw13, g3_) \
         EMB_X(xa, xb, f0, f1) }
+#endif
 #endif
     EMB_TOK(x00, x01, tp0) EMB_TOK(x10, x11, tp1) EMB_TOK(x20, x21, tp2) EMB_TOK(x30, x31, tp3)
 #define XIN1(xa, xb, tp, t0)
@@ -298,7 +330,7 @@ void main() {
     QC8 oc00 = QC8(bias_acc_t(pc.out_b, 0u)), oc01 = QC8(bias_acc_t(pc.out_b, 16u));
     QC8 oc10 = oc00, oc11 = oc01, oc20 = oc00, oc21 = oc01, oc30 = oc00, oc31 = oc01;
 #endif
-#ifdef LT_SYM
+#if defined(LT_SYM) && !defined(LT_W1_ELO_LDS)
     // the identity as a B operand (lane: column l % 16, rows 8 h .. 8 h + 7)
 #if FRAG_ROWS
     MB idb; { float16_t t_[8]; for (int i_ = 0; i_ < 8; ++i_) t_[i_] = 8u * hh + uint(i_) == (ln & 15u) ? 1.0hf : 0.0hf; PUTB(idb, t_) }
