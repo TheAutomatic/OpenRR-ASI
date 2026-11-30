@@ -45,6 +45,7 @@ struct Kernel {
     bool views = false;    // D3D12: set 0 is the recording's views (d3d_ kernels), not the sampled-image table
     bool aco = false;      // D3D12: linear push ABI (entry 4), from a validated ACO record
     bool no_ds2 = false;   // enc0_attr variant compiled with LT_ATTR_NODS2 (does not read pc.ds2)
+    uint32_t local_size_x = 0;   // SPIR-V OpExecutionMode LocalSize.x (0 = unknown)
 };
 
 struct DeviceInfo {

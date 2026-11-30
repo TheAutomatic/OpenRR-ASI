@@ -1652,6 +1652,7 @@ Kernel Device::load(const std::string& path, uint32_t subgroup) {
     k.views = stem.rfind("d3d_", 0) == 0;
     if (stem.rfind("enc0_attr", 0) == 0 || stem.rfind("d3d_enc0_attr", 0) == 0) {
         k.no_ds2 = spirv_enc0_attr_no_ds2(reinterpret_cast<const uint8_t*>(code.data()), code.size());
+        k.local_size_x = spirv_local_size_x(reinterpret_cast<const uint8_t*>(code.data()), code.size());
     }
     const VkPipelineLayout lay = k.views ? d3d_layout_ : layout_;
 

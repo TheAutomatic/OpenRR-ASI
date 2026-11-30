@@ -780,7 +780,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             a.attr = attr_wide_.addr;
         }
     }
-    d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), 64), 1);
+    const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
+    d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
     d.barrier();
     {
         const StageWeights& s = W.enc[0];

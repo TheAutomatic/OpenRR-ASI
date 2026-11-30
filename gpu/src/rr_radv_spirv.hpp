@@ -33,6 +33,58 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
     return kNativeOnly.count(stem) != 0;
 }
 
+// Read OpExecutionMode LocalSize.x for the single GLCompute entry point (default "main").
+// Returns 0 on invalid SPIR-V, LocalSizeId, or BuiltIn WorkgroupSize override.
+inline uint32_t spirv_local_size_x(const uint8_t* bytes, size_t size, const char* entry_name = "main") {
+    if (!bytes || size < 20 || (size % 4) != 0 || !entry_name) return 0;
+    auto word = [&](size_t idx) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes + idx * 4, 4);
+        return v;
+    };
+    if (word(0) != 0x07230203u) return 0;
+    const size_t words = size / 4;
+    constexpr uint32_t kOpEntryPoint = 15u;
+    constexpr uint32_t kOpExecutionMode = 16u;
+    constexpr uint32_t kOpDecorate = 71u;
+    constexpr uint32_t kOpExecutionModeId = 331u;
+    constexpr uint32_t kExecModelGLCompute = 5u;
+    constexpr uint32_t kExecModeLocalSize = 17u;
+    constexpr uint32_t kExecModeLocalSizeId = 38u;
+    constexpr uint32_t kDecBuiltIn = 11u;
+    constexpr uint32_t kBuiltInWorkgroupSize = 25u;
+    uint32_t entry_id = 0, match_count = 0;
+    bool has_wg_builtin = false;
+    for (size_t i = 5; i < words;) {
+        const uint32_t hdr = word(i), op = hdr & 0xFFFFu, cnt = hdr >> 16;
+        if (cnt == 0 || i + cnt > words) return 0;
+        if (op == kOpEntryPoint && cnt >= 4u && word(i + 1) == kExecModelGLCompute) {
+            const size_t max_bytes = (cnt - 3u) * 4u;
+            const char* raw = reinterpret_cast<const char*>(bytes + (i + 3u) * 4u);
+            size_t len = 0;
+            while (len < max_bytes && raw[len] != '\0') ++len;
+            if (len < max_bytes && std::strlen(entry_name) == len && std::memcmp(raw, entry_name, len) == 0) {
+                entry_id = word(i + 2);
+                ++match_count;
+            }
+        } else if (op == kOpDecorate && cnt >= 4u && word(i + 2) == kDecBuiltIn && word(i + 3) == kBuiltInWorkgroupSize) {
+            has_wg_builtin = true;
+        }
+        i += cnt;
+    }
+    if (match_count != 1u || has_wg_builtin) return 0;
+    uint32_t local_size_x = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t hdr = word(i), op = hdr & 0xFFFFu, cnt = hdr >> 16;
+        if (cnt == 0 || i + cnt > words) return 0;
+        if (op == kOpExecutionModeId && cnt >= 3u && word(i + 1) == entry_id && word(i + 2) == kExecModeLocalSizeId) return 0;
+        if (op == kOpExecutionMode && cnt >= 6u && word(i + 1) == entry_id && word(i + 2) == kExecModeLocalSize)
+            local_size_x = word(i + 3);
+        i += cnt;
+    }
+    return local_size_x;
+}
+
 // Inspect an enc0_attr SPIR-V binary to determine whether it was compiled with LT_ATTR_NODS2:
 // returns true iff the PushConstant block accesses Enc0AttrPC::ds (offset 80) and never accesses
 // Enc0AttrPC::ds2 (offset 88) or Enc0AttrPC::ds2_size (offset 176). Fail-safe false on any ambiguity,

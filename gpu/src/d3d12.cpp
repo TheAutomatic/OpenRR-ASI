@@ -953,6 +953,7 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
     auto spv = pal::load(spv_path);
     if (stem.rfind("enc0_attr", 0) == 0 || stem.rfind("d3d_enc0_attr", 0) == 0) {
         k.no_ds2 = spirv_enc0_attr_no_ds2(spv.data(), spv.size());
+        k.local_size_x = spirv_local_size_x(spv.data(), spv.size());
     }
     const auto key = hex(pal::hash(spv.data(), spv.size()));
     auto log_compiler = [&](const std::string& message) {

@@ -30,7 +30,18 @@ uint qe4_pack2(fe4m3vec2 a, fe4m3vec2 b) {
 #else
 #define AP precise
 #endif
+#if defined(LT_ATTR_LDS_D9) && defined(ENC_F32) && ENC_F32
+#define ATTR_TILE_W 16u
+#define ATTR_TILE_H 8u
+#define ATTR_TILE_W_LOG2 4u
+#define ATTR_WG_SIZE 128u
+#define ATTR_HALO_W 18u
+#define ATTR_HALO_N 180u
+layout(local_size_x = 128) in;
+shared float ls_z[ATTR_HALO_N];
+#else
 layout(local_size_x = 64) in;
+#endif
 
 
 #ifdef LT_ATTR_RO
@@ -415,7 +426,7 @@ float enc_log(float x) {
 bool inside(float px, float py) { return px >= 0.0 && py >= 0.0 && !(px > float(pc.hist_size.x)) && !(py > float(pc.hist_size.y)); }
 
 // virtual motion vector of the specular reflection (pixels, before the 2.25 scale)
-#if defined(LT_ATTR_D9) && defined(D3D_GUIDES)
+#if (defined(LT_ATTR_D9) && defined(D3D_GUIDES)) || (defined(LT_ATTR_LDS_D9) && defined(ENC_F32) && ENC_F32)
 float g_zc;   // the pixel's own depth, read with its 3x3
 #define DEPTH_C(X) g_zc
 #else
@@ -493,10 +504,32 @@ uint attr_pair(uint a, uint b) {
 #endif
 
 void main() {
+#if defined(LT_ATTR_LDS_D9) && defined(ATTR64)
+    int W = pc.pad.x;
+    uint nwx = uint(W) >> ATTR_TILE_W_LOG2;
+    uint wid = gl_WorkGroupID.x;
+    uint tx = wid % nwx;
+    uint ty = wid / nwx;
+    if (ty * ATTR_TILE_H >= uint(pc.pad.y)) return;
+    uint li = gl_LocalInvocationIndex;
+    uint lx = li & (ATTR_TILE_W - 1u);
+    uint ly = li >> ATTR_TILE_W_LOG2;
+    ivec2 X = ivec2(int(tx * ATTR_TILE_W + lx), int(ty * ATTR_TILE_H + ly));
+    uint gid = uint(X.y * W + X.x);
+    int x0_ = int(tx * ATTR_TILE_W), x1_ = x0_ + int(ATTR_TILE_W - 1u);
+    int y0_ = int(ty * ATTR_TILE_H), y1_ = y0_ + int(ATTR_TILE_H - 1u);
+    int sx0_ = x0_ < pc.size.x ? x0_ : 2 * pc.size.x - 2 - x0_;
+    int sx1_ = x1_ < pc.size.x ? x1_ : 2 * pc.size.x - 2 - x1_;
+    int sy0_ = y0_ < pc.size.y ? y0_ : 2 * pc.size.y - 2 - y0_;
+    int sy1_ = y1_ < pc.size.y ? y1_ : 2 * pc.size.y - 2 - y1_;
+    int bx0_ = min(sx0_, sx1_);
+    int by0_ = min(sy0_, sy1_);
+#else
     uint gid = gl_GlobalInvocationID.x;
     int W = pc.pad.x;
     if (gid >= uint(W * pc.pad.y)) return;
     ivec2 X = ivec2(int(gid) % W, int(gid) / W);
+#endif
     float expo = pc.expo.v[0];
     // DFN image: exposed colour, NaN -> 0, at most 65504; padded rows mirror at the image height
     ivec2 S = ivec2(X.x < pc.size.x ? X.x : 2 * pc.size.x - 2 - X.x, X.y < pc.size.y ? X.y : 2 * pc.size.y - 2 - X.y);
@@ -527,6 +560,66 @@ void main() {
     AP float rexp = rcp_c(pc.expo.v[1]);
     float explog = pc.expo.v[3];
     // 3x3 depth extremes: centre first, then row by row, strict comparisons
+#if defined(LT_ATTR_LDS_D9) && defined(ATTR64)
+    {
+        uint u0 = li % ATTR_HALO_W, v0 = li / ATTR_HALO_W;
+        ivec2 q0 = clampi(ivec2(bx0_ - 1 + int(u0), by0_ - 1 + int(v0)), pc.size);
+        bool has1 = li < (ATTR_HALO_N - ATTR_WG_SIZE);
+        uint idx1 = li + ATTR_WG_SIZE;
+        uint u1 = idx1 % ATTR_HALO_W, v1 = idx1 / ATTR_HALO_W;
+        ivec2 q1 = clampi(ivec2(bx0_ - 1 + int(u1), by0_ - 1 + int(v1)), pc.size);
+#ifdef D3D_GUIDES
+        GuideTab t = pc.gt;
+        float d0 = 0.0, d1 = 0.0;
+        if (!gdirect(t, GS_DEPTH)) {
+            F32Buf db = F32Buf(t.buf[GS_DEPTH]);
+            d0 = db.v[q0.y * pc.size.x + q0.x];
+            if (has1) d1 = db.v[q1.y * pc.size.x + q1.x];
+        } else {
+            const uvec4 g = t.g[GS_DEPTH];
+            if ((((g.z >> 16) & 255u) & 4u) == 0u) {
+                const ivec2 o = ivec2(g.w & 65535u, g.w >> 16);
+                float dk0 = texelFetch(tex[g.x], o + q0, 0).x;
+                float dk1 = 0.0;
+                if (has1) dk1 = texelFetch(tex[g.x], o + q1, 0).x;
+                d0 = (floatBitsToUint(dk0) & 0x7fffffffu) >= 0x7f800000u ? 0.0 : dk0;
+                if (has1) d1 = (floatBitsToUint(dk1) & 0x7fffffffu) >= 0x7f800000u ? 0.0 : dk1;
+            }
+            if ((gflags(t, GS_DEPTH) & 2u) != 0u) {
+                float den0 = d0 * t.proj.y - t.proj.x;
+                d0 = abs(den0) > 1e-20 ? (t.proj.z - d0 * t.proj.w) / den0 * t.depth_sign : 1e30;
+                if (has1) {
+                    float den1 = d1 * t.proj.y - t.proj.x;
+                    d1 = abs(den1) > 1e-20 ? (t.proj.z - d1 * t.proj.w) / den1 * t.depth_sign : 1e30;
+                }
+            }
+        }
+        ls_z[li] = d0;
+        if (has1) ls_z[idx1] = d1;
+#else
+        float d0 = AT32(F32Buf, pc.depth, pix(q0), 4u).v[0];
+        float d1 = 0.0;
+        if (has1) d1 = AT32(F32Buf, pc.depth, pix(q1), 4u).v[0];
+        ls_z[li] = d0;
+        if (has1) ls_z[idx1] = d1;
+#endif
+        barrier();
+    }
+    uint z00 = uint(X.y - by0_) * ATTR_HALO_W + uint(X.x - bx0_);
+    g_zc = ls_z[z00 + ATTR_HALO_W + 1u];
+    float a0 = abs(g_zc), mx = a0, mn = a0;
+    ivec2 pmx = X, pmn = X;
+    [[unroll]] for (int dy = -1; dy <= 1; ++dy)
+        [[unroll]] for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clampi(X + ivec2(dx, dy), pc.size);
+            float s = abs(ls_z[z00 + uint(dy + 1) * ATTR_HALO_W + uint(dx + 1)]);
+            bool lo = !(s >= mn);
+            bool hi = !lo && s > mx;
+            if (lo) { mn = s; pmn = q; }
+            if (hi) { mx = s; pmx = q; }
+        }
+#else
 #if defined(LT_ATTR_D9) && defined(D3D_GUIDES)
     float z9[9];
     depth9_read(X, z9);
@@ -556,6 +649,7 @@ void main() {
             if (lo) { mn = s; pmn = q; }
             if (hi) { mx = s; pmx = q; }
         }
+#endif
     vec2 mv_c = mv_at(X), mv_far = mv_at(pmx), mv_near = mv_at(pmn);
     vec3 nrm = nrm_at(X);
     float rough = rough_at(X);
