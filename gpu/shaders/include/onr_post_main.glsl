@@ -133,21 +133,29 @@ void bicubic_hist_pair(float px, float py, uint tex_idx, out vec3 r0, out vec3 r
     PP float bx = floor(px - 0.5) + 0.5;
     PP float fx = clamp(px - bx, 0.0, 1.0);
     int ix = clamp(int(trunc(fma(fx, 512.0, 0.5))), 0, 512);
+    PP float by0 = floor(py - 0.5) + 0.5;
+    PP float fy0 = clamp(py - by0, 0.0, 1.0);
+    int iy0 = clamp(int(trunc(fma(fy0, 512.0, 0.5))), 0, 512);
+    PP float py1 = py + 1.0;
+    PP float by1 = floor(py1 - 0.5) + 0.5;
+    PP float fy1 = clamp(py1 - by1, 0.0, 1.0);
+    int iy1 = clamp(int(trunc(fma(fy1, 512.0, 0.5))), 0, 512);
+#ifdef LT_POST_STILL
+    // A still wave with every lane on a texel centre (both rows): weights are 0, 1, 0 on both axes,
+    // so the 5+5 bicubic taps reduce to 1+1 direct texel fetches and skip all 3 bicubic_row lookups.
+    if (subgroupAll((ix | iy0 | iy1) == 0)) {
+        r0 = vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(bx, by0), 0.0).xyz));
+        r1 = vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(bx, by1), 0.0).xyz));
+        return;
+    }
+#endif
     vec4 tx = bicubic_row(ix);
     PP float xm = pc.inv_size.x * (bx + tx.w);
     int i = int(bx - 0.5);
     float xq = float(fixed8_coord(xm, pc.size.x)) * (1.0 / 256.0) + 0.5;
     float xl = float(i - 1) + 0.5, xr = float(i + 2) + 0.5;
 
-    PP float by0 = floor(py - 0.5) + 0.5;
-    PP float fy0 = clamp(py - by0, 0.0, 1.0);
-    int iy0 = clamp(int(trunc(fma(fy0, 512.0, 0.5))), 0, 512);
     vec4 ty0 = bicubic_row(iy0);
-
-    PP float py1 = py + 1.0;
-    PP float by1 = floor(py1 - 0.5) + 0.5;
-    PP float fy1 = clamp(py1 - by1, 0.0, 1.0);
-    int iy1 = clamp(int(trunc(fma(fy1, 512.0, 0.5))), 0, 512);
     vec4 ty1 = ty0;
     if (iy1 != iy0) ty1 = bicubic_row(iy1);
 
