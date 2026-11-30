@@ -1765,9 +1765,10 @@ void vk_selftest(Ctx* c);
 std::string vk_check_direct(Ctx* c);
 
 void parse_vk_direct_env(bool& want_in, bool& want_out, std::string& label) {
-    // Default is full-copy until real-game validation signs off; ONR_RR_DIRECT=1|on|both|in|out opts in explicitly.
-    want_in = want_out = false;
-    label = "full-copy (default)";
+    // Default is both-direct after real-game validation (MC RTX + Portal RTX);
+    // ONR_RR_DIRECT=0|off|copy|full-copy disables it, and in|out selects half-direct.
+    want_in = want_out = true;
+    label = "both-direct (default)";
     const char* e = getenv("ONR_RR_DIRECT");
     if (!e || !*e) return;
     if (!_stricmp(e, "0") || !_stricmp(e, "off") || !_stricmp(e, "copy") || !_stricmp(e, "full-copy")) {
@@ -1846,7 +1847,7 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
                 c->vk_direct_out_ok = c->vk_direct_out_req;
                 if (!c->vk_direct_in_ok) c->last_fallback_in = "disabled (output-only mode)";
                 if (!c->vk_direct_out_ok) c->last_fallback_out = "disabled (input-only mode)";
-                g_log("Vulkan host backend: direct mode=%s enabled (self-test passed; narrow inputs + RGBA16F/STORAGE/GENERAL output)", direct_label.c_str());
+                g_log("Vulkan host backend: direct mode=%s enabled (self-test passed; narrow inputs + RGBA16F/STORAGE/GENERAL output; ONR_RR_DIRECT=0 disables)", direct_label.c_str());
             } else {
                 c->last_fallback_in = "vk_check_direct failed: " + why;
                 c->last_fallback_out = c->last_fallback_in;

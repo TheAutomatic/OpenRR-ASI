@@ -899,10 +899,9 @@ ModeResult run_mode(const VkHostEnv& env, const RuntimeProcs& rt, const Config& 
             }
             // Verify expected path hit
             if (mode == "default") {
-                require(ds.direct_in_active == 0 && ds.direct_out_active == 0, "default mode unexpectedly hit direct path");
-                require(std::string(ds.fallback_in).find("disabled") != std::string::npos &&
-                        std::string(ds.fallback_out).find("disabled") != std::string::npos,
-                        std::string("default mode unexpected fallback: ") + ds.fallback_in + " / " + ds.fallback_out);
+                require(ds.direct_in_active == 1 && (ds.direct_in_views_mask & 0xFFu) == 0xFFu &&
+                        ds.direct_out_active == 1 && ds.direct_out_downsample == 1,
+                        "default mode did not hit expected both-direct direct_in=1(0xff) direct_out=1(ds=1)");
             } else if (mode == "full-copy") {
                 require(ds.direct_in_active == 0 && ds.direct_out_active == 0, "full-copy unexpectedly hit direct path");
             } else if (mode == "input-only") {
@@ -1223,8 +1222,9 @@ void run_stress_for_mode(const VkHostEnv& env, const RuntimeProcs& rt, const Con
         fill_frame_common(fr, rw, rh, 2, false, tex, out_nostorage);
         run_case("out_no_STORAGE_BIT", fr, 1, 0);
 
+        // Linear RGBA8_UNORM is supported by direct UAV output (CONTROL Resonant SDR linear direct path)
         fill_frame_common(fr, rw, rh, 3, false, tex, out_rgba8);
-        run_case("out_format_RGBA8", fr, 1, 0);
+        run_case("out_format_RGBA8", fr, 1, 1);
 
         // Input/output alias test (color == output == alias_img in GENERAL)
         fill_frame_common(fr, rw, rh, 4, false, tex, alias_img);
