@@ -11,12 +11,10 @@
 
 ---
 
-当前发行版本 **v0.1.7.1plus3** 在 **v0.1.7.1plus2**（OptiScaler v0.10 nightly Plugin API v3 原生 `OptiProvider_Dlssd` 提供者与 `PLUGINS -> OpenRR` 内嵌标签页）的基础上，合入了 **Wave E / Wave F RDNA4 深度内核优化** 与多项跨后端稳定性修复：
-- **RDNA4 内核全面提速（实测 RX 9070 XT / `gfx1201`）**：引入原生 OCP E4M3 `enc0_attr`、`post` 系列 4 个内核端到端 Wave64 化、`W1` 无损 ELO LDS 重排与 `C=64/96/128` 分块 `W_out` FP8（详见证据报告 [wave-f-fp8-surgery-eval.md](docs/test-evidence/wave-f-fp8-surgery-eval.md)）。在 RX 9070 XT 上，**4K Quality `New` 降至 `10.02–10.05 ms`、`Fast` 降至 `9.49–9.54 ms`**，**1080p Quality `New` `2.68 ms`、`Fast` `2.49 ms`**；实机 **Minecraft RTX Remix（`1080p -> 4K`）** OpenRR GPU 耗时 `New` **`7.19 ms`** / `Fast` **`6.90 ms`**。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验（未做 `gfx1200` 实机运行）。
-- **跨游戏 Vulkan 缓存与宿主稳定性修复**：
-  - **修复跨 Vulkan 游戏 `.nrb` 缓存 ABI 串台导致的启动 TDR**：将当前 `VkDevice` 实机模板 ELF 哈希纳入 `ONRVKAC2` 磁盘缓存键，彻底隔离不同游戏 `VkDevice`（如光追游戏 `user_data_limit=67` 与独立 Vulkan `66`）的 XGL 用户数据槽位差异，同时保留同游戏二次启动 100% 缓存命中。
-  - **D3D12 装钩加固与共存硬化**：将 MinHook 跳板搜索窗口扩大至 `±1.75 GiB` 并加 RIP 相对寻址溢出检查；`CreateFeature` 前置探测 Direct 状态钩子并在失败时干净回退 Vulkan 桥接或单次报错；在 `Create` 期冻结切分策略、跳过 `vkd3d-proton` 冗余 Direct hook、缓存 `IDXGIAdapter3` 消除 DRS 显存查询卡顿、修复 UTF-8 崩溃 dump 与 DRED 日志截断（特别感谢 **米卡欣** 反馈问题与提供日志）。
-- **原生 `OptiProvider_Dlssd` 与 `PLUGINS -> OpenRR` 标签页（沿用自 `v0.1.7.1plus2`）**：仅适配 **OptiScaler v0.10 nightly**（需支持 Plugin API v3 `RegisterProvider`），原生兼容 `OptiFG`、`XeFG`、`HUDfix`、`OutputScaling`、`RCAS` 与零 Hook CJK 字体；不再需要旧版 `openrr-ngx-host.dll`、`MenuKey`、`OptiFGHost` 等旧配置项。
+当前发行版本 **v0.1.7.1plus4** 在 **v0.1.7.1plus3**（OptiScaler v0.10 nightly Plugin API v3 原生 `OptiProvider_Dlssd`、跨游戏 `.nrb` ABI 隔离与 D3D12 装钩加固）的基础上，默认开启 **Vulkan Host 零拷贝直通（`both-direct`）** 并合入了 **Wave F Sprint 5 & 5.1 全套 RDNA4 内核优化**：
+- **默认开启 Vulkan Host 零拷贝直通（`both-direct`）**：无需任何环境变量，原生 Vulkan 光追游戏自动启用输入引导图与输出全直通（并保留 `ONR_RR_DIRECT=0|off|copy|full-copy` 退出开关、`vk_check_direct` 自动回退及宽格式引导图拷贝门控）。在 RX 9070 XT（`1920×1080 -> 4K`）上实机验证：**Minecraft RTX Remix** OpenRR GPU 耗时从 `7.37 ms` 直降至 **`6.29 ms`（`-1.08 ms`）**，**Portal with RTX** 稳态 **`6.31 ms`**，画质零异常。
+- **Wave F Sprint 5 & 5.1 RDNA4 内核全面提速（实测 RX 9070 XT / `gfx1201`，相对 `v0.1.7.1plus3` 全 4 档×2 模式 `48/48` 全胜）**：包含 `W2` 跨波 `LT_W2_SYM=2`、`enc0_attr` `16×8` LDS 3×3 深度最值、`post` B3 自底向上分块 / B2b 去冗余 LDS / C2-ii 整波静止快路径、独立 `K=32` 重置快路径、`dec0` 对称水平早退以及 `Fast` 档 3 级 `_lx` 专属 `LT_XOUT_F32`（`Legacy`/`New` 保持 **100% 0-ULP 逐位一致**；详见 [wave-f-sprint5-1-ledger.md](docs/test-evidence/wave-f-sprint5-1-ledger.md) 与 [wave-f-sprint5-f2-live-game-regression.md](docs/test-evidence/wave-f-sprint5-f2-live-game-regression.md)）。RX 9070 XT 实测：**4K Quality `New` `9.95 ms` / `Fast` `9.42 ms`**、**4K Performance `New` `6.30 ms` / `Fast` `5.89 ms`**、**1440p Quality `New` `4.55 ms` / `Fast` `4.29 ms`**、**1080p Quality `New` `2.65 ms` / `Fast` `2.46 ms`**，4K `reset=1` 帧额外快 **`-225 µs`**。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
+- **沿用 `v0.1.7.1plus2 / plus3` 核心特性**：原生适配 **OptiScaler v0.10 nightly**（Plugin API v3 `RegisterProvider` + `PLUGINS -> OpenRR` 标签页，原生兼容 `OptiFG`/`XeFG`/`HUDfix`/`OutputScaling`/`RCAS` 与零 Hook CJK 字体）、跨 Vulkan 游戏 `ONRVKAC2` `.nrb` ABI 隔离、D3D12 `±1.75 GiB` MinHook 窗口与共存加固。
 
 同时继续完整整合上游 **v0.1.7**（含 RDNA4 固定 ACO 路线、RX 7000 / RDNA3 `shaders-gfx11` 路径，以及通用 Windows + Linux Wine / Proton 系统 Mesa RADV >= 26.3 原生支持），并保留本分支的 GPU 资源生命周期保护与性能/显存优化。v0.1.7plus 完整速度、画质与显存实测对比见 **[v017plus-speed-quality-eval.md](docs/test-evidence/v017plus-speed-quality-eval.md)**（[English](docs/test-evidence/v017plus-speed-quality-eval.en.md)），Stage 10 审计与复测证据见 [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md)，旧版本历史验证记录保留于文末表格。
 
@@ -85,15 +83,15 @@
 
 > 从旧版本（`<= v0.1.7plus6`）升级前，请先删除游戏目录下旧版遗留的 `openrr-ngx-host.dll`（如曾安装），并清理 `OptiScaler.ini` 中手动设置的 `[Libraries] NvngxPath` 覆盖项；建议使用新版 `openrr-amd.ini`。
 
-将构建产物（共 `428` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.7.1plus3-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
+将构建产物（共 `440` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.7.1plus4-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
 
 | 文件 / 目录 | 放置位置（相对于 `OptiScaler.ini` 所在目录） |
 |---|---|
 | `openrr-amd.asi` | `OptiScaler\plugins\openrr-amd.asi` |
 | `openrr-amd.ini` | `openrr-amd.ini` |
-| `openrr-amd\shaders\*.spv` | `openrr-amd\shaders\*.spv`（共 `106` 个 `.spv`） |
-| `openrr-amd\shaders-gfx11\*.spv` | `openrr-amd\shaders-gfx11\*.spv`（共 `106` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
-| `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `100` 份去重 `.nrp`（覆盖全部 `106` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
+| `openrr-amd\shaders\*.spv` | `openrr-amd\shaders\*.spv`（共 `109` 个 `.spv`） |
+| `openrr-amd\shaders-gfx11\*.spv` | `openrr-amd\shaders-gfx11\*.spv`（共 `109` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
+| `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `103` 份去重 `.nrp`（覆盖全部 `109` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
 | `openrr-amd\lang\`、`openrr-amd\OpenRR_*.{txt,md}` | `openrr-amd\lang\`（多语言与 `fonts\`），以及包内随附的 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt`、`OpenRR_THIRD_PARTY.md` |
 | `nvngx_dlssd.dll`（**310.9.1**） | 游戏目录或 `openrr-amd\nvngx_dlssd.dll` |
 
