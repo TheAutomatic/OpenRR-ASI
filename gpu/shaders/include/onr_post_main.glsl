@@ -326,7 +326,7 @@ f16vec2 lt_exp2(f16vec2 e) {
 // The tile texels of the workgroup in shared memory, each read once from the buffer: a pair reads 16 of them, the same few
 // for all the group's threads. Rows of 16, clamped texel (x, y) at (y - ls_o.y) * 16 + x - ls_o.x; for render / internal <= 2/3
 // e.x <= 14 and e.y <= 24 (at most 16 x 25 = 400 texels, 8,000 B; leaving room for ls_bc[513] = 8,208 B within 16,384 B).
-#if defined(LT_POST_LDSBC) && !defined(POST_DELTA)
+#if (defined(LT_POST_LDSBC) || defined(LT_POST_BPAIR)) && !defined(POST_DELTA)
 shared f16vec4 ls_t[800];
 shared f16vec2 ls_n[400];
 #else
