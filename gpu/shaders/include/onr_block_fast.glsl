@@ -1430,8 +1430,10 @@ void main() {
         FOR_NX(FC2_T)
     }
 #endif  // LT_MLP8
+#if !(defined(LT_XOUT_F32) && defined(LT_MLP8) && TR_WOUT8 && DEC_UP && !ENC_STAGE && !DEC_DFN && !DEC_HEAD && ENC_CO == 0 && SPLIT == 1 && !defined(LT_MRG8) && !FRAG_ROWS && !ONR_GFX11)
 #define X2_T(cn, xn, n) RESID_T(cn, xn, ls2)
     FOR_NX(X2_T)
+#endif
 #endif
 #if !DEC_HEAD
     // TensorOutput of the own tokens straight from the x^T tiles, one 16-byte store per lane and plane
@@ -1444,6 +1446,27 @@ void main() {
 #else
 #define XOUT_MIR(pl)
 #endif
+#if defined(LT_XOUT_F32) && defined(LT_MLP8) && TR_WOUT8 && DEC_UP && !ENC_STAGE && !DEC_DFN && !DEC_HEAD && ENC_CO == 0 && SPLIT == 1 && !defined(LT_MRG8) && !FRAG_ROWS && !ONR_GFX11
+// A4 sub-step 2 (TR C=128 DEC_UP): fuse FP32 QC8 fc2 accumulator (cn) + ls2 residual directly into XOUTQ
+#define XOUT_F32(ca, xa, cb, xb, pl) { if (town) { uvec4 w_; float ls2f_ = float(ls2); [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
+        vec2 va_ = fma(vec2(ca[2 * k_], ca[2 * k_ + 1]), vec2(ls2f_), vec2(xa[2 * k_], xa[2 * k_ + 1])); \
+        vec2 vb_ = fma(vec2(cb[2 * k_], cb[2 * k_ + 1]), vec2(ls2f_), vec2(xb[2 * k_], xb[2 * k_ + 1])); \
+        w_[k_] = qe4_pack2(qe4_pair32(va_), qe4_pair32(vb_)); } \
+        U32x4View(uint64_t(pc.y)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4] = w_; } }
+    XOUT_F32(c0, x0, c1, x1, 0u)
+#if NT > 2
+    XOUT_F32(c2, x2, c3, x3, 1u)
+#endif
+#if NT > 4
+    XOUT_F32(c4, x4, c5, x5, 2u)
+#endif
+#if NT > 6
+    XOUT_F32(c6, x6, c7, x7, 3u)
+#endif
+#if NT > 8
+    XOUT_F32(c8, x8, c9, x9, 4u)
+#endif
+#else
 #if FRAG_ROWS
 #define XOUT(xa, xb, pl) if (SPLIT == 1 || ((pl) & 1u) == hf) { XROWS8(ta_, xa) XROWS8(tb_, xb) if (town) YST(plane_index(tp, int(pl) * 32 + int(hh) * 16), ta_, tb_) }
 #else
@@ -1463,6 +1486,7 @@ void main() {
 #endif
 #if NT > 8
     XOUT(x8, x9, 4u)
+#endif
 #endif
 #endif
     // x2 back to the token rows for the merge and the output head

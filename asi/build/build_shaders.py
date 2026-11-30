@@ -97,6 +97,7 @@ def main():
         strip_defs = {"LT_UP8=1", "LT_MI8=1", "LT_MLP8=1", "LT_MRG8=1", "LT_EMB8=1",
                       "LT_QV8=1", "LT_DFN8=1", "LT_E8RAW=1", "LT_VO8=1", "LT_W1A8=1", "LT_PV8=1", "FP8QV=1",
                       "LT_W2_QK8=1", "LT_W2_SYM=2", "LT_W2_WOUT8=1", "LT_W4_WOUT8=1",
+                      "LT_XOUT_F32=1",
                       "W2_96UP=1", "LT_ATTR_RCP=1", "LT_POST_EXPO=1", "LT_ATTR_E8=1",
                       "LT_ATTR_K32=1", "LT_EMB_K32=1"}
         lt_defs = {k: [x for x in v if x not in strip_defs] for k, v in lt_defs.items()}

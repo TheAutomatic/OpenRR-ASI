@@ -1,5 +1,5 @@
 // In-memory SPIR-V precision hardener for system Mesa RADV (Vulkan) without a patched Mesa binary.
-// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs 51 native-only *_lt/*_lx kernels)
+// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs 52 native-only *_lt/*_lx kernels)
 // by attaching SpvDecorationNoContraction to target arithmetic and FP conversion result IDs in SPIR-V.
 // In Mesa spirv_to_nir (vtn_alu.c / vtn_glsl450.c), SpvDecorationNoContraction sets nir_fp_exact, preserving
 // f32<->f16 conversion rounding (half_rz) and preventing ffma_weak contraction splits on stock RADV.
@@ -25,7 +25,7 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
         "enc_stage_96_128_128_f_lt", "enc_stage_96_128_128_f_lx", "enc_stage_96_128_128_fl_lt",
         "dec_up_96_128_128_f_lt", "dec_up_96_128_128_f_lx", "dec_up_96_128_128_fl_lt",
         "dec_dfn_96_128_f_lt", "dec_dfn_96_128_f_lx", "dec_dfn_96_128_fl_lt", "enc_stage_128_128_160_f_lt",
-        "enc_stage_128_128_160_fl_lt", "dec_up_128_128_160_fl_lt", "dec_up_128_128_160_f_lt",
+        "enc_stage_128_128_160_fl_lt", "dec_up_128_128_160_fl_lt", "dec_up_128_128_160_f_lt", "dec_up_128_128_160_f_lx",
         "dec_dfn_128_128_f_lt", "dec_dfn_128_128_fl_lt", "dec_dfn_160_256_fl_lt", "dec_dfn_160_256_f_lt",
         "enc_stage_160_256_0_fl_lt", "enc_stage_160_256_0_f_lt", "enc_stage_160_256_160_fl_lt",
         "enc_stage_160_256_160_f_lt", "dec_up_160_256_160_f_lt", "dec_up_160_256_160_fl_lt",

@@ -445,6 +445,7 @@ class BuildPolicyTests(unittest.TestCase):
                 'enc0_stage_32_64_f', 'enc0_stage_32_64_k32_f', 'enc0_stage_32_64_f_w', 'dec_up_32_64_64_f', 'dec_head_32_64_f',
                 'enc_stage_64_64_96_f', 'dec_up_64_64_96_f', 'dec_dfn_64_64_f',
                 'enc_stage_96_128_128_f', 'dec_up_96_128_128_f', 'dec_dfn_96_128_f',
+                'dec_up_128_128_160_f',
             ):
                 self.assertTrue((out_g12/f'{lx_stem}_lx.spv').is_file(), f'missing gfx12 {lx_stem}_lx.spv')
                 g11_spv = out_g11/f'{lx_stem}_lx.spv'
@@ -504,7 +505,7 @@ class BuildPolicyTests(unittest.TestCase):
         lt_flow = set(re.findall(r'"([^"]+)"', flow_match.group(1)))
         all_lt = lt_core | lt_wide | lt_direct | lt_flow
         self.assertEqual(len(all_lt), 41, f'expected 41 _lt stems, got {len(all_lt)}')
-        self.assertEqual(len(lx_stems), 17, f'expected 17 _lx stems, got {len(lx_stems)}')
+        self.assertEqual(len(lx_stems), 18, f'expected 18 _lx stems, got {len(lx_stems)}')
         self.assertTrue(lx_stems.issubset(all_lt), f'_lx stems not in _lt: {sorted(lx_stems - all_lt)}')
         sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
         if sh.is_dir():

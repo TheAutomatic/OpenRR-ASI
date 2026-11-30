@@ -730,10 +730,12 @@ void main() {
         W2_FC21(0, 1) W2_FC21(1, 1) W2_FC21(2, 1) W2_FC21(3, 1) W2_FC245(1)
     }
 #endif
+#if !(defined(LT_XOUT_F32) && defined(LT_MLP8) && DEC_UP && !ENC_STAGE && !DEC_DFN && !defined(LT_MRG8) && !FRAG_ROWS && !ONR_GFX11)
 #define W2_RES8(cn, xn) { MH r_ = MH(cn); for (int i_ = 0; i_ < r_.length(); i_ += 2) { precise f16vec2 v_ = fma(f16vec2(r_[i_], r_[i_ + 1]), f16vec2(ls2), f16vec2(xn[i_], xn[i_ + 1])); xn[i_] = v_.x, xn[i_ + 1] = v_.y; } }
 #define W2_RA2(n) W2_RES8(m0##n, x0##n)
 #define W2_RB2(n) W2_RES8(m1##n, x1##n)
     W2T(W2_RA2) W2T(W2_RB2)
+#endif
 #else
 #define FC2B0(n) c0##n = bias_acc_t(pc.fc2_b, uint(n) * 16u);
 #define FC2B1(n) c1##n = c0##n;
@@ -792,6 +794,15 @@ void main() {
         U32x4View(uint64_t(pc.y)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4] = w_; } XOUT2_MIR(pl, t0) }
 #define XOUT_A(pl, a, b) XOUT2(x0##a, x0##b, tpa, towna, uint(pl), ra)
 #define XOUT_B(pl, a, b) XOUT2(x1##a, x1##b, tpb, townb, uint(pl), rb)
+#elif defined(LT_XOUT_F32) && defined(LT_MLP8) && DEC_UP && !ENC_STAGE && !DEC_DFN && !FRAG_ROWS && !ONR_GFX11
+// A4 sub-step 2: non-DFN DEC_UP fuses FP32 QC8 fc2 accumulator + ls2 residual directly into XOUTQ (single rounding, zero fp16 round-trip)
+#define XOUT2_F32(ma, xa, mb, xb, tp, own, pl) if (own) { uvec4 w_; float ls2f_ = float(ls2); [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
+        vec2 va_ = fma(vec2(ma[2 * k_], ma[2 * k_ + 1]), vec2(ls2f_), vec2(xa[2 * k_], xa[2 * k_ + 1])); \
+        vec2 vb_ = fma(vec2(mb[2 * k_], mb[2 * k_ + 1]), vec2(ls2f_), vec2(xb[2 * k_], xb[2 * k_ + 1])); \
+        w_[k_] = qe4_pack2(qe4_pair32(va_), qe4_pair32(vb_)); } \
+        U32x4View(uint64_t(pc.y)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4] = w_; }
+#define XOUT_A(pl, a, b) XOUT2_F32(m0##a, x0##a, m0##b, x0##b, tpa, towna, uint(pl))
+#define XOUT_B(pl, a, b) XOUT2_F32(m1##a, x1##a, m1##b, x1##b, tpb, townb, uint(pl))
 #else
 #if FRAG_ROWS
 #define XOUT2(xa, xb, tp, own, pl) { XROWS8(ta_, xa) XROWS8(tb_, xb) if (own) YST(plane_index(tp, int(pl) * 32 + int(hh) * 16), ta_, tb_) }
