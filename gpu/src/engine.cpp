@@ -409,7 +409,14 @@ void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
         std::vector<uint8_t> d(w.embed_w.size() * (pack_fp8 ? 3 : 2));
         std::memcpy(d.data(), w.embed_w.data(), w.embed_w.size() * 2);
         if (pack_fp8) {
-            for (size_t i = 0; i < w.embed_w.size(); ++i) d[w.embed_w.size() * 2 + i] = e4m3_rne(w.embed_w[i]);
+            const size_t e8 = w.embed_w.size() * 2;
+            for (size_t i = 0; i < w.embed_w.size(); ++i) d[e8 + i] = e4m3_rne(w.embed_w[i]);
+            // P2-5 (K=32 reset): reuse unused fc1 columns 48..63 in the E4M3 tail (+0 B VRAM) to hold
+            // [16..24, 34..37, 0, 0, 0] for hist_disabled() without optional guides (Legacy FP16 prefix untouched).
+            for (size_t r = 0; r < 64; ++r) {
+                for (size_t j = 0; j < 9; ++j) d[e8 + r * 64 + 48 + j] = d[e8 + r * 64 + 16 + j];
+                for (size_t j = 0; j < 4; ++j) d[e8 + r * 64 + 57 + j] = d[e8 + r * 64 + 34 + j];
+            }
         }
         pack_bytes(dev_, fixed_, d.data(), d.size(), &embed_w_);
     }
@@ -781,6 +788,9 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             a.attr = attr_wide_.addr;
         }
     }
+    const std::string k32_k = "enc0_stage_32_64_k32" + fx;
+    const bool reset_k32 = reset && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
+    if (reset_k32) a.hist_off |= 4u;
     const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
     d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
     d.barrier();
@@ -791,7 +801,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         e.s = EncStagePC{block_pc(s, b, 0, enc_l_[0].tensor.addr, pad_, sh_enc), b.dfn_w.addr, b.dfn_b.addr, embed_w_.addr, embed_b_.addr,
                          img_.addr, enc_l_[0].dfn.addr, enc_l_[0].dfn_pool.addr, 0, s.s_dfn, I2{}};
         e.attr = (wide && !pair_e8) ? attr_wide_.addr : attr_.addr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
-        d.dispatch((pair_lite ? *lk_ : K)[stage_k], &e, sizeof e, windows(e.s.b), 1);
+        d.dispatch((pair_lite ? *lk_ : K)[reset_k32 ? k32_k : stage_k], &e, sizeof e, windows(e.s.b), 1);
         d.barrier();
     }
     // enc1..enc5

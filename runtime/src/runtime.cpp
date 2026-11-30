@@ -717,11 +717,11 @@ void build_network(Ctx* c) {
     c->building = false;
 }
 
-// Build-declared fast-mode variants matching gpu/fastmode.cmake & asi/build/build_shaders.py (40 _lt, 16 _lx).
+// Build-declared fast-mode variants matching gpu/fastmode.cmake & asi/build/build_shaders.py (41 _lt, 17 _lx).
 static const std::vector<std::string>& declared_core_lt_stems() {
     static const std::vector<std::string> v = {
         "pooled_history2", "enc0_attr_f", "post_f", "downsample", "downsample_tl", "dfn_export", "dfn_import",
-        "post_dlt_f", "enc0_stage_32_64_f", "enc_stage_64_64_96_f", "enc_stage_96_128_128_f",
+        "post_dlt_f", "enc0_stage_32_64_f", "enc0_stage_32_64_k32_f", "enc_stage_64_64_96_f", "enc_stage_96_128_128_f",
         "enc_stage_128_128_160_f", "enc_stage_160_256_160_f", "enc_stage_160_256_0_f",
         "dec_up_160_256_160_f", "dec_dfn_160_256_f", "dec_up_128_128_160_f", "dec_dfn_128_128_f",
         "dec_up_96_128_128_f", "dec_dfn_96_128_f", "dec_up_64_64_96_f", "dec_dfn_64_64_f",
@@ -741,7 +741,7 @@ static const std::vector<std::string>& declared_lx_stems() {
     static const std::vector<std::string> v = {
         "enc0_attr_f", "enc0_attr_f_w", "d3d_enc0_attr_f", "d3d_enc0_attr_f_w",
         "post_f", "post_dlt_f",
-        "enc0_stage_32_64_f", "dec_up_32_64_64_f", "dec_head_32_64_f", "enc0_stage_32_64_f_w",
+        "enc0_stage_32_64_f", "enc0_stage_32_64_k32_f", "dec_up_32_64_64_f", "dec_head_32_64_f", "enc0_stage_32_64_f_w",
         "enc_stage_64_64_96_f", "dec_up_64_64_96_f", "dec_dfn_64_64_f",
         "enc_stage_96_128_128_f", "dec_up_96_128_128_f", "dec_dfn_96_128_f",
     };

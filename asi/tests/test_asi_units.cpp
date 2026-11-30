@@ -738,6 +738,7 @@ static int test_d3d12_gpu_and_engine() {
             k_fast.load(d3d, spv_dir, names);
             k_fast.load(d3d, spv_dir, flow_names);
             k_lite.load_lite(d3d, spv_dir, names);
+            k_lite.load_lite(d3d, spv_dir, {"enc0_stage_32_64_k32_f"});
             k_lite.load_lite(d3d, spv_dir, flow_names);
             onr::Engine eng;
             eng.init(d3d, k_fast, w);
@@ -1441,7 +1442,7 @@ static int test_d3d12_gpu_and_engine() {
                             "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx",
                             "enc0_attr_f_w_lt", "enc0_attr_f_w_lx", "post_dlt_f_lt", "post_dlt_f_lx",
                             "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
-                            "enc0_stage_32_64_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx",
+                            "enc0_stage_32_64_f_lx", "enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_k32_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx",
                             "dec_up_32_64_64_f_lt", "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt",
                             "dec_up_64_64_96_f_lt", "dec_dfn_64_64_f_lt", "enc_stage_96_128_128_f_lt",
                             "enc_stage_96_128_128_fl_lt", "dec_up_96_128_128_f_lt", "dec_up_96_128_128_fl_lt",
@@ -1709,6 +1710,7 @@ static int test_d3d12_gpu_and_engine() {
 
                 onr::Kernels k_lx;
                 k_lx.load_lite(d3d, spv_dir, names, "_lx");
+                k_lx.load_lite(d3d, spv_dir, {"enc0_stage_32_64_k32_f"}, "_lx");
                 k_lx.load_lite(d3d, spv_dir, names, "_lt");
                 k_lx.load_lite(d3d, spv_dir, flow_names, "_lt");
 

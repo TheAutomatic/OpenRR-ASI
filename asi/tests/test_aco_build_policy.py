@@ -442,7 +442,7 @@ class BuildPolicyTests(unittest.TestCase):
             for lx_stem in (
                 'enc0_attr_f', 'enc0_attr_f_w', 'd3d_enc0_attr_f', 'd3d_enc0_attr_f_w',
                 'post_f', 'post_dlt_f',
-                'enc0_stage_32_64_f', 'enc0_stage_32_64_f_w', 'dec_up_32_64_64_f', 'dec_head_32_64_f',
+                'enc0_stage_32_64_f', 'enc0_stage_32_64_k32_f', 'enc0_stage_32_64_f_w', 'dec_up_32_64_64_f', 'dec_head_32_64_f',
                 'enc_stage_64_64_96_f', 'dec_up_64_64_96_f', 'dec_dfn_64_64_f',
                 'enc_stage_96_128_128_f', 'dec_up_96_128_128_f', 'dec_dfn_96_128_f',
             ):
@@ -503,8 +503,8 @@ class BuildPolicyTests(unittest.TestCase):
         self.assertIsNotNone(flow_match)
         lt_flow = set(re.findall(r'"([^"]+)"', flow_match.group(1)))
         all_lt = lt_core | lt_wide | lt_direct | lt_flow
-        self.assertEqual(len(all_lt), 40, f'expected 40 _lt stems, got {len(all_lt)}')
-        self.assertEqual(len(lx_stems), 16, f'expected 16 _lx stems, got {len(lx_stems)}')
+        self.assertEqual(len(all_lt), 41, f'expected 41 _lt stems, got {len(all_lt)}')
+        self.assertEqual(len(lx_stems), 17, f'expected 17 _lx stems, got {len(lx_stems)}')
         self.assertTrue(lx_stems.issubset(all_lt), f'_lx stems not in _lt: {sorted(lx_stems - all_lt)}')
         sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
         if sh.is_dir():

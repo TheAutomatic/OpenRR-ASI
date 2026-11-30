@@ -179,11 +179,19 @@ void main() {
     // after the embed buffer's fp16 values (engine: offset 12,288 B); one rounding to fp16 per
     // output instead of one per 16 K.
 #define EMB_W8 E4View(uint64_t(pc.mrg_w) + uint64_t(12288u)).v
+#if defined(LT_ATTR_E8) && defined(LT_EMB_K32)
+    QA8 ew00, ew01r, ew10, ew11r, ew20, ew21r, ew30, ew31r;   // fc1 K=0..15 and packed K=16..31 reset tail
+    coopMatLoad(ew00, EMB_W8, 0u, 64u, ROW);    coopMatLoad(ew01r, EMB_W8, 48u, 64u, ROW);
+    coopMatLoad(ew10, EMB_W8, 1024u, 64u, ROW); coopMatLoad(ew11r, EMB_W8, 1072u, 64u, ROW);
+    coopMatLoad(ew20, EMB_W8, 2048u, 64u, ROW); coopMatLoad(ew21r, EMB_W8, 2096u, 64u, ROW);
+    coopMatLoad(ew30, EMB_W8, 3072u, 64u, ROW); coopMatLoad(ew31r, EMB_W8, 3120u, 64u, ROW);
+#else
     QA8 ew00, ew01, ew02, ew10, ew11, ew12, ew20, ew21, ew22, ew30, ew31, ew32;   // fc1 [neuron tile][K tile]
     coopMatLoad(ew00, EMB_W8, 0u, 64u, ROW); coopMatLoad(ew01, EMB_W8, 16u, 64u, ROW); coopMatLoad(ew02, EMB_W8, 32u, 64u, ROW);
     coopMatLoad(ew10, EMB_W8, 1024u, 64u, ROW); coopMatLoad(ew11, EMB_W8, 1040u, 64u, ROW); coopMatLoad(ew12, EMB_W8, 1056u, 64u, ROW);
     coopMatLoad(ew20, EMB_W8, 2048u, 64u, ROW); coopMatLoad(ew21, EMB_W8, 2064u, 64u, ROW); coopMatLoad(ew22, EMB_W8, 2080u, 64u, ROW);
     coopMatLoad(ew30, EMB_W8, 3072u, 64u, ROW); coopMatLoad(ew31, EMB_W8, 3088u, 64u, ROW); coopMatLoad(ew32, EMB_W8, 3104u, 64u, ROW);
+#endif
     QA8 fw00, fw01, fw02, fw03, fw10, fw11, fw12, fw13;   // fc2 [channel tile][neuron tile]
     coopMatLoad(fw00, EMB_W8, 4096u, 64u, ROW); coopMatLoad(fw01, EMB_W8, 4112u, 64u, ROW);
     coopMatLoad(fw02, EMB_W8, 4128u, 64u, ROW); coopMatLoad(fw03, EMB_W8, 4144u, 64u, ROW);
@@ -246,6 +254,21 @@ void main() {
         b[2] = uintBitsToFloate4m3EXT(c0_.z); b[3] = uintBitsToFloate4m3EXT(c0_.w); \
         b[4] = uintBitsToFloate4m3EXT(c1_.x); b[5] = uintBitsToFloate4m3EXT(c1_.y); \
         b[6] = uintBitsToFloate4m3EXT(c1_.z); b[7] = uintBitsToFloate4m3EXT(c1_.w); }
+#ifdef LT_EMB_K32
+#define EMB_TOK(xa, xb, tp) MH xa, xb; { \
+        uint ab_ = uint(tp.y * pc.size.x + tp.x) * 2u; \
+        uvec4 r0_ = av.v[ab_ + hh]; \
+        QB8 b0_, b1_; \
+        E8_UNPACK(b0_, r0_.x, r0_.y) E8_UNPACK(b1_, r0_.z, r0_.w) \
+        QC8 e0 = eb0, e1 = eb1, e2 = eb2, e3 = eb3; \
+        MMA(e0, ew00, b0_) MMA(e1, ew10, b0_) MMA(e2, ew20, b0_) MMA(e3, ew30, b0_) \
+        MMA(e0, ew01r, b1_) MMA(e1, ew11r, b1_) MMA(e2, ew21r, b1_) MMA(e3, ew31r, b1_) \
+        GELUB(e0, g0_) GELUB(e1, g1_) GELUB(e2, g2_) GELUB(e3, g3_) \
+        QC8 f0 = fb0, f1 = fb1; \
+        MMA(f0, fw00, g0_) MMA(f1, fw10, g0_) MMA(f0, fw01, g1_) MMA(f1, fw11, g1_) \
+        MMA(f0, fw02, g2_) MMA(f1, fw12, g2_) MMA(f0, fw03, g3_) MMA(f1, fw13, g3_) \
+        xa = MH(f0), xb = MH(f1); }
+#else
 #define EMB_TOK(xa, xb, tp) MH xa, xb; { \
         uint ab_ = uint(tp.y * pc.size.x + tp.x) * 3u; \
         uvec4 r0_ = av.v[ab_ + hh]; \
@@ -261,6 +284,7 @@ void main() {
         MMA(f0, fw00, g0_) MMA(f1, fw10, g0_) MMA(f0, fw01, g1_) MMA(f1, fw11, g1_) \
         MMA(f0, fw02, g2_) MMA(f1, fw12, g2_) MMA(f0, fw03, g3_) MMA(f1, fw13, g3_) \
         xa = MH(f0), xb = MH(f1); }
+#endif
 #else
 #ifdef LT_EMB8
 #define EMB_TOK(xa, xb, tp) MH xa, xb; { \

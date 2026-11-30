@@ -869,34 +869,61 @@ void main() {
     // the dither of enc0 (DITH in onr_block_w1.glsl), two attributes per word
     uint nn = noise | noise << 16;
 #ifdef LT_ATTR_E8
-    uint dd[24];
-    [[unroll]] for (uint q = 0u; q < 24u; ++q) {
-        if (q >= 22u) { dd[q] = 0u; continue; }
-#ifndef ATTR_WIDE
-        if (q == 16u) { dd[q] = 0u; continue; }
+#ifdef LT_ATTR_K32
+    const bool k32 = (pc.hist_off & 4u) != 0u;
+    if (k32) {
+        A[25] = A[34]; A[26] = A[35]; A[27] = A[36]; A[28] = A[37];
+    }
 #endif
+    uint dd[24];
+    [[unroll]] for (uint q = 0u; q < 16u; ++q) {
         uint w = attr_pair(2u * q, 2u * q + 1u);
-        // Zero attributes must remain zero after the bit-based dither. A signed
-        // zero otherwise selects a negative exponent mask and creates noise.
         if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
         if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
-        if (q == 21u) w &= 0x0000ffffu;
         uint m = w & 0xfc00fc00u;
         AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
         AP f16vec2 r = tt - unpackFloat2x16(m);
-        // Zero low 7 mantissa bits per half so native E4M3 quantization matches the 8-bit hb+pl record bit-for-bit.
         dd[q] = packFloat2x16(r) & 0xff80ff80u;
     }
-    uint b0_[4], b1_[4], b2_[4];
+    uint b0_[4], b1_[4];
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         b0_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[2u * i + 1u]))));
         b1_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i + 1u]))));
-        b2_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i + 1u]))));
     }
-    // Unified 48-byte OCP E4M3 record for both normal and ATTR_WIDE paths.
+#ifdef LT_ATTR_K32
+    // Dense 32 B/pixel stride on K=32 reset frames (gid*2u instead of gid*3u) avoids 16 B holes
+    // that otherwise trigger 177 MB GDDR6 Read-For-Ownership (RFO) on partial cache lines.
+    const uint dst_idx = k32 ? (gid * 2u) : (gid * 3u);
+    o.v[dst_idx] = uvec4(b0_[0], b0_[1], b1_[0], b1_[1]);
+    o.v[dst_idx + 1u] = uvec4(b0_[2], b0_[3], b1_[2], b1_[3]);
+#else
     o.v[gid * 3u] = uvec4(b0_[0], b0_[1], b1_[0], b1_[1]);
     o.v[gid * 3u + 1u] = uvec4(b0_[2], b0_[3], b1_[2], b1_[3]);
-    o.v[gid * 3u + 2u] = uvec4(b2_[0], b2_[1], b2_[2], b2_[3]);
+#endif
+#ifdef LT_ATTR_K32
+    [[dont_flatten]] if (!k32)
+#endif
+    {
+        [[unroll]] for (uint q = 16u; q < 24u; ++q) {
+            if (q >= 22u) { dd[q] = 0u; continue; }
+#ifndef ATTR_WIDE
+            if (q == 16u) { dd[q] = 0u; continue; }
+#endif
+            uint w = attr_pair(2u * q, 2u * q + 1u);
+            if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
+            if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+            if (q == 21u) w &= 0x0000ffffu;
+            uint m = w & 0xfc00fc00u;
+            AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
+            AP f16vec2 r = tt - unpackFloat2x16(m);
+            dd[q] = packFloat2x16(r) & 0xff80ff80u;
+        }
+        uint b2_[4];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            b2_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[16u + 2u * i + 1u]))));
+        }
+        o.v[gid * 3u + 2u] = uvec4(b2_[0], b2_[1], b2_[2], b2_[3]);
+    }
 #else
     uint hb[12], pl[2] = uint[2](0u, 0u), dprev = 0u;
     [[unroll]] for (uint q = 0u; q < 24u; ++q) {
