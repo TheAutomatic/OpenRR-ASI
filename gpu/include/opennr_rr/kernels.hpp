@@ -92,7 +92,7 @@ struct DecUpPC {
     uint64_t xlo, up_w, up_b;
     I2 lo_size;
     uint32_t s_skip;
-    int32_t live_h;   // fast dec0_0: rows of the TensorOutput that dec0_1 reads (0: all)
+    int32_t live_h;   // fast dec0_0: packed live_h (low 16) | live_w << 16 (high 16) that dec0_1 reads (0: all)
 };
 // dec_dfn_<C>_<X> (rr2_decN_kernel_1) and dec_head_32_64 (rr2_dec0_kernel_1, no tensor output)
 struct DecDfnPC {

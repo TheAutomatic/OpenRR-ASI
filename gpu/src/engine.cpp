@@ -824,9 +824,15 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         const StageWeights& s0 = W.dec0[l];
         DecUpPC u{block_pc(s0, dec0_[l], enc_l_[l].tensor.addr, dec0_l_[l].tensor.addr, z, sh_a), bt, dec0_[l].up_w.addr,
                   dec0_[l].up_b.addr, shr(z, 1), s0.s98, 0};
-        // dec0_1 reads the rows of its windows below out_h; the dec0_0 windows past them are skipped
-        const int lh = 8 * ((f.render.y + sh_b.y + 7) / 8) - sh_b.y;
-        if (!l && lh < z.y) u.live_h = lh;
+        // dec0_1 reads the rows and columns of its windows below (out_w, out_h); the dec0_0 windows past them are skipped
+        // (live_h packs live_h in bits 0..15 and live_w in bits 16..31; 0 in either half means unclipped).
+        const int lh = std::max(8 * ((f.render.y + sh_b.y + 7) / 8) - sh_b.y, sh_b.y + 1);
+        const int lw = std::max(8 * ((f.render.x + sh_b.x + 7) / 8) - sh_b.x, sh_b.x + 1);
+        if (!l) {
+            const int clh = (lh < z.y && lh < 65536) ? lh : 0;
+            const int clw = (lw < z.x && lw < 65536) ? lw : 0;
+            u.live_h = clh | (clw << 16);
+        }
         if (fl) u.b.mask = flow_.addr;
         run(d, "dec_up_" + dims(s0.b) + "_" + std::to_string(s0.Cp) + (fl ? "_fl" : fx), &u, sizeof u, windows(u.b));
     };

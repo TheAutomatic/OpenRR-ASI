@@ -103,9 +103,12 @@ void main() {
 #endif
     ivec2 win = ivec2(wid_ % pc.nwx, wid_ / pc.nwx);
 #if DEC_HEAD
-    if (8 * win.y - pc.shift.y >= pc.out_h) return;
+    if (8 * win.y - pc.shift.y >= pc.out_h || 8 * win.x - pc.shift.x >= pc.out_w) return;
 #elif DEC_UP
-    if (pc.live_h > 0 && 8 * win.y - pc.shift.y >= pc.live_h) return;
+    if (pc.live_h != 0) {
+        int lh = pc.live_h & 0xffff, lw = int(uint(pc.live_h) >> 16);
+        if ((lh > 0 && 8 * win.y - pc.shift.y >= lh) || (lw > 0 && 8 * win.x - pc.shift.x >= lw)) return;
+    }
 #endif
     uint ln = gl_SubgroupInvocationID, hh = ln >> 4;
     float16_t ls1 = uint16BitsToFloat16(uint16_t(pc.ls & 0xffffu));
