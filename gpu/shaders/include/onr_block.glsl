@@ -373,7 +373,13 @@ layout(push_constant, scalar) uniform P {
 #elif W2
 #if defined(LT_W2_QK8) && defined(LT_PV8) && FP8QV
 // Compact FP8 Q_h (2 KB) + FP8 V_h^T (2 KB) = 4 KB (2048 halves); DEC_UP / ENC_MERGE still need 64 * C halves (8 KB at C=64, 12 KB at C=96).
-#define LDS_BASE_N (DEC_DFN != 0 ? 2048u : max(2048u, 64u * ENC_C))
+// LT_W2_SYM=2 adds 6 x 16x16 fp16 intra+cross-wave transpose tiles (1536 halves = 3 KB -> 3584 halves = 7 KB).
+#if defined(LT_W2_SYM) && LT_W2_SYM == 2 && !ONR_GFX11
+#define W2_QV_LDS 3584u
+#else
+#define W2_QV_LDS 2048u
+#endif
+#define LDS_BASE_N (DEC_DFN != 0 ? W2_QV_LDS : max(W2_QV_LDS, 64u * ENC_C))
 #else
 // Q_h | V_h^T with padded rows (9.5 KB: 6 windows per CU, measured faster than 8 at 8 KB); also the
 // DEC_UP U [4][16][C] and the enc1 merge rows [16][4 C] before / after
