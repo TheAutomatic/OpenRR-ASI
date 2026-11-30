@@ -1423,11 +1423,18 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.resize(render, c->out_size, {std::max(render.x, c->max_render.x), std::max(render.y, c->max_render.y)});
         const bool skip_prealloc_out16 = ((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) &&
                                          c->engine.output_image_ok();
-        if (!skip_prealloc_out16 && !c->out16.addr)
+        bool out16_alloc = false;
+        if (!skip_prealloc_out16 && !c->out16.addr) {
             c->out16 = make_buffer(d, size_t(c->out_size.x) * c->out_size.y * 8);
-        g_log("network sized: render %dx%d (grid %dx%d), output %dx%d, internal %dx%d", render.x, render.y, (render.x + 31) & ~31,
-              (render.y + 31) & ~31, c->out_size.x, c->out_size.y, c->out_size.x * 3 / 2, c->out_size.y * 3 / 2);
-        if (c->vk_host || c->use_d3d) log_vram(c);
+            out16_alloc = true;
+        }
+        const char* drs_vram_env = getenv("ONR_RR_LOG_DRS_VRAM");
+        const bool log_drs_vram = drs_vram_env && drs_vram_env[0] && drs_vram_env[0] != '0';
+        if (c->engine.last_resize_allocated() || out16_alloc || log_drs_vram) {
+            g_log("network sized: render %dx%d (grid %dx%d), output %dx%d, internal %dx%d", render.x, render.y, (render.x + 31) & ~31,
+                  (render.y + 31) & ~31, c->out_size.x, c->out_size.y, c->out_size.x * 3 / 2, c->out_size.y * 3 / 2);
+            if (c->vk_host || c->use_d3d) log_vram(c);
+        }
     }
     ensure_guides(c, d, render);
     return network;

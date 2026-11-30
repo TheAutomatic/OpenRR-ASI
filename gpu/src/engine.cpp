@@ -550,6 +550,7 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
     const bool out_changed = output.x != alloc_output_.x || output.y != alloc_output_.y;
     const bool need_alloc = sized_.empty() || out_changed || sized_fast_ != fast_ ||
                             cap.x > alloc_render_.x || cap.y > alloc_render_.y;
+    last_resize_allocated_ = need_alloc;
     if (out_changed) {
         drop_display_history();
         drop_transparency_history();

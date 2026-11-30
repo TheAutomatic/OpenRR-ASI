@@ -107,6 +107,7 @@ public:
     bool sized_for_mode() const { return sized_fast_ == fast_; }
     // (re)allocates everything sized by the frame (outside a recording: it uploads); the history starts over
     void resize(I2 render, I2 output, I2 max_render = {});
+    bool last_resize_allocated() const { return last_resize_allocated_; }
     I2 render() const { return render_; }
     I2 output() const { return output_; }
     // out: rgba16f, output.x * output.y
@@ -187,6 +188,7 @@ private:
     bool lite_on_ = false, frame_lite_ = false;   // frame_lite_: this frame's, taken in record_net
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;
+    bool last_resize_allocated_ = false;
     bool last_ds2_ran_ = false;   // whether the last record_net() dispatched pooled_history2 (tests)
     std::vector<Buffer> fixed_, sized_;
     StageBufs enc_[6], dec0_[5], dec1_[5];
