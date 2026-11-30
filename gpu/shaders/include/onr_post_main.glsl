@@ -788,10 +788,20 @@ void main() {
     int X = int(pc.fix.v[4u + 2u * item]) + int(li & 1u);
     int Y0 = int(pc.fix.v[5u + 2u * item]);
 #else
+#ifdef LT_POST_SWZ_HB
+    // Bottom-to-top horizontal-band 2D tile swizzle (band height LT_POST_SWZ_HB WGs):
+    // hits dec_head's hot bottom tile[] rows in MALL, keeps active WGs in a compact 2D block,
+    // and finishes on top rows of OutputHistRes for downsample's top-to-bottom scan (0-ULP).
+    uint gx = gl_NumWorkGroups.x, gy = gl_NumWorkGroups.y, idx = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
+    uint band = idx / (uint(LT_POST_SWZ_HB) * gx), y0_ = band * uint(LT_POST_SWZ_HB);
+    uint bh = min(uint(LT_POST_SWZ_HB), gy - y0_), within = idx - y0_ * gx;
+    ivec2 tile = ivec2(within / bh, (gy - 1u) - (y0_ + (within % bh))) * ivec2(16, 32);
+#else
     // workgroups walk the frame in strips 16 groups wide
     uint gx = gl_NumWorkGroups.x, gy = gl_NumWorkGroups.y, idx = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
     uint strip = idx / (16u * gy), base = strip * 16u, sw = min(16u, gx - base), within = idx - strip * 16u * gy;
     ivec2 tile = ivec2(base + within % sw, within / sw) * ivec2(16, 32);
+#endif
     int X = pc.origin.x + tile.x + int(li & 15u);
     int Y0 = pc.origin.y + tile.y + 2 * int(li >> 4);
 #endif
