@@ -609,6 +609,103 @@ static int test_d3d12_gpu_and_engine() {
         }
         std::printf("[PASS] Item R2 (D3D12 replayable command list slot protection, modes 0..3): all 4 edge modes read 11\n");
 
+        // Verify ReShade IID_UnwrappedObject proxy command list canonicalizes allocator tracking across
+        // d3d12_note_list_reset(proxy, ca) -> D3dDevice::bind(proxy) -> allocator reset -> d3d12_note_list_released(proxy)
+        {
+            static constexpr GUID kReShadeUnwrapped = {
+                0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+            struct LiveClProxy {
+                void** vt;
+                ID3D12GraphicsCommandList* real_cl;
+                int qi_calls = 0;
+                int set_rs_calls = 0;
+                int refs = 1;
+            };
+            static auto live_qi = +[](LiveClProxy* self, REFIID riid, void** out) -> HRESULT {
+                *out = nullptr;
+                if (!self) return E_POINTER;
+                if (IsEqualGUID(riid, kReShadeUnwrapped)) {
+                    ++self->qi_calls;
+                    self->real_cl->AddRef();
+                    *out = self->real_cl;
+                    return S_OK;
+                }
+                return E_NOINTERFACE;
+            };
+            static auto live_addref = +[](LiveClProxy* s) -> ULONG { return ULONG(++s->refs); };
+            static auto live_release = +[](LiveClProxy* s) -> ULONG { return ULONG(--s->refs); };
+            static auto live_set_rs = +[](LiveClProxy* self, ID3D12RootSignature*) {
+                if (self) ++self->set_rs_calls;
+            };
+            static auto live_noop = +[]() -> HRESULT { return S_OK; };
+            void* live_vt[60]{};
+            for (auto& slot : live_vt) slot = reinterpret_cast<void*>(live_noop);
+            live_vt[0] = reinterpret_cast<void*>(live_qi);
+            live_vt[1] = reinterpret_cast<void*>(live_addref);
+            live_vt[2] = reinterpret_cast<void*>(live_release);
+            live_vt[29] = reinterpret_cast<void*>(live_set_rs);
+
+            ID3D12CommandAllocator* live_ca = nullptr;
+            ID3D12GraphicsCommandList* live_cl = nullptr;
+            dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&live_ca));
+            dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, live_ca, nullptr, IID_PPV_ARGS(&live_cl));
+            // Clear any tracking added by CreateCommandList hooks so only proxy registration populates the map.
+            onr::d3d12_note_list_released(live_cl);
+            LiveClProxy proxy{live_vt, live_cl};
+            LiveClProxy proxy2{live_vt, live_cl};
+            auto* proxy_as_cl = reinterpret_cast<ID3D12GraphicsCommandList*>(&proxy);
+            auto* proxy2_as_cl = reinterpret_cast<ID3D12GraphicsCommandList*>(&proxy2);
+
+            onr::d3d12_note_list_reset(proxy_as_cl, live_ca);
+            onr::d3d12_note_list_reset(proxy2_as_cl, live_ca);
+            const uint64_t ser1 = d3d.bind(proxy_as_cl, 0);
+            const bool bound_is_proxy = (d3d.list() == proxy_as_cl);
+            d3d.unbind();
+            if (!bound_is_proxy || proxy.set_rs_calls != 1 || proxy.qi_calls != 1 ||
+                !d3d.recording_tracked(ser1) || d3d.recording_retired(ser1)) {
+                std::fprintf(stderr, "FAIL: proxy-bound list bypassed proxy vtable or broke allocator tracking (is_proxy=%d, set_rs=%d, qi=%d)\n",
+                             int(bound_is_proxy), proxy.set_rs_calls, proxy.qi_calls);
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            onr::d3d12_note_allocator_reset(live_ca);
+            if (!d3d.recording_retired(ser1)) {
+                std::fprintf(stderr, "FAIL: allocator reset did not retire proxy-bound D3dDevice slot\n");
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            // Releasing one proxy while a second proxy still holds the same native list must keep tracking intact.
+            const int qi_before = proxy.qi_calls;
+            onr::d3d12_note_list_released(proxy_as_cl);
+            if (proxy.qi_calls != qi_before) {
+                std::fprintf(stderr, "FAIL: live proxy release triggered QueryInterface\n");
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            const uint64_t ser_still = d3d.bind(proxy2_as_cl, 1);
+            d3d.unbind();
+            if (!d3d.recording_tracked(ser_still)) {
+                std::fprintf(stderr, "FAIL: releasing one proxy erased shared native allocator tracking while second proxy remained live\n");
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            onr::d3d12_note_allocator_reset(live_ca);
+            // Releasing the last proxy erases the native mapping cleanly.
+            onr::d3d12_note_list_released(proxy2_as_cl);
+            const uint64_t ser2 = d3d.bind(live_cl, 2);
+            d3d.unbind();
+            if (d3d.recording_tracked(ser2)) {
+                std::fprintf(stderr, "FAIL: releasing last proxy did not erase native list allocator mapping\n");
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            onr::d3d12_note_allocator_released(live_ca);
+            live_cl->Close();
+            live_cl->Release();
+            live_ca->Release();
+            std::printf("[PASS] Item R2-proxy (multi-proxy list allocator tracking & safe alias cleanup on release)\n");
+        }
+
         // ---- Item #2: Verify 256 KB (> 64 KB ring) bound & unbound D3dDevice::fill zeroes 0xFFFFFFFF buffer ----
         {
             constexpr size_t kLargeBytes = 256 * 1024;
@@ -5162,6 +5259,81 @@ void* fn_ptr(T f) {
     return reinterpret_cast<void*>(f);
 }
 
+constexpr GUID kReShadeUnwrappedIid = {
+    0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+
+struct ProxyComObj {
+    void** vt = nullptr;
+    int refs = 0;
+    ProxyComObj* inner = nullptr;
+    ProxyComObj* heap_obj = nullptr;
+    GUID expect_qi{};
+    bool fail_unwrap = false;
+    bool self_unwrap = false;
+    int unwrap_qi_calls = 0;
+    int create_heap_calls = 0;
+};
+
+void* g_proxy_dev_vt[56]{};
+void* g_proxy_list_vt[60]{};
+void* g_proxy_heap_vt[9]{};
+
+HRESULT STDMETHODCALLTYPE proxy_qi(ProxyComObj* self, REFIID riid, void** out) {
+    *out = nullptr;
+    if (!self) return E_POINTER;
+    if (IsEqualGUID(riid, kReShadeUnwrappedIid)) {
+        ++self->unwrap_qi_calls;
+        if (self->fail_unwrap) return E_NOINTERFACE;
+        if (self->self_unwrap) {
+            ++self->refs;
+            *out = self;
+            return S_OK;
+        }
+        if (self->inner) {
+            ++self->inner->refs;
+            *out = self->inner;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    if (IsEqualGUID(riid, __uuidof(IUnknown)) || IsEqualGUID(riid, self->expect_qi)) {
+        ++self->refs;
+        *out = self;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE proxy_addref(ProxyComObj* self) {
+    return ULONG(++self->refs);
+}
+
+ULONG STDMETHODCALLTYPE proxy_release(ProxyComObj* self) {
+    return ULONG(--self->refs);
+}
+
+HRESULT STDMETHODCALLTYPE proxy_create_heap(ProxyComObj* self, const D3D12_HEAP_DESC* desc, REFIID, void** out) {
+    *out = nullptr;
+    if (!self || !desc || !self->heap_obj) return E_NOINTERFACE;
+    ++self->create_heap_calls;
+    if (desc->SizeInBytes != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
+        desc->Properties.Type != D3D12_HEAP_TYPE_DEFAULT ||
+        desc->Flags != D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) {
+        return E_INVALIDARG;
+    }
+    ++self->heap_obj->refs;
+    *out = self->heap_obj;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE proxy_heap_get_device(ProxyComObj* self, REFIID, void** out) {
+    *out = nullptr;
+    if (!self || !self->inner) return E_NOINTERFACE;
+    ++self->inner->refs;
+    *out = self->inner;
+    return S_OK;
+}
+
 }  // namespace wrap_test
 
 static int test_d3d12_wrapper_compat() {
@@ -5377,6 +5549,180 @@ static int test_d3d12_wrapper_compat() {
     openrr::pe::split::set_self_module(self_exe);
     VirtualFree(priv_mem, 0, MEM_RELEASE);
     std::printf("[PASS] openrr::pe::split::prepare refuses private memory on kRelease (slot 2)\n");
+
+    // 5. ReShade IID_UnwrappedObject & fallback COM-ABI proxy unwrap tests
+    for (auto& slot : wrap_test::g_proxy_dev_vt) slot = wrap_test::fn_ptr(wrap_test::wt_noop);
+    wrap_test::g_proxy_dev_vt[0] = wrap_test::fn_ptr(wrap_test::proxy_qi);
+    wrap_test::g_proxy_dev_vt[1] = wrap_test::fn_ptr(wrap_test::proxy_addref);
+    wrap_test::g_proxy_dev_vt[2] = wrap_test::fn_ptr(wrap_test::proxy_release);
+    wrap_test::g_proxy_dev_vt[28] = wrap_test::fn_ptr(wrap_test::proxy_create_heap);
+
+    for (auto& slot : wrap_test::g_proxy_list_vt) slot = wrap_test::fn_ptr(wrap_test::wt_noop);
+    wrap_test::g_proxy_list_vt[0] = wrap_test::fn_ptr(wrap_test::proxy_qi);
+    wrap_test::g_proxy_list_vt[1] = wrap_test::fn_ptr(wrap_test::proxy_addref);
+    wrap_test::g_proxy_list_vt[2] = wrap_test::fn_ptr(wrap_test::proxy_release);
+
+    for (auto& slot : wrap_test::g_proxy_heap_vt) slot = wrap_test::fn_ptr(wrap_test::wt_noop);
+    wrap_test::g_proxy_heap_vt[0] = wrap_test::fn_ptr(wrap_test::proxy_qi);
+    wrap_test::g_proxy_heap_vt[1] = wrap_test::fn_ptr(wrap_test::proxy_addref);
+    wrap_test::g_proxy_heap_vt[2] = wrap_test::fn_ptr(wrap_test::proxy_release);
+    wrap_test::g_proxy_heap_vt[7] = wrap_test::fn_ptr(wrap_test::proxy_heap_get_device);
+
+    if (onr::unwrap_d3d12_device(nullptr, true) != nullptr ||
+        onr::unwrap_d3d12_command_list(nullptr) != nullptr) {
+        std::fprintf(stderr, "FAIL: null input unwrap did not return nullptr\n");
+        return 1;
+    }
+
+    // Device: native, 1-hop QI, 2-hop QI
+    wrap_test::ProxyComObj native_dev{wrap_test::g_proxy_dev_vt, 0, nullptr, nullptr, __uuidof(ID3D12Device), true};
+    wrap_test::ProxyComObj dev_proxy1{wrap_test::g_proxy_dev_vt, 0, &native_dev, nullptr, __uuidof(ID3D12Device)};
+    wrap_test::ProxyComObj dev_proxy2{wrap_test::g_proxy_dev_vt, 0, &dev_proxy1, nullptr, __uuidof(ID3D12Device)};
+    {
+        ID3D12Device* u1 = onr::unwrap_d3d12_device(reinterpret_cast<ID3D12Device*>(&dev_proxy1), true);
+        if (u1 != reinterpret_cast<ID3D12Device*>(&native_dev) || dev_proxy1.create_heap_calls != 0 ||
+            native_dev.refs != 1) {
+            std::fprintf(stderr, "FAIL: 1-hop QI device unwrap mismatch (ptr=%p, heaps=%d, refs=%d)\n",
+                         static_cast<void*>(u1), dev_proxy1.create_heap_calls, native_dev.refs);
+            return 1;
+        }
+        u1->Release();
+        if (dev_proxy1.refs != 0 || native_dev.refs != 0) {
+            std::fprintf(stderr, "FAIL: 1-hop QI device unwrap refcount leak (%d/%d)\n",
+                         dev_proxy1.refs, native_dev.refs);
+            return 1;
+        }
+
+        ID3D12Device* u2 = onr::unwrap_d3d12_device(reinterpret_cast<ID3D12Device*>(&dev_proxy2), true);
+        if (u2 != reinterpret_cast<ID3D12Device*>(&native_dev) || dev_proxy2.create_heap_calls != 0 ||
+            dev_proxy1.create_heap_calls != 0 || native_dev.refs != 1) {
+            std::fprintf(stderr, "FAIL: 2-hop QI device unwrap mismatch\n");
+            return 1;
+        }
+        u2->Release();
+        if (dev_proxy2.refs != 0 || dev_proxy1.refs != 0 || native_dev.refs != 0) {
+            std::fprintf(stderr, "FAIL: 2-hop QI device unwrap refcount leak (%d/%d/%d)\n",
+                         dev_proxy2.refs, dev_proxy1.refs, native_dev.refs);
+            return 1;
+        }
+    }
+
+    // Device: non-IID fallback (true = heap->GetDevice, false = original +1 ref)
+    wrap_test::ProxyComObj temp_heap{wrap_test::g_proxy_heap_vt, 0, &native_dev, nullptr, __uuidof(ID3D12Heap)};
+    wrap_test::ProxyComObj old_proxy{wrap_test::g_proxy_dev_vt, 0, nullptr, &temp_heap, __uuidof(ID3D12Device), true};
+    {
+        ID3D12Device* uf = onr::unwrap_d3d12_device(reinterpret_cast<ID3D12Device*>(&old_proxy), true);
+        if (uf != reinterpret_cast<ID3D12Device*>(&native_dev) || old_proxy.create_heap_calls != 1 ||
+            temp_heap.refs != 0 || old_proxy.refs != 0 || native_dev.refs != 1) {
+            std::fprintf(stderr, "FAIL: non-IID heap fallback device unwrap mismatch (%d/%d/%d)\n",
+                         temp_heap.refs, old_proxy.refs, native_dev.refs);
+            return 1;
+        }
+        uf->Release();
+        if (native_dev.refs != 0) {
+            std::fprintf(stderr, "FAIL: non-IID heap fallback native refcount leak (%d)\n", native_dev.refs);
+            return 1;
+        }
+
+        ID3D12Device* un = onr::unwrap_d3d12_device(reinterpret_cast<ID3D12Device*>(&old_proxy), false);
+        if (un != reinterpret_cast<ID3D12Device*>(&old_proxy) || old_proxy.create_heap_calls != 1 ||
+            old_proxy.refs != 1) {
+            std::fprintf(stderr, "FAIL: non-IID no-heap device unwrap mismatch\n");
+            return 1;
+        }
+        un->Release();
+        if (old_proxy.refs != 0) {
+            std::fprintf(stderr, "FAIL: non-IID no-heap device refcount leak (%d)\n", old_proxy.refs);
+            return 1;
+        }
+    }
+
+    // Device: self-returning unwrap QI guard
+    wrap_test::ProxyComObj self_dev{wrap_test::g_proxy_dev_vt, 0, nullptr, nullptr, __uuidof(ID3D12Device), false, true};
+    {
+        ID3D12Device* us = onr::unwrap_d3d12_device(reinterpret_cast<ID3D12Device*>(&self_dev), false);
+        if (us != reinterpret_cast<ID3D12Device*>(&self_dev) || self_dev.unwrap_qi_calls != 1 || self_dev.refs != 1) {
+            std::fprintf(stderr, "FAIL: self-returning device unwrap guard failed (qi=%d, refs=%d)\n",
+                         self_dev.unwrap_qi_calls, self_dev.refs);
+            return 1;
+        }
+        us->Release();
+        if (self_dev.refs != 0) {
+            std::fprintf(stderr, "FAIL: self-returning device unwrap refcount leak (%d)\n", self_dev.refs);
+            return 1;
+        }
+    }
+
+    // Command list: non-IID, 1-hop QI, 2-hop QI, self-returning QI guard
+    wrap_test::ProxyComObj native_cl{wrap_test::g_proxy_list_vt, 0, nullptr, nullptr, __uuidof(ID3D12GraphicsCommandList), true};
+    wrap_test::ProxyComObj cl_proxy1{wrap_test::g_proxy_list_vt, 0, &native_cl, nullptr, __uuidof(ID3D12GraphicsCommandList)};
+    wrap_test::ProxyComObj cl_proxy2{wrap_test::g_proxy_list_vt, 0, &cl_proxy1, nullptr, __uuidof(ID3D12GraphicsCommandList)};
+    wrap_test::ProxyComObj self_cl{wrap_test::g_proxy_list_vt, 0, nullptr, nullptr, __uuidof(ID3D12GraphicsCommandList), false, true};
+    {
+        ID3D12GraphicsCommandList* un = onr::unwrap_d3d12_command_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&native_cl));
+        if (un != reinterpret_cast<ID3D12GraphicsCommandList*>(&native_cl) || native_cl.refs != 1) {
+            std::fprintf(stderr, "FAIL: non-IID command-list unwrap mismatch\n");
+            return 1;
+        }
+        un->Release();
+        if (native_cl.refs != 0) {
+            std::fprintf(stderr, "FAIL: non-IID command-list refcount leak (%d)\n", native_cl.refs);
+            return 1;
+        }
+
+        ID3D12GraphicsCommandList* ul1 = onr::unwrap_d3d12_command_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&cl_proxy1));
+        if (ul1 != reinterpret_cast<ID3D12GraphicsCommandList*>(&native_cl) || native_cl.refs != 1) {
+            std::fprintf(stderr, "FAIL: 1-hop QI command-list unwrap mismatch\n");
+            return 1;
+        }
+        ul1->Release();
+        if (cl_proxy1.refs != 0 || native_cl.refs != 0) {
+            std::fprintf(stderr, "FAIL: 1-hop QI command-list refcount leak (%d/%d)\n", cl_proxy1.refs, native_cl.refs);
+            return 1;
+        }
+
+        ID3D12GraphicsCommandList* ul2 = onr::unwrap_d3d12_command_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&cl_proxy2));
+        if (ul2 != reinterpret_cast<ID3D12GraphicsCommandList*>(&native_cl) || native_cl.refs != 1) {
+            std::fprintf(stderr, "FAIL: 2-hop QI command-list unwrap mismatch\n");
+            return 1;
+        }
+        ul2->Release();
+        if (cl_proxy2.refs != 0 || cl_proxy1.refs != 0 || native_cl.refs != 0) {
+            std::fprintf(stderr, "FAIL: 2-hop QI command-list refcount leak (%d/%d/%d)\n",
+                         cl_proxy2.refs, cl_proxy1.refs, native_cl.refs);
+            return 1;
+        }
+
+        ID3D12GraphicsCommandList* uls = onr::unwrap_d3d12_command_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&self_cl));
+        if (uls != reinterpret_cast<ID3D12GraphicsCommandList*>(&self_cl) || self_cl.unwrap_qi_calls != 1 || self_cl.refs != 1) {
+            std::fprintf(stderr, "FAIL: self-returning command-list unwrap guard failed (qi=%d, refs=%d)\n",
+                         self_cl.unwrap_qi_calls, self_cl.refs);
+            return 1;
+        }
+        uls->Release();
+        if (self_cl.refs != 0) {
+            std::fprintf(stderr, "FAIL: self-returning command-list refcount leak (%d)\n", self_cl.refs);
+            return 1;
+        }
+
+        // Verify d3d12_note_list_reset canonicalizes proxy command list to native key and
+        // d3d12_note_list_released erases native key via alias without calling QueryInterface.
+        auto* fake_alloc = reinterpret_cast<ID3D12CommandAllocator*>(uintptr_t(0x12340000u));
+        const int qi_before_reset = cl_proxy2.unwrap_qi_calls;
+        onr::d3d12_note_list_reset(reinterpret_cast<ID3D12GraphicsCommandList*>(&cl_proxy2), fake_alloc);
+        if (cl_proxy2.unwrap_qi_calls != qi_before_reset + 1 || cl_proxy2.refs != 0 || cl_proxy1.refs != 0 || native_cl.refs != 0) {
+            std::fprintf(stderr, "FAIL: d3d12_note_list_reset proxy canonicalization/refcount mismatch\n");
+            return 1;
+        }
+        const int qi_before_rel = cl_proxy2.unwrap_qi_calls;
+        onr::d3d12_note_list_released(reinterpret_cast<ID3D12GraphicsCommandList*>(&cl_proxy2));
+        if (cl_proxy2.unwrap_qi_calls != qi_before_rel) {
+            std::fprintf(stderr, "FAIL: d3d12_note_list_released called QueryInterface on destroyed proxy\n");
+            return 1;
+        }
+        onr::d3d12_note_allocator_released(fake_alloc);
+    }
+    std::printf("[PASS] onr::unwrap_d3d12_device & unwrap_d3d12_command_list unwrap QI chains, fallback, refcounts, and proxy allocator tracking\n");
     return 0;
 }
 

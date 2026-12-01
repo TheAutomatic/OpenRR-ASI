@@ -19,6 +19,7 @@
 #include "rr_pe_watchdog.hpp"
 #include "camera_and_sl.hpp"
 #include "opennr_rr_api.h"
+#include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/vk.hpp"
 #include "opennr_rr/engine.hpp"
 
@@ -59,6 +60,16 @@ namespace {
 using openrr::pe::log;
 
 HMODULE g_self = nullptr;
+
+template <class T>
+struct ComPtrHold {
+    T* p = nullptr;
+    ComPtrHold() = default;
+    explicit ComPtrHold(T* ptr) : p(ptr) {}
+    ~ComPtrHold() { if (p) p->Release(); }
+    ComPtrHold(const ComPtrHold&) = delete;
+    ComPtrHold& operator=(const ComPtrHold&) = delete;
+};
 
 std::wstring wide_from_utf8(const std::string& s) {
     return openrr::u8::wide(s);
@@ -561,7 +572,8 @@ HRESULT STDMETHODCALLTYPE hk_cl_reset(ID3D12GraphicsCommandList* cl, ID3D12Comma
     const HRESULT hr = real_cl_reset(cl, alloc, pso);
     if (SUCCEEDED(hr) && cl && !in_openrr_or_peer_record()) {
         OnrRrNotifyD3d12ListReset(cl, alloc);
-        if (VkCommandBuffer vk_cb = openrr::pe::vkd3d::peek_vk_cmd(cl)) {
+        ComPtrHold<ID3D12GraphicsCommandList> native_cl{onr::unwrap_d3d12_command_list(cl)};
+        if (VkCommandBuffer vk_cb = openrr::pe::vkd3d::peek_vk_cmd(native_cl.p ? native_cl.p : cl)) {
             OnrRrNotifyVkCommandBufferReset(vk_cb);
         }
         DirectListState* state = direct_state_of(cl);
@@ -808,8 +820,10 @@ HRESULT STDMETHODCALLTYPE hk_dev4_create_cl1(void* dev4, UINT mask, D3D12_COMMAN
 }
 
 bool ensure_cmd_sig_hook(ID3D12Device* dev) {
-    if (!dev) return false;
-    void** dvt = *reinterpret_cast<void***>(dev);
+    ComPtrHold<ID3D12Device> dev_hold{onr::unwrap_d3d12_device(dev, /*allow_heap_fallback=*/false)};
+    ID3D12Device* target_dev = dev_hold.p;
+    if (!target_dev) return false;
+    void** dvt = *reinterpret_cast<void***>(target_dev);
     void* fn = dvt[41];
     if (g_cmd_sig_hooks.is_covered_lockfree(fn)) return true;
 
@@ -849,10 +863,12 @@ bool ensure_cmd_sig_hook(ID3D12Device* dev) {
 }
 
 bool ensure_allocator_reset_hook(ID3D12Device* dev) {
-    const bool cmd_sig_ok = ensure_cmd_sig_hook(dev);
-    if (!dev) return false;
+    ComPtrHold<ID3D12Device> dev_hold{onr::unwrap_d3d12_device(dev, /*allow_heap_fallback=*/false)};
+    ID3D12Device* target_dev = dev_hold.p;
+    const bool cmd_sig_ok = ensure_cmd_sig_hook(target_dev);
+    if (!target_dev) return false;
 
-    void** dvt = *reinterpret_cast<void***>(dev);
+    void** dvt = *reinterpret_cast<void***>(target_dev);
     const size_t probed_n = g_alloc_probed_count.load(std::memory_order_acquire);
     for (size_t i = 0; i < probed_n; ++i) {
         if (g_alloc_probed_dev_vts[i].load(std::memory_order_relaxed) == dvt) return cmd_sig_ok;
@@ -865,7 +881,7 @@ bool ensure_allocator_reset_hook(ID3D12Device* dev) {
     }
 
     ID3D12CommandAllocator* probe = nullptr;
-    if (SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&probe))) && probe) {
+    if (SUCCEEDED(target_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&probe))) && probe) {
         void** vt = *reinterpret_cast<void***>(probe);
         void* fn_ca_release = vt[2]; // IUnknown::Release on CommandAllocator
         void* fn_ca_reset = vt[8];   // ID3D12CommandAllocator::Reset
@@ -1929,6 +1945,7 @@ struct RrContext {
     NVSDK_NGX_Handle* allocated_handle = nullptr;
     bool is_vk = false;
     ID3D12Device* d3d12_device = nullptr;
+    ID3D12Device* native_d3d12_device = nullptr;
     VkDevice vk_device = VK_NULL_HANDLE;
     void* runtime_ctx = nullptr;
     std::shared_ptr<RuntimeHolder> holder = std::make_shared<RuntimeHolder>();
@@ -2462,7 +2479,9 @@ void on_d3d12_device_seen(ID3D12Device* dev) {
     ensure_cmd_sig_hook(dev);
     ensure_deferred_init();
     if (!dev) return;
-    const bool is_vkd3d = openrr::pe::vkd3d::is_vkd3d_device(dev);
+    ComPtrHold<ID3D12Device> ndev{onr::unwrap_d3d12_device(dev, /*allow_heap_fallback=*/false)};
+    const bool is_vkd3d = openrr::pe::vkd3d::is_vkd3d_device(dev) ||
+                          (ndev.p && ndev.p != dev && openrr::pe::vkd3d::is_vkd3d_device(ndev.p));
     if (is_vkd3d) rr_vk_use_loader(0);
     const LUID luid = dev->GetAdapterLuid();
     uint64_t luid_bits = 0;
@@ -2576,7 +2595,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&dev))) || !dev) {
         return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
-    struct DevHold { ID3D12Device* d; ~DevHold() { if (d) d->Release(); } } hold{dev};
+    ComPtrHold<ID3D12Device> hold{dev};
     on_d3d12_device_seen(dev);
 
     const LUID luid = dev->GetAdapterLuid();
@@ -2588,7 +2607,12 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
 
     // Re-probe mochi coexistence at Create time in case dlssnr-amd-loadlate.asi finished loading (Item #7).
     const bool mochi = probe_coexist_mochi();
-    const bool is_vkd3d = openrr::pe::vkd3d::is_vkd3d_device(dev);
+    ComPtrHold<ID3D12Device> ndev{onr::unwrap_d3d12_device(dev, /*allow_heap_fallback=*/false)};
+    ID3D12Device* vkd3d_dev =
+        openrr::pe::vkd3d::is_vkd3d_device(dev)
+            ? dev
+            : (ndev.p && ndev.p != dev && openrr::pe::vkd3d::is_vkd3d_device(ndev.p) ? ndev.p : nullptr);
+    const bool is_vkd3d = (vkd3d_dev != nullptr);
 
     // Only install command-list split hooks when the Vulkan interop bridge is requested or needed as
     // fallback; D3D12 Direct records straight into the game's list without splitting (HANDOFF §3.6, Item #1),
@@ -2631,6 +2655,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     auto ctx = std::make_unique<RrContext>();
     ctx->is_vk = false;
     ctx->d3d12_device = dev;
+    ctx->native_d3d12_device = ndev.p;
 
     if (!create.max_render_w || !create.max_render_h) {
         log("[openrr] D3D12 CreateFeature: invalid dimensions (%ux%u)", create.max_render_w, create.max_render_h);
@@ -2651,7 +2676,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     if (is_vkd3d) {
         auto sess = std::make_shared<openrr::pe::vkd3d::InteropSession>();
         std::string vkd3d_why;
-        if (!openrr::pe::vkd3d::probe_and_open(dev, *sess, vkd3d_why)) {
+        if (!openrr::pe::vkd3d::probe_and_open(vkd3d_dev, *sess, vkd3d_why)) {
             log("[openrr] vkd3d-proton interop unavailable: %s", vkd3d_why.c_str());
             block_session("vkd3d-proton interop unavailable: " + vkd3d_why);
             return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
@@ -2837,9 +2862,11 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
         OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
     }
 
-    openrr::pe::vkd3d::ScopedCmdInterop cmd_scope(session, cmd);
+    ComPtrHold<ID3D12GraphicsCommandList> native_cmd{onr::unwrap_d3d12_command_list(cmd)};
+    ID3D12GraphicsCommandList* interop_cmd = native_cmd.p ? native_cmd.p : cmd;
+    openrr::pe::vkd3d::ScopedCmdInterop cmd_scope(session, interop_cmd);
     if (!cmd_scope.vk_cmd) {
-        log("[openrr] vkd3d-proton: failed to obtain VkCommandBuffer for command list %p", static_cast<void*>(cmd));
+        log("[openrr] vkd3d-proton: failed to obtain VkCommandBuffer for command list %p", static_cast<void*>(interop_cmd));
         return NVSDK_NGX_Result_Fail;
     }
 
@@ -2930,6 +2957,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     }
 
     if (running_be == ONR_RR_BACKEND_D3D12) {
+        ID3D12Device* diag_dev = ctx.d3d12_device;
         if (!split_ok) {
             if (!direct_hooks_ok) {
                 static std::atomic<bool> logged_unavail{false};
@@ -2938,6 +2966,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                 }
                 return NVSDK_NGX_Result_Fail;
             }
+            if (ctx.native_d3d12_device) diag_dev = ctx.native_d3d12_device;
             const DirectListState* st = direct_state_of(cmd);
             if (!st || !st->valid || st->unknown) {
                 const uint32_t streak = ++ctx.unknown_streak;
@@ -2983,7 +3012,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         const int32_t rc = openrr::pe::record_d3d12(ctx.runtime_ctx, &frame, cmd, host_bound, trace);
         --t_in_openrr_record;
         const bool device_removed = (rc != ONR_RR_OK && rc != ONR_RR_BUSY) &&
-                                    openrr::pe::log_d3d12_device_removed(ctx.d3d12_device, "Record");
+                                    openrr::pe::log_d3d12_device_removed(diag_dev, "Record");
         bool restored = false;
         if (host_bound && !device_removed) {
             if (split_ok && state) {
@@ -3111,10 +3140,18 @@ void destroy_all_d3d12_rr(ID3D12Device* filter_dev = nullptr) {
     std::vector<std::unique_ptr<RrContext>> list;
     std::vector<std::shared_ptr<openrr::pe::vkd3d::InteropSession>> vkd3d_list;
     bool any_active = false;
+    ComPtrHold<ID3D12Device> native_filter{
+        filter_dev ? onr::unwrap_d3d12_device(filter_dev, /*allow_heap_fallback=*/false) : nullptr};
     {
         std::lock_guard<std::mutex> lock(g_ctx_mutex);
         for (auto it = g_d3d12_rr.begin(); it != g_d3d12_rr.end();) {
-            if (!filter_dev || (it->second && it->second->d3d12_device == filter_dev)) {
+            const bool match = !filter_dev ||
+                               (it->second &&
+                                (it->second->d3d12_device == filter_dev ||
+                                 (native_filter.p &&
+                                  (it->second->native_d3d12_device == native_filter.p ||
+                                   it->second->d3d12_device == native_filter.p))));
+            if (match) {
                 const unsigned int id = it->first;
                 list.push_back(std::move(it->second));
                 it = g_d3d12_rr.erase(it);

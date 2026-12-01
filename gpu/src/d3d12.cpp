@@ -18,6 +18,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace onr {
 
@@ -242,6 +243,71 @@ bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12Roo
 }
 
 namespace {
+
+// ReShade proxy unwrap IID ({7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}) from crosire/reshade source/com_utils.hpp.
+constexpr GUID kIID_ReShadeUnwrappedObject = {
+    0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+
+template <class T>
+T* unwrap_com_proxy_qi(T* obj) {
+    if (!obj) return nullptr;
+    T* cur = obj;
+    cur->AddRef();
+    for (int hop = 0; hop < 4; ++hop) {
+        IUnknown* raw = nullptr;
+        if (FAILED(cur->QueryInterface(kIID_ReShadeUnwrappedObject, reinterpret_cast<void**>(&raw))) || !raw) {
+            break;
+        }
+        if (raw == static_cast<IUnknown*>(cur)) {
+            raw->Release();
+            break;
+        }
+        T* next = nullptr;
+        const HRESULT hr = raw->QueryInterface(IID_PPV_ARGS(&next));
+        raw->Release();
+        if (FAILED(hr) || !next || next == cur) {
+            if (next) next->Release();
+            break;
+        }
+        cur->Release();
+        cur = next;
+    }
+    return cur;
+}
+
+}  // namespace
+
+ID3D12Device* unwrap_d3d12_device(ID3D12Device* dev, bool allow_heap_fallback) {
+    ID3D12Device* cur = unwrap_com_proxy_qi(dev);
+    if (!cur || cur != dev || !allow_heap_fallback) return cur;
+
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    ID3D12Heap* heap = nullptr;
+    if (SUCCEEDED(cur->CreateHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+        ID3D12Device* native = nullptr;
+        const HRESULT hr = heap->GetDevice(IID_PPV_ARGS(&native));
+        heap->Release();
+        if (SUCCEEDED(hr) && native) {
+            if (native != cur) {
+                cur->Release();
+                cur = native;
+            } else {
+                native->Release();
+            }
+        }
+    }
+    return cur;
+}
+
+ID3D12GraphicsCommandList* unwrap_d3d12_command_list(ID3D12GraphicsCommandList* cl) {
+    return unwrap_com_proxy_qi(cl);
+}
+
+namespace {
 struct AllocTrack {
     uint64_t epoch = 0;
     bool released = false;
@@ -250,19 +316,36 @@ std::mutex g_alloc_track_m;
 std::atomic<uint64_t> g_d3d_next_epoch{1};
 std::atomic<int> g_live_d3d_devices{0};
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12CommandAllocator*> g_list_to_alloc;
+std::unordered_map<ID3D12GraphicsCommandList*, ID3D12GraphicsCommandList*> g_list_alias;
+std::unordered_set<ID3D12GraphicsCommandList*> g_list_native_registered;
 std::unordered_map<ID3D12CommandAllocator*, AllocTrack> g_alloc_epoch;
 
 void query_list_allocator(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator*& out_alloc, uint64_t& out_alloc_epoch) {
     out_alloc = nullptr;
     out_alloc_epoch = 0;
     if (!cl) return;
+    auto lookup_locked = [&](ID3D12GraphicsCommandList* key) -> bool {
+        auto it = g_list_to_alloc.find(key);
+        if (it == g_list_to_alloc.end() || !it->second) return false;
+        auto eit = g_alloc_epoch.find(it->second);
+        if (eit != g_alloc_epoch.end() && !eit->second.released && eit->second.epoch != 0) {
+            out_alloc = it->second;
+            out_alloc_epoch = eit->second.epoch;
+        }
+        return true;
+    };
+    {
+        std::lock_guard<std::mutex> lock(g_alloc_track_m);
+        ID3D12GraphicsCommandList* key = cl;
+        auto ait = g_list_alias.find(cl);
+        if (ait != g_list_alias.end()) key = ait->second;
+        if (lookup_locked(key)) return;
+    }
+    ID3D12GraphicsCommandList* native = unwrap_d3d12_command_list(cl);
+    if (native) native->Release();
+    if (!native || native == cl) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
-    auto it = g_list_to_alloc.find(cl);
-    if (it == g_list_to_alloc.end() || !it->second) return;
-    auto eit = g_alloc_epoch.find(it->second);
-    if (eit == g_alloc_epoch.end() || eit->second.released || eit->second.epoch == 0) return;
-    out_alloc = it->second;
-    out_alloc_epoch = eit->second.epoch;
+    lookup_locked(native);
 }
 
 bool allocator_retired(ID3D12CommandAllocator* alloc, uint64_t rec_epoch) {
@@ -276,8 +359,15 @@ bool allocator_retired(ID3D12CommandAllocator* alloc, uint64_t rec_epoch) {
 
 void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc) {
     if (!cl) return;
+    // Canonicalize wrapper/proxy command lists to a shared native key before acquiring
+    // g_alloc_track_m (never call QueryInterface while holding the lock).
+    ID3D12GraphicsCommandList* native = unwrap_d3d12_command_list(cl);
+    if (native) native->Release();
+    ID3D12GraphicsCommandList* key = native ? native : cl;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
-    g_list_to_alloc[cl] = alloc;
+    g_list_to_alloc[key] = alloc;
+    if (cl != key) g_list_alias[cl] = key;
+    else g_list_native_registered.insert(key);
     if (alloc) {
         auto it = g_alloc_epoch.find(alloc);
         if (it == g_alloc_epoch.end() || it->second.released || it->second.epoch == 0) {
@@ -288,8 +378,30 @@ void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator
 
 void d3d12_note_list_released(ID3D12GraphicsCommandList* cl) {
     if (!cl) return;
+    // cl is already destroyed (refcount reached 0): never call QueryInterface here; use g_list_alias.
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
+    auto ait = g_list_alias.find(cl);
+    if (ait != g_list_alias.end()) {
+        ID3D12GraphicsCommandList* target = ait->second;
+        g_list_alias.erase(ait);
+        bool still_held = (g_list_native_registered.count(target) != 0);
+        if (!still_held) {
+            for (const auto& kv : g_list_alias) {
+                if (kv.second == target) {
+                    still_held = true;
+                    break;
+                }
+            }
+        }
+        if (!still_held) g_list_to_alloc.erase(target);
+        return;
+    }
+    g_list_native_registered.erase(cl);
     g_list_to_alloc.erase(cl);
+    for (auto it = g_list_alias.begin(); it != g_list_alias.end();) {
+        if (it->second == cl) it = g_list_alias.erase(it);
+        else ++it;
+    }
 }
 
 void d3d12_note_allocator_reset(ID3D12CommandAllocator* alloc) {
@@ -323,6 +435,8 @@ D3dDevice::~D3dDevice() {
         if (--g_live_d3d_devices <= 0) {
             std::lock_guard<std::mutex> lock(g_alloc_track_m);
             g_list_to_alloc.clear();
+            g_list_alias.clear();
+            g_list_native_registered.clear();
             g_alloc_epoch.clear();
         }
     }
@@ -332,8 +446,8 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
     try {
         aco_enabled_ = true;
         aco_strict_ = true;
-        dev_ = dev;
-        dev_->AddRef();
+        dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
+        if (!dev_) throw std::runtime_error("D3dDevice::init: null ID3D12Device");
         ++g_live_d3d_devices;
         compiler_ = compiler;
         HMODULE umd = GetModuleHandleA("amdxc64.dll");
@@ -543,6 +657,8 @@ void D3dDevice::bury(IUnknown* u) {
 uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     current_serial_ = ++binds_;
     reap(false);
+    // Keep the caller's command list pointer instead of unwrapping ReShade/wrapper proxies so upstream
+    // command-list hooks (e.g. peer splitters/wrappers) intercept OpenRR's D3D12 recordings cleanly.
     cl_ = cl;
     uint32_t picked = (cl == own_) ? kOwnSlot : (slot % kGameSlots);
     bool found = cl == own_ || slot_retired(slots_[picked], picked);

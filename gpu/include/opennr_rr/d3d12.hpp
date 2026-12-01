@@ -44,6 +44,13 @@ void root_constants(const void* push, uint32_t size, uint32_t* rc);
 bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12RootSignature** out_rs,
                                    std::string* err = nullptr);
 
+// Unwraps ReShade/wrapper proxy objects to the underlying native D3D12 interface (always returns an
+// owned COM reference that the caller must Release(), or nullptr if input is nullptr).
+// allow_heap_fallback: when QueryInterface(ReShade IID_UnwrappedObject) does not unwrap a device
+// (e.g. older ReShade < 6.7), fall back to a temporary ID3D12Heap::GetDevice().
+ID3D12Device* unwrap_d3d12_device(ID3D12Device* dev, bool allow_heap_fallback = true);
+ID3D12GraphicsCommandList* unwrap_d3d12_command_list(ID3D12GraphicsCommandList* cl);
+
 // Game-side command allocator reset retirement tracking (Item #3 & #4)
 void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc);
 void d3d12_note_list_released(ID3D12GraphicsCommandList* cl);

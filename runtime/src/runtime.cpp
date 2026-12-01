@@ -1916,8 +1916,8 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         g_log.open(in->log_path ? std::wstring(in->log_path) : dir + L"\\openrr-amd.log", g_live.load() == 1);
         g_log("compiler requested: release policy (RDNA4=ACO strict, RDNA3=LLPC)");
         if (!vkd) {
-            c->d3d = static_cast<ID3D12Device*>(in->d3d12_device);
-            c->d3d->AddRef();
+            c->d3d = onr::unwrap_d3d12_device(static_cast<ID3D12Device*>(in->d3d12_device), /*allow_heap_fallback=*/true);
+            if (!c->d3d) throw std::runtime_error("Create: null D3D12 device");
         }
         std::wstring data = in->data_dir ? std::wstring(in->data_dir) : default_data_dir(dir);
         c->data_dir = data;
