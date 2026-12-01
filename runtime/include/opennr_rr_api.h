@@ -162,15 +162,17 @@ typedef struct OnrRrVkDevice {
 
 // A texture of a Vulkan frame: OnrRrTexture.resource points to one (read during the call only), OnrRrTexture.state is
 // its VkImageLayout, left as it is. The NGX Vulkan resource's image view info, one mip level of one layer. With a view
-// the runtime may read the texture through it (a float format, or 8-bit unorm albedos, in a layout shader reads take)
-// and write the output through it (rgba16f, GENERAL, usage with STORAGE); otherwise it copies.
+// the runtime may read the texture through it (a linear float, SNORM, UNORM, sRGB, or depth format in a shader-readable
+// layout) and write the output through it (a supported linear format with formatless storage write, GENERAL layout, and
+// STORAGE usage); otherwise it copies. `usage` MUST be the effective VkImageUsageFlags of `view` (accounting for any
+// VkImageViewUsageCreateInfo restriction); pass 0 if the view's effective usage is unknown so the runtime copies.
 typedef struct OnrRrVkImage {
     uint64_t image;                // VkImage
     uint64_t view;                 // VkImageView of the format below, one aspect (may be 0)
     uint32_t format;               // VkFormat of the view (a depth format: its depth aspect is read)
     uint32_t width, height;        // of that mip level
     uint32_t mip, layer;
-    uint32_t usage;                // VkImageUsageFlags the host knows of (0: unknown, the view is not used)
+    uint32_t usage;                // Effective VkImageUsageFlags of `view` (0: unknown, the view is not used)
 } OnrRrVkImage;
 
 typedef struct OnrRrFrame {

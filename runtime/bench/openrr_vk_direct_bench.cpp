@@ -674,7 +674,7 @@ struct Config {
     bool sync_validation = true;
     bool stress = false;
     bool bench = false;
-    std::vector<std::string> modes = {"full-copy", "input-only", "output-only", "both-direct"};
+    std::vector<std::string> modes = {"full-copy", "default", "input-only", "output-only", "both-direct"};
 };
 
 void set_env_var(const char* name, const char* value) {

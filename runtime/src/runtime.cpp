@@ -182,8 +182,9 @@ Tf tf_of(DXGI_FORMAT f) {
     case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return TF_RGB10A2;
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return TF_RGBA8;
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return TF_RGBA8_SRGB;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM: return TF_BGRA8;
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return TF_BGRA8_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM: return TF_BGRA8;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return TF_BGRA8_SRGB;
     case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: return TF_RG16F;
     case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: return TF_RG32F;
     case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: return TF_R16F;
@@ -1762,7 +1763,13 @@ std::mutex g_vk_setup_m;
 std::string g_vk_setup;
 
 void vk_selftest(Ctx* c);
-std::string vk_check_direct(Ctx* c);
+struct VkDirectCheck {
+    bool in_ok = false;
+    bool out_ok = false;
+    std::string why_in;
+    std::string why_out;
+};
+VkDirectCheck vk_check_direct(Ctx* c, bool check_in, bool check_out);
 
 void parse_vk_direct_env(bool& want_in, bool& want_out, std::string& label) {
     // Default is both-direct after real-game validation (MC RTX + Portal RTX);
@@ -1839,18 +1846,27 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
         }
         if (loaded) {
             // Throws on GPU submission/fence timeout or device loss (do not swallow hung queue into copy fallback);
-            // returns non-empty only on pre-submit setup refusal or bit-mismatch.
-            const std::string why = vk_check_direct(c);
-            if (why.empty()) {
-                c->direct_ok = true;
-                c->vk_direct_in_ok = c->vk_direct_in_req;
-                c->vk_direct_out_ok = c->vk_direct_out_req;
-                if (!c->vk_direct_in_ok) c->last_fallback_in = "disabled (output-only mode)";
-                if (!c->vk_direct_out_ok) c->last_fallback_out = "disabled (input-only mode)";
-                g_log("Vulkan host backend: direct mode=%s enabled (self-test passed; narrow inputs + RGBA16F/STORAGE/GENERAL output; ONR_RR_DIRECT=0 disables)", direct_label.c_str());
+            // returns non-empty why_* only on pre-submit setup refusal or bit-mismatch.
+            const VkDirectCheck chk = vk_check_direct(c, c->vk_direct_in_req, c->vk_direct_out_req);
+            c->vk_direct_in_ok = c->vk_direct_in_req && chk.in_ok;
+            c->vk_direct_out_ok = c->vk_direct_out_req && chk.out_ok;
+            c->direct_ok = c->vk_direct_in_ok || c->vk_direct_out_ok;
+            if (!c->vk_direct_in_req) c->last_fallback_in = "disabled (output-only mode)";
+            else if (!c->vk_direct_in_ok) c->last_fallback_in = "vk_check_direct failed: " + chk.why_in;
+            if (!c->vk_direct_out_req) c->last_fallback_out = "disabled (input-only mode)";
+            else if (!c->vk_direct_out_ok) c->last_fallback_out = "vk_check_direct failed: " + chk.why_out;
+            if (c->direct_ok) {
+                const char* active_desc = (c->vk_direct_in_ok && c->vk_direct_out_ok)
+                                              ? "inputs+output"
+                                              : (c->vk_direct_in_ok ? "inputs-only" : "output-only");
+                g_log("Vulkan host backend: direct mode=%s enabled (%s; in=%s, out=%s; ONR_RR_DIRECT=0 disables)",
+                      direct_label.c_str(), active_desc,
+                      c->last_fallback_in.empty() ? "ok" : c->last_fallback_in.c_str(),
+                      c->last_fallback_out.empty() ? "ok" : c->last_fallback_out.c_str());
             } else {
-                c->last_fallback_in = "vk_check_direct failed: " + why;
-                c->last_fallback_out = c->last_fallback_in;
+                const std::string why = (!chk.why_in.empty() && !chk.why_out.empty() && chk.why_in != chk.why_out)
+                                            ? ("in: " + chk.why_in + "; out: " + chk.why_out)
+                                            : (!chk.why_in.empty() ? chk.why_in : chk.why_out);
                 g_log("Vulkan host backend: direct mode=%s rejected by self-test (%s); falling back to copy", direct_label.c_str(), why.c_str());
             }
         }
@@ -2490,15 +2506,39 @@ void vk_selftest(Ctx* c) {
     }
 }
 
-// Mirrors d3d_check_direct on the adopted Vulkan host device: verifies d3d_ingest (SAMPLED_IMAGE views at binding 0)
-// and d3d_pack (STORAGE_IMAGE view at binding 1) produce bit-exact outputs on known RGBA16F (with denormals) and RGBA8 data.
-std::string vk_check_direct(Ctx* c) {
+bool vk_format_can_write_without_format(VkPhysicalDevice pd, VkFormat fmt) {
+    if (!pd) return false;
+    VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
+    vkGetPhysicalDeviceFormatProperties2(pd, fmt, &fp2);
+    const VkFormatFeatureFlags2 need =
+        VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    return (fp3.optimalTilingFeatures & need) == need;
+}
+
+// Mirrors d3d_check_direct on the adopted Vulkan host device: independently verifies d3d_ingest (SAMPLED_IMAGE views
+// at binding 0) when check_in=true, and d3d_pack (formatless STORAGE_IMAGE view at binding 1) when check_out=true.
+VkDirectCheck vk_check_direct(Ctx* c, bool check_in, bool check_out) {
     Device& d = c->dev;
-    VkFormatProperties fp{};
-    vkGetPhysicalDeviceFormatProperties(d.physical(), VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
-    const VkFormatFeatureFlags need_f16 = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-    if ((fp.optimalTilingFeatures & need_f16) != need_f16)
-        return "VK_FORMAT_R16G16B16A16_SFLOAT lacks SAMPLED_IMAGE/STORAGE_IMAGE optimal tiling features";
+    VkDirectCheck res{};
+    bool run_in = check_in;
+    bool run_out = check_out;
+
+    if (run_in) {
+        VkFormatProperties fp16{}, fp8{};
+        vkGetPhysicalDeviceFormatProperties(d.physical(), VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
+        vkGetPhysicalDeviceFormatProperties(d.physical(), VK_FORMAT_R8G8B8A8_UNORM, &fp8);
+        if ((fp16.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0 ||
+            (fp8.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+            run_in = false;
+            res.why_in = "VK_FORMAT_R16G16B16A16_SFLOAT/R8G8B8A8_UNORM lacks SAMPLED_IMAGE optimal tiling feature";
+        }
+    }
+    if (run_out && !vk_format_can_write_without_format(d.physical(), VK_FORMAT_R16G16B16A16_SFLOAT)) {
+        run_out = false;
+        res.why_out = "VK_FORMAT_R16G16B16A16_SFLOAT lacks STORAGE_IMAGE/STORAGE_WRITE_WITHOUT_FORMAT optimal tiling features";
+    }
+    if (!run_in && !run_out) return res;
 
     constexpr uint32_t W = 16, H = 4;
     std::vector<uint16_t> half(W * H * 4);
@@ -2553,7 +2593,6 @@ std::string vk_check_direct(Ctx* c) {
     };
 
     Buffer src_h, src_b, out_h, out_b, rb_t;
-    std::string why;
     bool in_flight = false;
     auto cleanup_all = [&] {
         // Hosted Device::destroy() defers destruction into Grave under wait_own_fence when submit_own() timed out,
@@ -2564,17 +2603,25 @@ std::string vk_check_direct(Ctx* c) {
     };
     try {
         src_h = d.create(W * H * 8);
-        src_b = d.create(W * H * 4);
-        out_h = d.create(W * H * 8);
-        out_b = d.create(W * H * 4);
-        rb_t = d.create(W * H * 8);
+        if (run_in) {
+            src_b = d.create(W * H * 4);
+            out_h = d.create(W * H * 8);
+            out_b = d.create(W * H * 4);
+        }
+        if (run_out) rb_t = d.create(W * H * 8);
+
         in_flight = true;
         d.upload(src_h, half.data(), W * H * 8);
-        d.upload(src_b, bytes.data(), W * H * 4);
+        if (run_in) d.upload(src_b, bytes.data(), W * H * 4);
         in_flight = false;
-        imgs[0] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        imgs[1] = make_temp(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        imgs[2] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+        if (run_in) {
+            imgs[0] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            imgs[1] = make_temp(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        }
+        if (run_out) {
+            imgs[2] = make_temp(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        }
 
         d.begin();
         VkCommandBuffer cb = d.active_cmd();
@@ -2588,76 +2635,95 @@ std::string vk_check_direct(Ctx* c) {
             b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             return b;
         };
-        VkImageMemoryBarrier2 b0[3] = {
-            img_bar(imgs[0].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-            img_bar(imgs[1].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-            img_bar(imgs[2].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT),
-        };
+        std::vector<VkImageMemoryBarrier2> b0;
+        if (run_in) {
+            b0.push_back(img_bar(imgs[0].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+            b0.push_back(img_bar(imgs[1].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+        }
+        if (run_out) {
+            b0.push_back(img_bar(imgs[2].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT));
+        }
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di.imageMemoryBarrierCount = 3;
-        di.pImageMemoryBarriers = b0;
+        di.imageMemoryBarrierCount = uint32_t(b0.size());
+        di.pImageMemoryBarriers = b0.data();
         vkCmdPipelineBarrier2(cb, &di);
 
         VkBufferImageCopy bic{};
         bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bic.imageExtent = {W, H, 1};
-        vkCmdCopyBufferToImage(cb, src_h.buf, imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-        vkCmdCopyBufferToImage(cb, src_b.buf, imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        if (run_in) {
+            vkCmdCopyBufferToImage(cb, src_h.buf, imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+            vkCmdCopyBufferToImage(cb, src_b.buf, imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
 
-        VkImageMemoryBarrier2 b1[2] = {
-            img_bar(imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
-            img_bar(imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
-        };
-        di.imageMemoryBarrierCount = 2;
-        di.pImageMemoryBarriers = b1;
-        vkCmdPipelineBarrier2(cb, &di);
+            VkImageMemoryBarrier2 b1[2] = {
+                img_bar(imgs[0].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
+                img_bar(imgs[1].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT),
+            };
+            di.imageMemoryBarrierCount = 2;
+            di.pImageMemoryBarriers = b1;
+            vkCmdPipelineBarrier2(cb, &di);
+        }
 
         d.use_views(0);
-        d.set_view(G_COLOR, imgs[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        d.set_view(G_ALBEDO, imgs[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        d.set_view(16, imgs[2].view, VK_IMAGE_LAYOUT_GENERAL);
+        if (run_in) {
+            d.set_view(G_COLOR, imgs[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            d.set_view(G_ALBEDO, imgs[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        if (run_out) {
+            d.set_view(16, imgs[2].view, VK_IMAGE_LAYOUT_GENERAL);
+        }
 
-        IngestPC ip{{}, 1.0f, 0, {}, {}, I2{int32_t(W), int32_t(H)}, {}};
-        ip.dst[G_COLOR] = out_h.addr, ip.dst[G_ALBEDO] = out_b.addr;
-        ip.g[G_COLOR][0] = G_COLOR, ip.g[G_COLOR][2] = TF_RGBA16F | 0u << 8 | 8u << 16;
-        ip.g[G_ALBEDO][0] = G_ALBEDO, ip.g[G_ALBEDO][2] = TF_RGBA8 | 1u << 8 | 8u << 16;
-        d.dispatch(c->kern["d3d_ingest"], &ip, sizeof ip, 1, 1);
-        d.barrier();
+        if (run_in) {
+            IngestPC ip{{}, 1.0f, 0, {}, {}, I2{int32_t(W), int32_t(H)}, {}};
+            ip.dst[G_COLOR] = out_h.addr, ip.dst[G_ALBEDO] = out_b.addr;
+            ip.g[G_COLOR][0] = G_COLOR, ip.g[G_COLOR][2] = TF_RGBA16F | 0u << 8 | 8u << 16;
+            ip.g[G_ALBEDO][0] = G_ALBEDO, ip.g[G_ALBEDO][2] = TF_RGBA8 | 1u << 8 | 8u << 16;
+            d.dispatch(c->kern["d3d_ingest"], &ip, sizeof ip, 1, 1);
+        }
+        if (run_out) {
+            PackPC pk{src_h.addr, 0, I2{int32_t(W), int32_t(H)}, I2{int32_t(W), int32_t(H)}, 0, TF_RGBA16F | 256u};
+            d.dispatch(c->kern["d3d_pack"], &pk, sizeof pk, 1, 1);
 
-        PackPC pk{out_h.addr, 0, I2{int32_t(W), int32_t(H)}, I2{int32_t(W), int32_t(H)}, 0, TF_RGBA16F | 256u};
-        d.dispatch(c->kern["d3d_pack"], &pk, sizeof pk, 1, 1);
-
-        VkImageMemoryBarrier2 b2 = img_bar(imgs[2].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        di.imageMemoryBarrierCount = 1;
-        di.pImageMemoryBarriers = &b2;
-        vkCmdPipelineBarrier2(cb, &di);
-        vkCmdCopyImageToBuffer(cb, imgs[2].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_t.buf, 1, &bic);
+            VkImageMemoryBarrier2 b2 = img_bar(imgs[2].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            di.imageMemoryBarrierCount = 1;
+            di.pImageMemoryBarriers = &b2;
+            vkCmdPipelineBarrier2(cb, &di);
+            vkCmdCopyImageToBuffer(cb, imgs[2].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_t.buf, 1, &bic);
+        }
         in_flight = true;
         d.submit();
 
-        std::vector<uint16_t> got_h(W * H * 4), got_t(W * H * 4);
-        std::vector<uint8_t> got_b(W * H * 4);
-        d.download(out_h, got_h.data(), W * H * 8);
-        d.download(out_b, got_b.data(), W * H * 4);
-        d.download(rb_t, got_t.data(), W * H * 8);
+        if (run_in) {
+            std::vector<uint16_t> got_h(W * H * 4);
+            std::vector<uint8_t> got_b(W * H * 4);
+            d.download(out_h, got_h.data(), W * H * 8);
+            d.download(out_b, got_b.data(), W * H * 4);
+            if (got_h != half) res.why_in = "rgba16f texel read through Vulkan view differs from bits";
+            else if (got_b != bytes) res.why_in = "rgba8 texel read through Vulkan view does not pack back to bytes";
+            else res.in_ok = true;
+        }
+        if (run_out) {
+            std::vector<uint16_t> got_t(W * H * 4);
+            d.download(rb_t, got_t.data(), W * H * 8);
+            if (got_t != half) res.why_out = "rgba16f store through Vulkan storage image view changed bits";
+            else res.out_ok = true;
+        }
         in_flight = false;
-        if (got_h != half) why = "rgba16f texel read through Vulkan view differs from bits";
-        else if (got_b != bytes) why = "rgba8 texel read through Vulkan view does not pack back to bytes";
-        else if (got_t != half) why = "rgba16f store through Vulkan storage image view changed bits";
     } catch (const std::exception& e) {
         cleanup_all();
         if (in_flight) throw;
-        why = e.what();
+        if (run_in && !res.in_ok && res.why_in.empty()) res.why_in = e.what();
+        if (run_out && !res.out_ok && res.why_out.empty()) res.why_out = e.what();
     }
     cleanup_all();
-    return why;
+    return res;
 }
 
 // The kernels' push constants must fit the root constants of the D3D12 path.
@@ -3065,6 +3131,7 @@ DXGI_FORMAT direct_view(DXGI_FORMAT f) {
     case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: return DXGI_FORMAT_B8G8R8X8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
     case DXGI_FORMAT_R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
     case DXGI_FORMAT_R8G8B8A8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
     case DXGI_FORMAT_R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
@@ -3149,13 +3216,15 @@ void d3d_copy_inputs(Ctx* c, Job& j) {
 }
 
 // d3d_downsample / d3d_pack straight into the output: any linear colour texture that takes a typed UAV store
-// (sRGB and R9G9B9E5 stay on the software pack path because hardware UAV stores do not encode them); r set up, the
-// texture moved into UNORDERED_ACCESS (back: the move to undo). False: the rows go through doutput and a copy.
+// (sRGB stays on the software pack path because hardware UAV stores do not encode it; R9G9B9E5 is enabled when the
+// device reports TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE); r set up, the texture moved into UNORDERED_ACCESS
+// (back: the move to undo). False: the rows go through doutput and a copy.
 DXGI_FORMAT direct_uav_format(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
     case DXGI_FORMAT_R11G11B10_FLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -3678,8 +3747,8 @@ bool vk_direct_format(VkFormat f) {
 }
 
 bool vk_direct_output_tf(Tf t) {
-    return t == TF_RGBA16F || t == TF_RGBA32F || t == TF_R11G11B10F || t == TF_RGB10A2 ||
-           t == TF_RGBA8 || t == TF_BGRA8 || t == TF_RGBA16;
+    return t == TF_RGBA16F || t == TF_RGBA32F || t == TF_R11G11B10F || t == TF_RGB9E5 ||
+           t == TF_RGB10A2 || t == TF_RGBA8 || t == TF_BGRA8 || t == TF_RGBA16;
 }
 
 bool vk_sampled_layout(VkImageLayout l, VkFormat f) {
@@ -3766,8 +3835,8 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
     return mask;
 }
 
-// pack / downsample straight into the output: strictly an rgba16f image with a storage view in GENERAL (the store keeps
-// the bits) and no input/output subresource alias; r set up. False: the rows go through voutput and a copy.
+// pack / downsample straight into the output: a supported linear image with a storage view in GENERAL (formatless
+// storage write supported) and no input/output subresource alias; r set up. False: the rows go through voutput and a copy.
 bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::string& fallback_reason) {
     fallback_reason.clear();
     if (!allow_direct_out) {
@@ -3782,18 +3851,9 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
     auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
     const VkImageLayout lay = vk_layout(c, G_COUNT, j.f.output.state);
     if (!vk_direct_output_tf(j.out_tf)) { fallback_reason = "output format needs software pack (" + std::to_string(im.format) + ")"; return false; }
-    if (c->dev.physical()) {
-        VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
-        VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
-        vkGetPhysicalDeviceFormatProperties2(c->dev.physical(), VkFormat(im.format), &fp2);
-        const VkFormatFeatureFlags2 need = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-        const bool ok_fmt = fp3.optimalTilingFeatures
-                                ? (fp3.optimalTilingFeatures & need) == need
-                                : (fp2.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-        if (!ok_fmt) {
-            fallback_reason = "output format lacks formatless storage write (" + std::to_string(im.format) + ")";
-            return false;
-        }
+    if (!vk_format_can_write_without_format(c->dev.physical(), VkFormat(im.format))) {
+        fallback_reason = "output format lacks formatless storage write (" + std::to_string(im.format) + ")";
+        return false;
     }
     if (!im.view) { fallback_reason = "output null VkImageView"; return false; }
     if (!(im.usage & VK_IMAGE_USAGE_STORAGE_BIT)) { fallback_reason = "output missing STORAGE_BIT"; return false; }

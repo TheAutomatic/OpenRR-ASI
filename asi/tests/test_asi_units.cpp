@@ -6149,8 +6149,9 @@ static int test_luid_fallback_and_sampler_status() {
                         // Verify Vulkan 1.3 formatless storage write features on discrete AMD GPU
                         const VkFormat vk_out_fmts[] = {
                             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                            VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+                            VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_R32G32B32A32_SFLOAT,
+                            VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R8G8B8A8_UNORM,
+                            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
                         };
                         const VkFormatFeatureFlags2 need_vk = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                                                               VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
@@ -6159,16 +6160,13 @@ static int test_luid_fallback_and_sampler_status() {
                             VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
                             VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
                             vkGetPhysicalDeviceFormatProperties2(pd, vf, &fp2);
-                            const bool ok_f = fp3.optimalTilingFeatures
-                                                  ? (fp3.optimalTilingFeatures & need_vk) == need_vk
-                                                  : (fp2.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-                            if (ok_f) ++vk_st_ok;
+                            if ((fp3.optimalTilingFeatures & need_vk) == need_vk) ++vk_st_ok;
                         }
-                        if (vk_st_ok < 6) {
+                        if (vk_st_ok < 7) {
                             ad->Release();
                             fac->Release();
                             vkDestroyInstance(inst, nullptr);
-                            std::fprintf(stderr, "FAIL: Vulkan formatless storage write supported on only %u/7 linear formats\n", vk_st_ok);
+                            std::fprintf(stderr, "FAIL: Vulkan formatless storage write supported on only %u/8 linear formats\n", vk_st_ok);
                             return 1;
                         }
                     }
@@ -6414,6 +6412,7 @@ static int test_luid_fallback_and_sampler_status() {
                     };
                     const OutFmtCase kOutCases[] = {
                         {DXGI_FORMAT_R16G16B16A16_FLOAT, "RGBA16F", true},
+                        {DXGI_FORMAT_R9G9B9E5_SHAREDEXP, "R9G9B9E5", true},
                         {DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10F", true},
                         {DXGI_FORMAT_R32G32B32A32_FLOAT, "RGBA32F", true},
                         {DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2", true},
@@ -6447,12 +6446,14 @@ static int test_luid_fallback_and_sampler_status() {
                         return 1;
                     }
                     int direct_verified = 0;
+                    int expected_direct = 0;
                     for (const auto& tc : kOutCases) {
                         D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{tc.fmt};
                         const bool hw_uav = SUCCEEDED(d3d2->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) &&
                                             (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
                                             (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
                         const bool want_direct = tc.expect_direct && hw_uav;
+                        if (want_direct) ++expected_direct;
                         const D3D12_RESOURCE_FLAGS ofl = want_direct ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
                         const D3D12_RESOURCE_STATES ost = want_direct ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON;
                         ID3D12Resource* t_out = mk_tex(kW, kH, tc.fmt, ofl, ost);
@@ -6526,6 +6527,14 @@ static int test_luid_fallback_and_sampler_status() {
                                     std::fprintf(stderr, "FAIL: R11G11B10F UAV store got=0x%08x want=0x%08x\n", got, kR11Val);
                                     return 1;
                                 }
+                            } else if (tc.fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+                                uint32_t got = 0;
+                                std::memcpy(&got, px, 4);
+                                const uint32_t kWantE5 = (16u << 27) | (64u << 18) | (128u << 9) | 256u; // 0x81010100: (1.0, 0.5, 0.25)
+                                if (got != kWantE5) {
+                                    std::fprintf(stderr, "FAIL: R9G9B9E5 UAV store got=0x%08x want=0x%08x\n", got, kWantE5);
+                                    return 1;
+                                }
                             } else if (tc.fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
                                 if (px[0] != 255 || px[1] < 127 || px[1] > 128 || px[2] < 63 || px[2] > 64) {
                                     std::fprintf(stderr, "FAIL: RGBA8 UAV store got=(%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
@@ -6545,11 +6554,13 @@ static int test_luid_fallback_and_sampler_status() {
                     t_col->Release(); t_alb->Release(); t_spc->Release(); t_nrm->Release(); t_dep->Release(); t_mv->Release();
                     CloseHandle(fev); fen->Release(); cl->Release(); ca->Release(); cq->Release(); d3d2->Release();
                     std::filesystem::remove(logp, ec_rm);
-                    if (direct_verified < 7) {
-                        std::fprintf(stderr, "FAIL: expected 7 direct linear UAV formats verified on RDNA4, got %d\n", direct_verified);
+                    if (direct_verified < 7 || direct_verified != expected_direct) {
+                        std::fprintf(stderr, "FAIL: expected %d direct linear UAV formats (at least 7) verified on RDNA4, got %d\n",
+                                     expected_direct, direct_verified);
                         return 1;
                     }
-                    std::printf("[PASS] Direct SDR/HDR output UAV (7/7 linear formats direct, sRGB->pack) + R11G11B10F/SNORM8 direct guides (0 copied bytes)\n");
+                    std::printf("[PASS] Direct SDR/HDR output UAV (%d/%d linear formats incl. R9G9B9E5 direct, sRGB->pack) + R11G11B10F/SNORM8 direct guides (0 copied bytes)\n",
+                                direct_verified, expected_direct);
                 }
             }
         }
