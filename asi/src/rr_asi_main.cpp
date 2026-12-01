@@ -1354,7 +1354,7 @@ uint64_t file_mtime_64(const std::wstring& path) {
     return (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
 }
 
-bool check_dlssd_version_310_9_1(const std::wstring& path, std::string& why) {
+bool check_dlssd_version_supported(const std::wstring& path, std::string& why) {
     static HMODULE ver_mod = LoadLibraryW(L"version.dll");
     using PFN_GetSize = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
     using PFN_GetInfo = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
@@ -1386,9 +1386,9 @@ bool check_dlssd_version_310_9_1(const std::wstring& path, std::string& why) {
     const unsigned v0 = HIWORD(ffi->dwFileVersionMS);
     const unsigned v1 = LOWORD(ffi->dwFileVersionMS);
     const unsigned v2 = HIWORD(ffi->dwFileVersionLS);
-    if (v0 != 310 || v1 != 9 || v2 != 1) {
+    if (v0 != 310 || v1 != 9 || (v2 != 1 && v2 != 16)) {
         char b[128];
-        std::snprintf(b, sizeof b, "nvngx_dlssd.dll is version %u.%u.%u (310.9.1 required)", v0, v1, v2);
+        std::snprintf(b, sizeof b, "nvngx_dlssd.dll is version %u.%u.%u (310.9.1 or 310.9.16 required)", v0, v1, v2);
         why = b;
         return false;
     }
@@ -1527,12 +1527,12 @@ bool check_usable(const LUID* luid) {
 
     if (g_dlssd_path.empty()) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        log("[openrr] cheap Check failed in %.1f ms: nvngx_dlssd.dll (310.9.1) not found", ms);
+        log("[openrr] cheap Check failed in %.1f ms: nvngx_dlssd.dll (310.9.1 / 310.9.16) not found", ms);
         return false;
     }
 
     std::string why;
-    if (!check_dlssd_version_310_9_1(g_dlssd_path, why)) {
+    if (!check_dlssd_version_supported(g_dlssd_path, why)) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         log("[openrr] cheap Check failed in %.1f ms: %s (%s)", ms, why.c_str(), utf8_from_wide(g_dlssd_path).c_str());
         return false;

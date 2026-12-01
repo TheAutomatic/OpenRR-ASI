@@ -215,5 +215,5 @@ static const LayoutRecord kImms_310_9_1_0[] = {
     {0x230, 4, 0x378e7},
     {0x234, 4, 0x378f1},
 };
-static const DllLayout kLayout_310_9_1_0 = {"310.9.1.0", kRecords_310_9_1_0, 186, kImms_310_9_1_0, 24, 0x737350, 4096,
+static const DllLayout kLayout_310_9_1_0 = {"310.9.1.0 / 310.9.16.0", kRecords_310_9_1_0, 186, kImms_310_9_1_0, 24, 0x737350, 4096,
     "c7a2361f990391f3589601619d77f15ce92d46ad2a459235f9cfca5913fad05a"};
