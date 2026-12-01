@@ -106,6 +106,8 @@ public:
     Buffer create(VkDeviceSize size) override;
     Buffer create_unzeroed(VkDeviceSize size) override;
     void destroy(Buffer& b) override;
+    Buffer create_readback(VkDeviceSize size, void** map) override;
+    void destroy_readback(Buffer& b) override;
     void destroy_raw(IUnknown* u) { bury(u); }
     void upload(const Buffer& b, const void* src, VkDeviceSize size, VkDeviceSize off = 0) override;
     void download(const Buffer& b, void* dst, VkDeviceSize size, VkDeviceSize off = 0) override;
@@ -118,6 +120,11 @@ public:
     void dispatch_indirect(const Kernel& k, const void* push, uint32_t push_size, const Buffer& args, VkDeviceSize off = 0) override;
     void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;
     void update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) override;
+    void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) override;
+    uint64_t recording_serial() const override { return current_serial_; }
+    bool recording_tracked(uint64_t serial) override;
+    bool recording_retired(uint64_t serial) override;
+    bool device_lost() const override;
     void barrier() override;
     void barrier_wide() override { barrier(); }
     // per_dispatch: a timestamp before and after every dispatch too (measurements; serialises them)

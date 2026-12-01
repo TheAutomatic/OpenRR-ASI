@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > **源码公开 · 完全免费 · 严禁倒卖与抹除署名**：本仓库由 `TheAutomatic` 编写/修改的独立 ASI 插件代码、构建打包工具及编译发行产物基于 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 公开授权，仅限个人非商业使用，严禁有偿售卖、收费整合包/网盘/群分发及收费代安装。**二次修改/衍生分发须严格遵守 [NOTICE](NOTICE)**：允许署二改作者名，但必须完整保留原始作者（`TheAutomatic`）与全部上游作者（[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)、[mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) 等）署名、官方仓库链接及 `Required Notice:` 声明，严禁移除署名或篡改二进制信息/版本号冒充原创。如付费购买请立即申请退款并举报卖家！详见[许可证、免费声明与署名要求](#许可证)。
 
-本仓库是基于上游 [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR) 构建的**独立 OptiScaler `.asi` 插件分支**，用于在 AMD Radeon RX 9000 系列（RDNA4）及实验性支持的 RX 7000 / RDNA3 / RDNA3.5 显卡上运行 NVIDIA DLSS Ray Reconstruction（光线重建，`nvngx_dlssd.dll` 310.9.1）。
+本仓库是基于上游 [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR) 构建的**独立 OptiScaler `.asi` 插件分支**，用于在 AMD Radeon RX 9000 系列（RDNA4）及实验性支持的 RX 7000 / RDNA3 / RDNA3.5 显卡上运行 NVIDIA DLSS Ray Reconstruction（光线重建，`nvngx_dlssd.dll` 310.9.1 / 310.9.16）。
 
 关于 OpenRR 的网络重实现原理、RDNA4 着色器架构、Clean-room 验证方法与基准数据，请直接参阅上游主仓库 **[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)**，本文不再赘述。
 
@@ -41,7 +41,7 @@
 
 ### 2. 原生 OptiScaler DLSSD 提供者、状态恢复与多后端路由
 - **原生 `OptiProvider_Dlssd` 接入**：不再在外部拦截游戏/Streamline 的 `NVSDK_NGX_*` 调用，而是直接通过 OptiScaler Plugin API v3 注册 `"OpenRR"` DLSSD 提供者。OptiScaler 负责上游游戏输入适配、Streamline `sl.dlss_d` 能力伪装以及下游 `OptiFG` / `XeFG` / `HUDfix` / `OutputScaling` / `RCAS` 编排；用户可在 OptiScaler `Upscalers -> RR Upscaler` 中实时切换提供者（`auto` 模式下 AMD 显卡自动优先选中 OpenRR）。
-- **非阻塞能力探测**：首次查询仅做同步轻量检查（校验 `nvngx_dlssd.dll` 310.9.1 版本号 + 实例级 Vulkan 特性查询，带 30 秒失败缓存），将权重解析与管线编译全部放到 `CreateFeature` 后台线程，不阻塞游戏主线程。
+- **非阻塞能力探测**：首次查询仅做同步轻量检查（校验 `nvngx_dlssd.dll` 310.9.1 / 310.9.16 版本号 + 实例级 Vulkan 特性查询，带 30 秒失败缓存），将权重解析与管线编译全部放到 `CreateFeature` 后台线程，不阻塞游戏主线程。
 - **D3D12 Direct 无侵入 Compute 状态恢复**：录制全程不调用 `SetDescriptorHeaps`、不触碰 Graphics Root 状态（描述符通过 Root Constant 裸地址直读）；在发现 D3D12 设备时通过 MinHook 挂钩 `D3D12Core` 底层函数（不触碰对象虚表），只读观测宿主 Heap 切换以剔除失效表句柄，并在 `Record` 后完整恢复游戏的 Compute Root Signature、全部 Compute Root 实参（Descriptor Table / CBV / SRV / UAV / 32-bit Root Constants）以及 PSO / State Object。原生支持《生化危机 9 (`re9.exe`)》《007 First Light》等游戏。
 - **D3D12 ↔ Vulkan 桥接自动回退与硬化**：在无 `amdxc64.dll` ELF 直通的环境（如 Linux vkd3d-proton，或手动指定 `Backend = vulkan`）下自动回退至命令列表切分（Split）+ Vulkan 共享资源互操作桥接；补齐防自递归回退保护以及 Split Barrier / Enhanced Barrier / RTAS / MetaCommand 拒绝规则。
 - **原生 Vulkan 游戏直通（`RecordVk`）**：通过 `LdrRegisterDllNotification` 监听晚加载的 `vulkan-1.dll`，在游戏 `vkCreateDevice` 时自动注入所需扩展、特性与独立计算队列，并在设备未就绪时自动拒绝创建避免崩溃。
@@ -69,7 +69,7 @@
   - **Linux Wine / Proton（Mesa RADV >= 26.3）**：直接调用系统 Mesa RADV（无需自定义 `libvulkan_radeon.so` 或启动包装脚本）；RDNA4 原生运行 ACO 并对 `shaders/` 执行内存级 `SpvDecorationNoContraction` 硬化，通过 `winevulkan.dll` 与 `vkd3d-proton` `RecordVk` 互操作运行。
   - **RDNA3 / RDNA3.5（RX 7000 系列 / 780M 等，`gfx11`）**：固定使用独立 `shaders-gfx11/` FP16 / LLPC 路径。
 - **Vulkan**：Vulkan 1.3，支持 `hostQueryReset` 与 `scalarBlockLayout`。
-- **模型权重文件**：`nvngx_dlssd.dll` 版本必须为 **310.9.1**。
+- **模型权重文件**：`nvngx_dlssd.dll` 版本必须为 **310.9.1** 或 **310.9.16**。
 
 ---
 
@@ -93,7 +93,7 @@
 | `openrr-amd\shaders-gfx11\*.spv` | `openrr-amd\shaders-gfx11\*.spv`（共 `109` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
 | `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `103` 份去重 `.nrp`（覆盖全部 `109` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
 | `openrr-amd\lang\`、`openrr-amd\OpenRR_*.{txt,md}` | `openrr-amd\lang\`（多语言与 `fonts\`），以及包内随附的 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt`、`OpenRR_THIRD_PARTY.md` |
-| `nvngx_dlssd.dll`（**310.9.1**） | 游戏目录或 `openrr-amd\nvngx_dlssd.dll` |
+| `nvngx_dlssd.dll`（**310.9.1 / 310.9.16**） | 游戏目录或 `openrr-amd\nvngx_dlssd.dll` |
 
 在 `OptiScaler.ini` 中开启 ASI 插件加载（OptiScaler 默认关闭该项）：
 
@@ -106,7 +106,7 @@ LoadAsiPlugins=true
 
 - 使用同一份通用发行包即可直接在 Linux Wine / Proton 下运行：**只需系统安装 Mesa RADV >= 26.3**（无需打包或注入自定义 `libvulkan_radeon.so`，也无需 `with_mesa263.sh` / `VK_ICD_FILENAMES` 包装脚本）。
 - 运行时优先通过 `winevulkan.dll` 解析 Vulkan 入口、使用 `vkd3d-proton` 原生 `RecordVk` 互操作，并在加载阶段对 `shaders/*.spv` 注入 `SpvDecorationNoContraction` 硬化直接交由系统 RADV 编译（自动跳过 Windows PAL 专用的 `aco\*.nrp` 离线记录）。
-- 部署要点：游戏目录下除 OptiScaler v0.10 nightly（`dxgi.dll`、`OptiScaler.ini` 设 `LoadAsiPlugins=true`）与游戏自带或自备的 `nvngx_dlssd.dll`（**310.9.1**）外，仍需将 **`OptiScaler/plugins/openrr-amd.asi`**（注意 Linux 下 `OptiScaler` 必须保持首字母和 `S` 大写，才能与 OptiScaler v0.10 官方 `OptiScaler/plugins/` 目录合并）、`openrr-amd/`（`shaders/`、`shaders-gfx11/`、`lang/`）与 `openrr-amd.ini` 完整复制到游戏目录（不能只放单个 `.asi`；直接解压发布压缩包即可），并在 Steam 启动选项设置 `WINEDLLOVERRIDES="dxgi=n,b" %command%`。
+- 部署要点：游戏目录下除 OptiScaler v0.10 nightly（`dxgi.dll`、`OptiScaler.ini` 设 `LoadAsiPlugins=true`）与游戏自带或自备的 `nvngx_dlssd.dll`（**310.9.1 / 310.9.16**）外，仍需将 **`OptiScaler/plugins/openrr-amd.asi`**（注意 Linux 下 `OptiScaler` 必须保持首字母和 `S` 大写，才能与 OptiScaler v0.10 官方 `OptiScaler/plugins/` 目录合并）、`openrr-amd/`（`shaders/`、`shaders-gfx11/`、`lang/`）与 `openrr-amd.ini` 完整复制到游戏目录（不能只放单个 `.asi`；直接解压发布压缩包即可），并在 Steam 启动选项设置 `WINEDLLOVERRIDES="dxgi=n,b" %command%`。
 
 > **重要提示**：
 > 1. **切勿将插件改名为 `*-loadlate.asi`**：OptiScaler 会将 `loadlate` 插件放到独立线程并延迟 `LateAsiPluginsDelay`（默认 30 秒）再加载。届时游戏早已完成 NGX 能力查询与 `vkCreateDevice`，OpenRR 无法注册为 DLSSD 提供者或准备 Vulkan 设备。
@@ -152,4 +152,4 @@ bash asi/build/build_asi.sh
 - **[上游 OpenRR (OpenNeuralRendering/OpenRR)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License**（© 2026 OpenNR）：核心 GPU 着色器、引擎、运行时与验证器（完整上游 MIT 许可正文保留于 [THIRD_PARTY.md](THIRD_PARTY.md)）。
 - **其他上游与第三方组件**（`mochizuki0323/DLSSNR-AMD`、OptiScaler Plugin SDK、MinHook、Vulkan-Headers、Mesa RADV/ACO、Noto Sans CJK SC 等）各自保留原有开源许可，详见 [NOTICE](NOTICE) 与 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
-> 本仓库与发布包**不包含**任何 NVIDIA 专有二进制文件（如 `nvngx_dlssd.dll`）、提取的模型权重或 OptiScaler 二进制文件。用户需自行提供合法持有的 `nvngx_dlssd.dll`（`310.9.1`）。
+> 本仓库与发布包**不包含**任何 NVIDIA 专有二进制文件（如 `nvngx_dlssd.dll`）、提取的模型权重或 OptiScaler 二进制文件。用户需自行提供合法持有的 `nvngx_dlssd.dll`（`310.9.1` 或 `310.9.16`）。

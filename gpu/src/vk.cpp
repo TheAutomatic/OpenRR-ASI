@@ -1502,6 +1502,59 @@ Buffer Device::create_host_coherent(VkDeviceSize size, void** map) {
     return create_ex(size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, map);
 }
 
+Buffer Device::create_readback(VkDeviceSize size, void** map) {
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = std::max<VkDeviceSize>(size, 16);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (hosted_ && families_.size() > 1) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = uint32_t(families_.size());
+        bci.pQueueFamilyIndices = families_.data();
+    }
+    check(vkCreateBuffer(dev_, &bci, nullptr, &b.buf), "vkCreateBuffer(readback)");
+    uint32_t mt = UINT32_MAX;
+    try {
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev_, b.buf, &req);
+        const VkMemoryPropertyFlags cached =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        const VkMemoryPropertyFlags coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < memp_.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) && (memp_.memoryTypes[i].propertyFlags & cached) == cached) {
+                mt = i;
+                break;
+            }
+        }
+        if (mt == UINT32_MAX) mt = mem_type(req.memoryTypeBits, coherent);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        check(vkAllocateMemory(dev_, &mai, nullptr, &b.mem), "vkAllocateMemory(readback)");
+        check(vkBindBufferMemory(dev_, b.buf, b.mem, 0), "vkBindBufferMemory(readback)");
+        if (map) check(vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, map), "vkMapMemory(readback)");
+    } catch (...) {
+        if (b.buf) vkDestroyBuffer(dev_, b.buf, nullptr);
+        if (b.mem) vkFreeMemory(dev_, b.mem, nullptr);
+        throw;
+    }
+    mem_types_.emplace_back(b.mem, mt);
+    bytes_ += size;
+    if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
+    return b;
+}
+
+void Device::destroy_readback(Buffer& b) {
+    // When hosted_ or own_fence_pending_, destroy() defers buffer/memory release into Grave and
+    // vkFreeMemory implicitly unmaps on retirement without racing in-flight GPU transfer writes.
+    if (!(hosted_ || own_fence_pending_) && b.mem && dev_ && !vk_device_is_destroyed(dev_)) {
+        vkUnmapMemory(dev_, b.mem);
+    }
+    destroy(b);
+}
+
 void Device::destroy(Buffer& b) {
     if (b.mem) bytes_ -= std::min(bytes_, uint64_t(b.size));
     if ((hosted_ || own_fence_pending_) && (b.buf || b.mem)) {
@@ -2254,6 +2307,50 @@ void Device::update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const 
     if (shader_) barrier_wide();
     transfer_ = true;
     vkCmdUpdateBuffer(cmd_, b.buf, off, size, data);
+}
+
+void Device::copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) {
+    if (!size) return;
+    if (shader_) barrier_wide();
+    VkBufferCopy c{src_off, dst_off, size};
+    vkCmdCopyBuffer(cmd_, src.buf, dst.buf, 1, &c);
+    transfer_ = true;
+}
+
+void Device::flush_readback_host() {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd_, &di);
+}
+
+bool Device::recording_tracked(uint64_t serial) {
+    if (!hosted_) return true;   // standalone submit_own() synchronously waits on fence_
+    if (!serial) return false;
+    if (serial == current_serial_) return bound_cmd_epoch_ != 0;
+    sweep(false);
+    for (const auto& q : active_queries_) {
+        if (q.serial == serial) return q.cmd_epoch != 0;
+    }
+    return true;   // already swept out on confirmed command-buffer retirement
+}
+
+bool Device::recording_retired(uint64_t serial) {
+    if (!hosted_) return !own_fence_pending_;
+    if (!serial) return true;
+    if (serial == current_serial_) return false;
+    sweep(false);
+    return std::none_of(active_queries_.begin(), active_queries_.end(),
+                        [&](const QueryProof& q) { return q.serial == serial; });
+}
+
+bool Device::device_lost() const {
+    return dev_ && vk_device_is_destroyed(dev_);
 }
 
 void Device::bind(VkCommandBuffer c, VkQueryPool q) {

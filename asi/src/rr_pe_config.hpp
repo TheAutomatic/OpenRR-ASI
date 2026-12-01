@@ -25,6 +25,12 @@ struct Config {
     bool use_depth_of_field_guide = false;
     bool use_reflection_motion_vectors = false;
     bool use_layer_opacity_and_motion = false;
+
+    // Hidden [Debug] offline diagnostic frame capture (disabled by default; zero overhead when off)
+    bool capture_enabled = false;
+    std::string capture_dir;     // empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeName>
+    int capture_frames = 16;     // clamped to [1, 60] (16 for bug reports, 36 for training clips)
+    int capture_ref = 1;         // clamped to [0, 2] (0=inputs only, 1=first+last ref, 2=all ref)
 };
 
 int network_mode_level(const std::string& value);

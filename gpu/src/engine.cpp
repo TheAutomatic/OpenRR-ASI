@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: MIT
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "opennr_rr/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
 
 namespace onr {
@@ -453,6 +467,7 @@ void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
         deep_pair_ = !getenv("ONR_RR_DEEP_SERIAL");
         if (const char* q = getenv("ONR_RR_DEEP_PART")) deep_part_ = atoi(q), deep_pair_ = false;
     }
+    cap_init();
 }
 
 void Engine::drop_display_history() {
@@ -471,6 +486,7 @@ void Engine::drop_transparency_history() {
 
 void Engine::destroy() {
     if (!dev_) return;
+    if (cap_.enabled) cap_destroy();
     drop_display_history();
     drop_transparency_history();
     for (auto& i : hist_img_) dev_->destroy(i);
@@ -640,6 +656,28 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         sized_fast_ = fast_;
     }
     if (fast_) fast_layout(pad_, rp, ip, arena_.addr);
+    if (cap_.enabled) {
+        cap_.active_slot = -1;
+        if (need_alloc && cap_.recording) {
+            // Output resolution or backing buffer allocation changed: abort active clip explicitly.
+            // Intra-capacity DRS render changes (!need_alloc) keep recording seamlessly per-frame.
+            char msg[256];
+            std::snprintf(msg, sizeof msg,
+                          "[openrr capture] clip_%04u aborted at frame %u/%u: output/capacity resized (%dx%d -> %dx%d)\n",
+                          cap_.clip_id, cap_.clip_frame, cap_.clip_frames, render.x, render.y, output.x, output.y);
+            cap_.recording = false;
+            cap_.active_clip_dir.clear();
+#ifdef _WIN32
+            OutputDebugStringA(msg);
+            if (cap_.start_frame < 0) {
+                Beep(440, 60);
+                Beep(440, 60);
+            }
+#else
+            std::fputs(msg, stderr);
+#endif
+        }
+    }
     fresh_ = true;
 }
 
@@ -794,6 +832,14 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
     d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
     d.barrier();
+    if (cap_.enabled) {
+        const Buffer& cap_attr_src = (wide && !pair_e8) ? attr_wide_ : attr_;
+        const uint32_t cap_attr_stride = pair_e8 ? (reset_k32 ? 32u : 48u) : (fast_ ? (wide ? 64u : 48u) : 96u);
+        const uint32_t cap_attr_bytes = pair_e8 ? uint32_t(size_t(pad_.x) * pad_.y * (reset_k32 ? 32u : 48u))
+                                                : (fast_ ? uint32_t(size_t(pad_.x) * pad_.y * (wide ? 64u : 48u))
+                                                         : uint32_t(size_t(f.render.x) * f.render.y * 96u));
+        cap_begin_frame(f, reset, pair_e8, wide, reset_k32, cap_attr_src, cap_attr_stride, cap_attr_bytes, cur, old);
+    }
     {
         const StageWeights& s = W.enc[0];
         const StageBufs& b = enc_[0];
@@ -903,6 +949,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         bt = dec1_l_[l].tensor.addr, bd = dec1_l_[l].dfn.addr;
         if (deep && l == DL) bt = deep_t_[drt].addr, bd = deep_d_[drd].addr;
     }
+    if (cap_.enabled) cap_after_head(cur);
     if (dfn_out) {
         DfnExportPC e{dec1_l_[0].dfn.addr, blk_.addr, dfn_out, f.render, pad_.x, dfn_pitch, dfn_half ? 1u : 0u};
         d.dispatch((frame_lite_ && lk_->has("dfn_export") ? *lk_ : K)["dfn_export"], &e, sizeof e, div_up(f.render.x, 16), div_up(f.render.y, 16));
@@ -927,6 +974,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     if (tile_late_ || edit == DfnEdit::loop) {
         K.post_tile(d, PostTilePC{dec1_l_[0].dfn.addr, ajab_.addr, aniso_.addr, tile_.addr, f.render, pad_.x});
         d.barrier();
+        if (cap_.enabled) cap_after_post_tile();
     }
     tile_late_ = false;
     if (edit == DfnEdit::display) import();
@@ -964,6 +1012,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
         (lite_post && lk_->has("post_f") ? *lk_ : K).post(d, pp, fix_, fast_);
     }
     d.barrier();
+    if (cap_.enabled) cap_after_post();
     const DownsamplePC ds{frg_.addr, fb_.addr, out, blk_.addr, internal_, f.output, {0, 0}, f.output, internal_, {0, internal_.x}};
     // out_image_: out is the origin x | y << 16 in the D3D12 output texture, written by the d3d_ variants
     const bool img = out_image_ && k_->has("d3d_downsample") && k_->has("d3d_downsample_tl");
@@ -1006,6 +1055,645 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     prev_jitter_[0] = f.jitter[0], prev_jitter_[1] = f.jitter[1];
     fresh_ = false;
     ++frame_;
+}
+
+namespace {
+
+std::mutex g_cap_cfg_mutex;
+CaptureConfig g_cap_cfg{};
+
+void cap_debug_log(const char* msg) {
+#ifdef _WIN32
+    OutputDebugStringA(msg);
+#else
+    std::fputs(msg, stderr);
+#endif
+}
+
+std::string cap_trim_quotes(std::string s) {
+    const auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = s.substr(1, s.size() - 2);
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+    }
+    return s;
+}
+
+std::string cap_lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string cap_wstr_to_u8(const wchar_t* ws) {
+#ifdef _WIN32
+    if (!ws || !*ws) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(size_t(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+    return out;
+#else
+    (void)ws;
+    return {};
+#endif
+}
+
+std::string cap_env_u8(const char* name, const wchar_t* wname) {
+#ifdef _WIN32
+    (void)name;
+    if (const wchar_t* wv = _wgetenv(wname); wv && *wv) return cap_trim_quotes(cap_wstr_to_u8(wv));
+    return {};
+#else
+    (void)wname;
+    if (const char* v = std::getenv(name); v && *v) return cap_trim_quotes(std::string(v));
+    return {};
+#endif
+}
+
+std::string cap_exe_stem_u8() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, DWORD(std::size(buf)));
+    if (n > 0 && n < std::size(buf)) {
+        std::filesystem::path p(buf);
+        std::string stem = path_to_u8(p.stem());
+        for (char& c : stem) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+                c = '_';
+        }
+        if (!stem.empty()) return stem;
+    }
+#endif
+    return "game";
+}
+
+std::filesystem::path cap_clip_dir_path(const std::string& base_dir, uint32_t clip_id) {
+    char name[32];
+    std::snprintf(name, sizeof name, "clip_%04u", clip_id);
+    return u8_to_path(base_dir) / name;
+}
+
+uint64_t cap_align256(uint64_t n) { return (n + 255ull) & ~255ull; }
+
+bool cap_has_enough_space(const std::string& base_dir, uint64_t min_free_bytes, uint64_t& avail_out) {
+    avail_out = 0;
+    if (min_free_bytes == 0) return true;
+    std::error_code ec;
+    std::filesystem::path probe = u8_to_path(base_dir);
+    std::filesystem::create_directories(probe, ec);
+    ec.clear();
+    while (!probe.empty() && !std::filesystem::exists(probe, ec)) {
+        auto parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+        ec.clear();
+    }
+    if (probe.empty()) return false;
+    const auto sp = std::filesystem::space(probe, ec);
+    if (ec) return false;
+    avail_out = static_cast<uint64_t>(sp.available);
+    return avail_out >= min_free_bytes;
+}
+
+}  // namespace
+
+void set_capture_config(const CaptureConfig& cfg) {
+    std::lock_guard<std::mutex> lock(g_cap_cfg_mutex);
+    g_cap_cfg = cfg;
+}
+
+CaptureConfig get_capture_config() {
+    std::lock_guard<std::mutex> lock(g_cap_cfg_mutex);
+    return g_cap_cfg;
+}
+
+std::string resolve_capture_dir(const std::string& configured_dir) {
+    const std::string cleaned = cap_trim_quotes(configured_dir);
+    if (!cleaned.empty() && cap_lower(cleaned) != "auto") return cleaned;
+    std::string base = cap_env_u8("LOCALAPPDATA", L"LOCALAPPDATA");
+    if (base.empty()) base = cap_env_u8("TEMP", L"TEMP");
+    if (base.empty()) return {};
+    const auto p = u8_to_path(base) / "OpenRR" / "captures" / u8_to_path(cap_exe_stem_u8());
+    return path_to_u8(p);
+}
+
+uint64_t estimate_capture_clip_bytes(I2 render, I2 pad, I2 internal, uint32_t frames, int ref_mode, bool fast, bool pair_e8, bool wide) {
+    if (!frames || render.x <= 0 || render.y <= 0 || pad.x <= 0 || pad.y <= 0 || internal.x <= 0 || internal.y <= 0) return 0;
+    const uint64_t p0 = uint64_t(pad.x) * uint64_t(pad.y);
+    const uint64_t rp = uint64_t(render.x) * uint64_t(render.y);
+    const uint64_t ip = uint64_t(internal.x) * uint64_t(internal.y);
+    const uint64_t attr_bytes = pair_e8 ? (p0 * 48ull) : (fast ? (p0 * (wide ? 64ull : 48ull)) : (rp * 96ull));
+    const uint64_t per_frame_base = 512ull + attr_bytes + p0 * 8ull + rp * 8ull + rp * 4ull + rp * 4ull + 16ull;
+    const uint64_t per_ref_extra = rp * 24ull + rp * 4ull + rp * 4ull + ip * 4ull + ip * 2ull;
+    const uint32_t ref_frames = (ref_mode >= 2) ? frames : (ref_mode == 1 ? std::min<uint32_t>(frames, 2u) : 0u);
+    const uint64_t hist_in_bytes = (ref_mode >= 1) ? (ip * 8ull) : 0ull;
+    return uint64_t(frames) * per_frame_base + uint64_t(ref_frames) * per_ref_extra + hist_in_bytes;
+}
+
+bool reserve_exclusive_clip_dir(const std::string& base_dir, uint32_t& next_clip_id, uint32_t& out_clip_id, std::string& out_dir_u8) {
+    out_dir_u8.clear();
+    if (base_dir.empty()) return false;
+    std::error_code ec;
+    const auto root = u8_to_path(base_dir);
+    std::filesystem::create_directories(root, ec);
+    if (ec && !std::filesystem::is_directory(root, ec)) return false;
+    for (uint32_t id = next_clip_id; id < 10000u; ++id) {
+        const auto cand = cap_clip_dir_path(base_dir, id);
+        ec.clear();
+        if (std::filesystem::create_directory(cand, ec)) {
+            out_clip_id = id;
+            next_clip_id = id + 1u;
+            out_dir_u8 = path_to_u8(cand);
+            return true;
+        }
+        if (ec) {
+            std::error_code ec2;
+            if (!std::filesystem::exists(cand, ec2)) return false;   // real filesystem/permission failure
+        }
+    }
+    return false;
+}
+
+void Engine::cap_init() {
+    cap_ = CaptureState{};
+    const std::string env_dir = cap_env_u8("ONR_RR_CAPTURE_DIR", L"ONR_RR_CAPTURE_DIR");
+    if (!env_dir.empty()) {
+        const std::string resolved = resolve_capture_dir(env_dir);
+        if (resolved.empty()) return;
+        cap_.enabled = true;
+        cap_.dir = resolved;
+        cap_.clip_frames = kCaptureDefaultFrames;
+        cap_.start_frame = -1;
+        cap_.ref_mode = 1;
+        cap_.min_free_bytes = kCaptureDefaultMinFreeBytes;
+        if (const char* s = std::getenv("ONR_RR_CAPTURE_FRAMES"); s && *s) {
+            const long v = std::strtol(s, nullptr, 10);
+            cap_.clip_frames = uint32_t(std::clamp<long>(v, kCaptureMinFrames, kCaptureMaxFrames));
+        }
+        if (const char* s = std::getenv("ONR_RR_CAPTURE_START"); s && *s) {
+            cap_.start_frame = std::strtoll(s, nullptr, 10);
+        }
+        if (const char* s = std::getenv("ONR_RR_CAPTURE_REF"); s && *s) {
+            const long v = std::strtol(s, nullptr, 10);
+            cap_.ref_mode = int(std::clamp<long>(v, 0, 2));
+        }
+        if (const char* s = std::getenv("ONR_RR_CAPTURE_MIN_FREE_GB"); s && *s) {
+            const long v = std::strtol(s, nullptr, 10);
+            if (v >= 0 && v <= 1024) cap_.min_free_bytes = uint64_t(v) * 1024ull * 1024ull * 1024ull;
+        }
+    } else {
+        const CaptureConfig cfg = get_capture_config();
+        if (!cfg.enabled) return;
+        const std::string resolved = resolve_capture_dir(cfg.dir);
+        if (resolved.empty()) return;
+        cap_.enabled = true;
+        cap_.dir = resolved;
+        cap_.clip_frames = uint32_t(std::clamp(cfg.frames, kCaptureMinFrames, kCaptureMaxFrames));
+        cap_.start_frame = cfg.start_frame;
+        cap_.ref_mode = std::clamp(cfg.ref_mode, 0, 2);
+        cap_.min_free_bytes = cfg.min_free_bytes;
+    }
+
+    try {
+        const uint32_t sentinel_words[4] = {kCapDoneMagic, kCapDoneMagic, kCapDoneMagic, kCapDoneMagic};
+        cap_.done_buf = dev_->create(sizeof(sentinel_words));
+        dev_->upload(cap_.done_buf, sentinel_words, sizeof(sentinel_words));
+    } catch (...) {
+        cap_.enabled = false;
+        return;
+    }
+
+    char msg[512];
+    std::snprintf(msg, sizeof msg, "[openrr capture] armed dir=%s frames=%u start=%lld ref=%d min_free_gb=%.1f\n",
+                  cap_.dir.c_str(), cap_.clip_frames, static_cast<long long>(cap_.start_frame), cap_.ref_mode,
+                  double(cap_.min_free_bytes) / double(1024ull * 1024ull * 1024ull));
+    cap_debug_log(msg);
+}
+
+void Engine::cap_destroy() {
+    if (!cap_.enabled) return;
+    cap_.recording = false;
+    cap_drain_ready(true);
+    for (uint32_t i = 0; i < kCapRing; ++i) {
+        auto& s = cap_.ring[i];
+        if (dev_ && (s.buf.res || s.buf.buf)) dev_->destroy_readback(s.buf);
+        s.buf = Buffer{};
+        s.map = nullptr;
+        s.clip_dir.clear();
+        s.serial = 0;
+        s.pending = false;
+        s.tracked = false;
+        s.post_recorded = false;
+        s.sentinel_written = false;
+        s.deferred_tile = false;
+    }
+    if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) dev_->destroy(cap_.done_buf);
+    cap_.done_buf = Buffer{};
+    cap_.pending_count = 0;
+    cap_.active_slot = -1;
+    cap_.recording = false;
+    cap_.clip_report_pending = false;
+    cap_.active_clip_dir.clear();
+    cap_.clip_report_dir.clear();
+}
+
+bool Engine::cap_resolve_buf(const Buffer& b, const Buffer*& out_buf, VkDeviceSize& out_off, VkDeviceSize copy_bytes) const {
+    if (b.res || b.buf) {
+        if (copy_bytes > b.size) return false;
+        out_buf = &b;
+        out_off = 0;
+        return true;
+    }
+    if ((arena_.res || arena_.buf) && b.addr >= arena_.addr) {
+        const VkDeviceSize off = b.addr - arena_.addr;
+        if (off <= arena_.size && copy_bytes <= arena_.size - off) {
+            out_buf = &arena_;
+            out_off = off;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Engine::cap_write_slot(CapSlot& s) {
+    if (!s.map || s.clip_dir.empty()) return false;
+    try {
+        const auto clip_dir = u8_to_path(s.clip_dir);
+        std::error_code ec;
+        if (!std::filesystem::is_directory(clip_dir, ec)) return false;
+
+        uint64_t foff = sizeof(CapHeader);
+        for (uint32_t i = 0; i < s.hdr.blob_count; ++i) {
+            s.hdr.blobs[i].offset = foff;
+            foff += s.hdr.blobs[i].bytes;
+        }
+
+        char fname[64];
+        std::snprintf(fname, sizeof fname, "frame_%04u.onrcap", s.hdr.clip_frame);
+        const auto final_path = clip_dir / fname;
+        auto tmp_path = final_path;
+        tmp_path += ".tmp";
+
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            out.write(reinterpret_cast<const char*>(&s.hdr), sizeof(CapHeader));
+            const auto* base = static_cast<const char*>(s.map);
+            for (uint32_t i = 0; i < s.hdr.blob_count; ++i) {
+                out.write(base + s.rb_off[i], std::streamsize(s.hdr.blobs[i].bytes));
+            }
+            out.flush();
+            if (!out) {
+                out.close();
+                std::filesystem::remove(tmp_path, ec);
+                return false;
+            }
+        }
+        // Never overwrite an already-written frame file: atomic non-replacing rename.
+#ifdef _WIN32
+        if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), 0)) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+#else
+        if (std::filesystem::exists(final_path, ec)) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        std::filesystem::rename(tmp_path, final_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+#endif
+
+        ++cap_.clip_written_frames;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void Engine::cap_drain_ready(bool at_destroy) {
+    if (cap_.pending_count > 0) {
+        const bool dev_lost = dev_ && dev_->device_lost();
+        const uint64_t cur_serial = dev_ ? dev_->recording_serial() : 0;
+        for (uint32_t step = 0; step < kCapRing; ++step) {
+            const uint32_t idx = (cap_.ring_cursor + step) % kCapRing;
+            auto& s = cap_.ring[idx];
+            if (!s.pending) continue;
+
+            bool sentinel_ok = false;
+            if (s.tracked) {
+                // Confirm GPU retirement (Destroy() contract requires GPU idle, or device loss) BEFORE
+                // dereferencing s.map to avoid reading readback memory while GPU writes may still be in flight.
+                const bool retired = at_destroy || (dev_ && dev_->recording_retired(s.serial)) || dev_lost;
+                if (!retired) continue;
+                sentinel_ok = s.map && s.sentinel_written &&
+                              (*reinterpret_cast<const volatile uint32_t*>(s.map) == kCapDoneMagic);
+            } else {
+                // Unhooked standalone/synchronous callers only (e.g. openrr_bench, which waits per frame;
+                // all live game ASI sessions use tracked allocator/command-buffer retirement hooks above).
+                // Never inspect the currently-recording serial; wait for the post-barrier GPU sentinel.
+                if (!at_destroy && s.serial != 0 && s.serial == cur_serial) continue;
+                sentinel_ok = s.map && s.sentinel_written &&
+                              (*reinterpret_cast<const volatile uint32_t*>(s.map) == kCapDoneMagic);
+                if (!at_destroy && !sentinel_ok && !dev_lost) continue;
+            }
+
+            if (s.post_recorded && sentinel_ok) {
+                if (!cap_write_slot(s)) {
+                    cap_.recording = false;
+                    if (!cap_.io_error_logged) {
+                        cap_.io_error_logged = true;
+                        cap_debug_log("[openrr capture] write error: aborting active clip safely\n");
+                    }
+                }
+            } else if (s.post_recorded && !sentinel_ok) {
+                char msg[256];
+                std::snprintf(msg, sizeof msg,
+                              "[openrr capture] skipped unexecuted/discarded GPU slot (clip_%04u frame %u)\n",
+                              s.hdr.clip_id, s.hdr.clip_frame);
+                cap_debug_log(msg);
+            }
+            if (s.map) *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
+            s.clip_dir.clear();
+            s.serial = 0;
+            s.pending = false;
+            s.tracked = false;
+            s.post_recorded = false;
+            s.sentinel_written = false;
+            s.deferred_tile = false;
+            if (cap_.pending_count > 0) --cap_.pending_count;
+        }
+    }
+
+    // Settle clip status only after recording ends AND every pending slot in the ring has drained,
+    // so out-of-order retirement of the last frame never falsely reports a complete clip as incomplete.
+    if (cap_.clip_report_pending && !cap_.recording && cap_.pending_count == 0) {
+        cap_.clip_report_pending = false;
+        char msg[512];
+        if (cap_.clip_written_frames == cap_.clip_frames) {
+            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u complete (%u/%u frames) -> %s\n",
+                          cap_.clip_id, cap_.clip_written_frames, cap_.clip_frames, cap_.clip_report_dir.c_str());
+            cap_debug_log(msg);
+#ifdef _WIN32
+            if (cap_.start_frame < 0) Beep(1320, 70);
+#endif
+        } else {
+            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u incomplete (wrote %u/%u frames) -> %s\n",
+                          cap_.clip_id, cap_.clip_written_frames, cap_.clip_frames, cap_.clip_report_dir.c_str());
+            cap_debug_log(msg);
+#ifdef _WIN32
+            if (cap_.start_frame < 0) {
+                Beep(440, 60);
+                Beep(440, 60);
+            }
+#endif
+        }
+        cap_.clip_report_dir.clear();
+    }
+}
+
+void Engine::cap_copy_blob(CapSlot& s, uint32_t blob_id, const Buffer& src, uint32_t bytes) {
+    if (!bytes || s.hdr.blob_count >= 12u || !dev_) return;
+    const Buffer* src_buf = nullptr;
+    VkDeviceSize src_off = 0;
+    if (!cap_resolve_buf(src, src_buf, src_off, bytes)) return;
+    const uint64_t dst_off = cap_align256(s.total_rb_bytes);
+    if (dst_off + bytes > s.buf.size) return;
+    dev_->copy_recorded(*src_buf, src_off, s.buf, dst_off, bytes);
+    const uint32_t i = s.hdr.blob_count++;
+    s.hdr.blobs[i] = CapBlobDesc{blob_id, bytes, 0};
+    s.rb_off[i] = dst_off;
+    s.total_rb_bytes = dst_off + bytes;
+}
+
+void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, bool wide, bool reset_k32,
+                             const Buffer& attr_src, uint32_t attr_stride, uint32_t attr_bytes, int cur, int old) {
+    cap_.active_slot = -1;
+    if (cap_.pending_count > 0 || (cap_.clip_report_pending && !cap_.recording)) cap_drain_ready(false);
+
+    if (!cap_.recording) {
+        bool start_now = false;
+        if (cap_.start_frame >= 0) {
+            if (!cap_.auto_triggered && frame_ == uint64_t(cap_.start_frame)) {
+                cap_.auto_triggered = true;
+                start_now = true;
+            }
+        } else {
+#ifdef _WIN32
+            const bool combo_down = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                                    ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
+                                    ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
+            start_now = combo_down && !cap_.hotkey_prev;
+            cap_.hotkey_prev = combo_down;
+#endif
+        }
+        if (start_now && cap_.pending_count == 0) {
+            // Estimate worst-case clip size using DRS max allocated render extent AND worst-case
+            // wide attribute layout (pair_e8=false, wide=true -> 64 B/px on fast, 96 B/px on legacy)
+            // so mid-clip DRS upscale or transparent/SSS wide-attr switches never bypass the reserve.
+            const I2 max_r = {std::max(render_.x, alloc_render_.x), std::max(render_.y, alloc_render_.y)};
+            const I2 max_p = {(max_r.x + 31) & ~31, (max_r.y + 31) & ~31};
+            const uint64_t est_bytes = estimate_capture_clip_bytes(max_r, max_p, internal_, cap_.clip_frames, cap_.ref_mode, fast_, /*pair_e8=*/false, /*wide=*/true);
+            const uint64_t req_bytes = (UINT64_MAX - est_bytes < cap_.min_free_bytes) ? UINT64_MAX : (est_bytes + cap_.min_free_bytes);
+            uint64_t avail = 0;
+            if (!cap_has_enough_space(cap_.dir, req_bytes, avail)) {
+                char msg[512];
+                std::snprintf(msg, sizeof msg,
+                              "[openrr capture] refused: free %.2f GiB < estimated clip %.2f GiB + reserve %.2f GiB on %s\n",
+                              double(avail) / double(1024ull * 1024ull * 1024ull),
+                              double(est_bytes) / double(1024ull * 1024ull * 1024ull),
+                              double(cap_.min_free_bytes) / double(1024ull * 1024ull * 1024ull), cap_.dir.c_str());
+                cap_debug_log(msg);
+#ifdef _WIN32
+                if (cap_.start_frame < 0) {
+                    Beep(440, 60);
+                    Beep(440, 60);
+                }
+#endif
+                return;
+            }
+            uint32_t reserved_id = 0;
+            std::string reserved_dir;
+            if (!reserve_exclusive_clip_dir(cap_.dir, cap_.next_clip_id, reserved_id, reserved_dir)) {
+                cap_debug_log("[openrr capture] refused: failed to atomically reserve exclusive clip directory\n");
+#ifdef _WIN32
+                if (cap_.start_frame < 0) {
+                    Beep(440, 60);
+                    Beep(440, 60);
+                }
+#endif
+                return;
+            }
+            cap_.clip_id = reserved_id;
+            cap_.active_clip_dir = std::move(reserved_dir);
+            cap_.clip_report_dir = cap_.active_clip_dir;
+            cap_.clip_frame = 0;
+            cap_.clip_written_frames = 0;
+            cap_.io_error_logged = false;
+            cap_.recording = true;
+            cap_.clip_report_pending = true;
+            char msg[512];
+            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u start (%ux%u -> %ux%u, frames=%u, ref=%d, est=%.2f GiB) -> %s\n",
+                          cap_.clip_id, render_.x, render_.y, output_.x, output_.y, cap_.clip_frames, cap_.ref_mode,
+                          double(est_bytes) / double(1024ull * 1024ull * 1024ull), cap_.active_clip_dir.c_str());
+            cap_debug_log(msg);
+#ifdef _WIN32
+            if (cap_.start_frame < 0) Beep(880, 70);
+#endif
+        }
+    }
+    if (!cap_.recording) return;
+
+    // Pick a retired/free slot; never overwrite a slot whose GPU copy has not retired yet.
+    int free_idx = -1;
+    for (uint32_t step = 0; step < kCapRing; ++step) {
+        const uint32_t cand = (cap_.ring_cursor + step) % kCapRing;
+        if (!cap_.ring[cand].pending) {
+            free_idx = int(cand);
+            break;
+        }
+    }
+    if (free_idx < 0) return;
+    CapSlot& s = cap_.ring[free_idx];
+
+    const bool is_first = (cap_.clip_frame == 0);
+    const bool is_last = (cap_.clip_frame + 1u >= cap_.clip_frames);
+    const bool want_ref = (cap_.ref_mode == 2) || (cap_.ref_mode == 1 && (is_first || is_last));
+    const bool want_hist_in = want_ref && is_first;
+
+    const uint64_t p0 = uint64_t(pad_.x) * uint64_t(pad_.y);
+    const uint64_t rp = uint64_t(render_.x) * uint64_t(render_.y);
+    const uint64_t ip = uint64_t(internal_.x) * uint64_t(internal_.y);
+
+    const uint64_t max_attr_bytes = std::max<uint64_t>(
+        attr_bytes,
+        pair_e8 ? (p0 * 48ull) : (fast_ ? (p0 * (wide ? 64ull : 48ull)) : (rp * 96ull)));
+    // First 256 bytes hold the GPU-written 4-byte completion sentinel (offset 0); blobs start at offset 256.
+    uint64_t need = 256ull + cap_align256(max_attr_bytes) + cap_align256(p0 * 8ull) + cap_align256(rp * 8ull) +
+                    cap_align256(rp * 4ull) + cap_align256(rp * 4ull) + cap_align256(16ull);
+    if (want_hist_in) need += cap_align256(ip * 8ull);
+    if (want_ref) need += cap_align256(rp * 24ull) + cap_align256(rp * 4ull) + cap_align256(rp * 4ull) +
+                          cap_align256(ip * 4ull) + cap_align256(ip * 2ull);
+
+    try {
+        if (s.buf.size < need) {
+            if (s.buf.res || s.buf.buf) dev_->destroy_readback(s.buf);
+            s.map = nullptr;
+            s.buf = dev_->create_readback(need, &s.map);
+        }
+    } catch (...) {
+        s.map = nullptr;
+        cap_.recording = false;
+        return;
+    }
+
+    // Clear completion sentinel before recording any GPU copies into this slot.
+    *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
+
+    std::memset(&s.hdr, 0, sizeof(s.hdr));
+    std::memcpy(s.hdr.magic, "ONRCAP01", 8);
+    s.hdr.version = 1u;
+    s.hdr.clip_id = cap_.clip_id;
+    s.hdr.clip_frame = cap_.clip_frame;
+    s.hdr.flags = (reset ? 1u : 0u) | (fast_ ? 2u : 0u) | (frame_lite_ ? 4u : 0u) | (pair_e8 ? 8u : 0u) |
+                  (wide ? 16u : 0u) | (reset_k32 ? 32u : 0u) | (want_ref ? 64u : 0u) | (want_hist_in ? 128u : 0u);
+    s.hdr.engine_frame = frame_;
+    s.hdr.render_w = render_.x;
+    s.hdr.render_h = render_.y;
+    s.hdr.output_w = output_.x;
+    s.hdr.output_h = output_.y;
+    s.hdr.pad_w = pad_.x;
+    s.hdr.pad_h = pad_.y;
+    s.hdr.internal_w = internal_.x;
+    s.hdr.internal_h = internal_.y;
+    s.hdr.ds_w = ds_.x;
+    s.hdr.ds_h = ds_.y;
+    s.hdr.jitter[0] = f.jitter[0];
+    s.hdr.jitter[1] = f.jitter[1];
+    s.hdr.prev_jitter[0] = prev_jitter_[0];
+    s.hdr.prev_jitter[1] = prev_jitter_[1];
+    s.hdr.mv_scale[0] = f.mv_scale[0];
+    s.hdr.mv_scale[1] = f.mv_scale[1];
+    s.hdr.post_gate = w_->post_gate;
+    s.hdr.head_k_scale = w_->head_k_scale;
+    s.hdr.head_k_tanh = w_->head_k_tanh;
+    s.hdr.depth_sign = f.depth_sign;
+    s.hdr.attr_stride_bytes = attr_stride;
+    s.hdr.blob_count = 0;
+
+    s.clip_dir = cap_.active_clip_dir;
+    s.serial = 0;
+    s.tracked = false;
+    s.total_rb_bytes = 256ull;   // blobs start at offset 256; offset 0 holds the GPU completion sentinel
+    s.post_recorded = false;
+    s.sentinel_written = false;
+    s.deferred_tile = false;
+    cap_.active_slot = free_idx;
+
+    cap_copy_blob(s, 1u, attr_src, attr_bytes);
+    cap_copy_blob(s, 2u, img_, uint32_t(p0 * 8ull));
+    cap_copy_blob(s, 3u, pmv2_[cur], uint32_t(rp * 8ull));
+    cap_copy_blob(s, 4u, ero_, uint32_t(rp * 4ull));
+    cap_copy_blob(s, 5u, nond_, uint32_t(rp * 4ull));
+    cap_copy_blob(s, 6u, blk_, 16u);
+    if (want_hist_in) cap_copy_blob(s, 12u, hist_[old], uint32_t(ip * 8ull));
+}
+
+void Engine::cap_after_head(int cur) {
+    if (cap_.active_slot < 0) return;
+    CapSlot& s = cap_.ring[cap_.active_slot];
+    if ((s.hdr.flags & 64u) == 0u) return;
+    const uint32_t rp = uint32_t(render_.x) * uint32_t(render_.y);
+    if (!tile_late_) cap_copy_blob(s, 7u, tile_, rp * 24u);
+    else s.deferred_tile = true;
+    cap_copy_blob(s, 8u, mvf_, rp * 4u);
+    cap_copy_blob(s, 9u, hidden_[cur], rp * 4u);
+}
+
+void Engine::cap_after_post_tile() {
+    if (cap_.active_slot < 0) return;
+    CapSlot& s = cap_.ring[cap_.active_slot];
+    if (!s.deferred_tile) return;
+    s.deferred_tile = false;
+    const uint32_t rp = uint32_t(render_.x) * uint32_t(render_.y);
+    cap_copy_blob(s, 7u, tile_, rp * 24u);
+}
+
+void Engine::cap_after_post() {
+    if (cap_.active_slot < 0) return;
+    CapSlot& s = cap_.ring[cap_.active_slot];
+    if ((s.hdr.flags & 64u) != 0u) {
+        const uint32_t ip = uint32_t(internal_.x) * uint32_t(internal_.y);
+        cap_copy_blob(s, 10u, frg_, ip * 4u);
+        cap_copy_blob(s, 11u, fb_, ip * 2u);
+    }
+    // Order all prior data copies before writing the GPU completion sentinel, then establish
+    // the TRANSFER_WRITE -> HOST_READ memory dependency (Vulkan).
+    if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) {
+        dev_->barrier_wide();
+        dev_->copy_recorded(cap_.done_buf, 0, s.buf, 0, 4u);
+        dev_->flush_readback_host();
+        s.sentinel_written = true;
+    }
+    s.serial = dev_ ? dev_->recording_serial() : 0;
+    s.tracked = dev_ && dev_->recording_tracked(s.serial);
+    s.post_recorded = true;
+    s.pending = true;
+    ++cap_.pending_count;
+    cap_.ring_cursor = (uint32_t(cap_.active_slot) + 1u) % kCapRing;
+    cap_.active_slot = -1;
+    ++cap_.clip_frame;
+    if (cap_.clip_frame >= cap_.clip_frames) {
+        cap_.recording = false;
+        cap_.active_clip_dir.clear();
+    }
 }
 
 }  // namespace onr

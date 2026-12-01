@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > **Source-Available · Completely Free · No Resale or Stripped Attribution**: Original works, modifications, the standalone ASI plugin, packaging tools, and compiled release binaries by `TheAutomatic` in this repository are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** for personal, noncommercial use only—commercial resale, paid bundles/groups/downloads, and paid installation services are strictly prohibited. **Noncommercial forks and derivative works must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve attribution for the original author (`TheAutomatic`), all upstream authors (including [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR) and [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), the official repository URL, and all `Required Notice:` lines; stripping attribution or altering binary metadata/version numbers to claim original authorship is prohibited. If you paid for this tool, request a refund immediately! See [License](#license).
 
-This repository is a **standalone OptiScaler `.asi` plugin fork** based on [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR). It runs NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll` 310.9.1) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs.
+This repository is a **standalone OptiScaler `.asi` plugin fork** based on [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR). It runs NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll` 310.9.1 / 310.9.16) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs.
 
 For details about the OpenRR network reimplementation, RDNA4 shader architecture, clean-room validation methodology, and benchmarks, see the upstream **[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** repository.
 
@@ -43,7 +43,7 @@ Switch live at runtime from OptiScaler's `PLUGINS -> OpenRR` tab or via `[OpenRR
 ### 2. Native OptiScaler DLSSD provider, state restoration, and multiple backends
 
 - **Native `OptiProvider_Dlssd` integration**: registers `"OpenRR"` directly with OptiScaler Plugin API v3 instead of hooking external `NVSDK_NGX_*` exports. OptiScaler handles upstream input routing, Streamline `sl.dlss_d` spoofing, and downstream `OptiFG` / `XeFG` / `HUDfix` / `OutputScaling` / `RCAS`; switch providers live in OptiScaler's `Upscalers -> RR Upscaler` menu (`auto` selects OpenRR automatically on AMD GPUs).
-- **Lightweight capability detection**: the first capability query performs a lightweight synchronous check of `nvngx_dlssd.dll` 310.9.1 and instance-level Vulkan features with a 30-second cache for failed checks. Weight parsing and pipeline compilation run on a background thread after `CreateFeature` to avoid blocking the game main thread.
+- **Lightweight capability detection**: the first capability query performs a lightweight synchronous check of `nvngx_dlssd.dll` 310.9.1 / 310.9.16 and instance-level Vulkan features with a 30-second cache for failed checks. Weight parsing and pipeline compilation run on a background thread after `CreateFeature` to avoid blocking the game main thread.
 - **Non-intrusive compute state restoration for D3D12 Direct**: never calls `SetDescriptorHeaps` or touches graphics root state during recording (descriptors are read directly via raw GPU addresses in root constants). Uses MinHook to intercept underlying `D3D12Core` functions as soon as a D3D12 device is discovered, without modifying object vtables—observing host heap switches read-only to invalidate stale table handles, and restoring the compute root signature, all compute root arguments (descriptor tables, CBVs, SRVs, UAVs, and 32-bit root constants), and the PSO / state object after `Record`. Supports games such as Resident Evil 9 (`re9.exe`) and 007 First Light natively.
 - **Automatic D3D12 ↔ Vulkan fallback and bridge hardening**: when direct ELF execution through `amdxc64.dll` is unavailable (for example, Linux vkd3d-proton), or when `Backend = vulkan` is selected, uses command-list splitting and Vulkan shared-resource interoperability. Includes protection against recursive fallback and rejection rules for split barriers, enhanced barriers, RTAS, and meta commands.
 - **Native Vulkan games (`RecordVk`)**: watches for late loading of `vulkan-1.dll` through `LdrRegisterDllNotification`. Injects the required extensions, features, and a separate compute queue during the game's `vkCreateDevice`, and refuses feature creation cleanly if the device was not prepared.
@@ -76,7 +76,7 @@ These fixes have separate commits to make upstream integration easier.
   - **Linux Wine / Proton (Mesa RADV >= 26.3)**: uses system Mesa RADV directly (no custom `libvulkan_radeon.so` or wrapper script needed); RDNA4 runs native RADV ACO with in-memory `SpvDecorationNoContraction` hardening on `shaders/` via `winevulkan.dll` and `vkd3d-proton` `RecordVk` interop.
   - **RDNA3 / RDNA3.5 (RX 7000 series / 780M, `gfx11`)**: fixed separate `shaders-gfx11/` FP16 / LLPC path.
 - **Vulkan**: Vulkan 1.3 with `hostQueryReset` and `scalarBlockLayout`.
-- **Model weights**: `nvngx_dlssd.dll` version **310.9.1** is required.
+- **Model weights**: `nvngx_dlssd.dll` version **310.9.1** or **310.9.16** is required.
 
 ---
 
@@ -100,7 +100,7 @@ Place the build artifacts (the 440-file unified `stage/` package, or extract `di
 | `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
 | `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `103` deduplicated `.nrp` files (covering all `109` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
 | `openrr-amd/lang/`, `openrr-amd/OpenRR_*.{txt,md}` | `openrr-amd/lang/` (translations & `fonts/`) plus `OpenRR_LICENSE.txt`, `OpenRR_NOTICE.txt`, and `OpenRR_THIRD_PARTY.md` inside `openrr-amd/` |
-| `nvngx_dlssd.dll` (**310.9.1**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
+| `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
 
 Enable ASI plugin loading in `OptiScaler.ini` (disabled by default in OptiScaler):
 
@@ -113,7 +113,7 @@ LoadAsiPlugins=true
 
 - The exact same unified release package runs on Linux Wine / Proton as long as **system Mesa RADV >= 26.3** is installed — no custom `libvulkan_radeon.so`, `with_mesa263.sh` launcher, or `VK_ICD_FILENAMES` override is required.
 - OpenRR resolves Vulkan via `winevulkan.dll`, uses native `vkd3d-proton` `RecordVk` interop, applies in-memory `SpvDecorationNoContraction` hardening to `shaders/*.spv`, and skips Windows PAL `aco/*.nrp` binaries automatically.
-- Alongside OptiScaler v0.10 nightly (`dxgi.dll`, `OptiScaler.ini` with `LoadAsiPlugins=true`) and `nvngx_dlssd.dll` (**310.9.1**), copy **`OptiScaler/plugins/openrr-amd.asi`** (keep exact `OptiScaler` casing on case-sensitive Linux filesystems so extracting merges into OptiScaler v0.10's `OptiScaler/plugins/` directory), `openrr-amd/` (`shaders/`, `shaders-gfx11/`, `lang/`), and `openrr-amd.ini` into the game directory (not a standalone `.asi`; extracting the release zip handles all paths automatically), and set Steam launch options to `WINEDLLOVERRIDES="dxgi=n,b" %command%`.
+- Alongside OptiScaler v0.10 nightly (`dxgi.dll`, `OptiScaler.ini` with `LoadAsiPlugins=true`) and `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**), copy **`OptiScaler/plugins/openrr-amd.asi`** (keep exact `OptiScaler` casing on case-sensitive Linux filesystems so extracting merges into OptiScaler v0.10's `OptiScaler/plugins/` directory), `openrr-amd/` (`shaders/`, `shaders-gfx11/`, `lang/`), and `openrr-amd.ini` into the game directory (not a standalone `.asi`; extracting the release zip handles all paths automatically), and set Steam launch options to `WINEDLLOVERRIDES="dxgi=n,b" %command%`.
 
 > **Important:**
 > 1. **Do not rename the plugin to `*-loadlate.asi`.** OptiScaler loads `loadlate` plugins on a separate thread after `LateAsiPluginsDelay` (30 seconds by default). By then, the game has already queried NGX capabilities and called `vkCreateDevice`, so OpenRR cannot register its DLSSD provider or prepare the Vulkan device.
@@ -159,4 +159,4 @@ This software is distributed **free of charge** for personal, noncommercial use.
 - **[Upstream OpenRR (OpenNeuralRendering/OpenRR)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License** (Copyright (c) 2026 OpenNR): Core GPU kernels, engine, runtime, and validators (full upstream MIT text preserved in [THIRD_PARTY.md](THIRD_PARTY.md)).
 - **Other Upstream & Third-Party Components** (`mochizuki0323/DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook, Vulkan-Headers, Mesa RADV/ACO, Noto Sans CJK SC, etc.) retain their respective open-source licenses; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
 
-> This repository and its release packages contain **no** proprietary NVIDIA binaries (such as `nvngx_dlssd.dll`), extracted neural network weights, or OptiScaler binaries. Users supply their own `nvngx_dlssd.dll` (`310.9.1`).
+> This repository and its release packages contain **no** proprietary NVIDIA binaries (such as `nvngx_dlssd.dll`), extracted neural network weights, or OptiScaler binaries. Users supply their own `nvngx_dlssd.dll` (`310.9.1` or `310.9.16`).

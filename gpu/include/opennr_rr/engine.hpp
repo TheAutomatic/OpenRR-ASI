@@ -95,6 +95,31 @@ std::vector<uint16_t> with_tiles(const std::vector<uint16_t>& v, size_t K);
 // fp16 bits -> OCP e4m3 code, round-to-nearest-even, satfinite (never emits the NaN codes 0x7f/0xff)
 uint8_t e4m3_rne(uint16_t h);
 
+// Optional offline diagnostic frame capture ([Debug] in openrr-amd.ini or ONR_RR_CAPTURE_DIR env).
+// Disabled by default (zero overhead, zero memory, zero keyboard polling when disabled).
+constexpr int kCaptureMinFrames = 1;
+constexpr int kCaptureDefaultFrames = 16;
+constexpr int kCaptureMaxFrames = 60;
+constexpr uint64_t kCaptureDefaultMinFreeBytes = 5ull * 1024ull * 1024ull * 1024ull;
+
+struct CaptureConfig {
+    bool enabled = false;
+    std::string dir;          // UTF-8 path; empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeStem>
+    int frames = kCaptureDefaultFrames;
+    int ref_mode = 1;         // 0 = inputs only, 1 = first+last ref, 2 = all frames ref
+    int start_frame = -1;     // -1 = interactive Ctrl+Shift+F9, >=0 = auto-trigger once at frame N
+    uint64_t min_free_bytes = kCaptureDefaultMinFreeBytes;
+};
+
+void set_capture_config(const CaptureConfig& cfg);
+CaptureConfig get_capture_config();
+// Resolves "" or "auto" (case-insensitive) to %LOCALAPPDATA%\OpenRR\captures\<ExeStem> (UTF-8).
+std::string resolve_capture_dir(const std::string& configured_dir);
+// Estimates total disk bytes required for one capture clip (used for pre-flight free-space guard).
+uint64_t estimate_capture_clip_bytes(I2 render, I2 pad, I2 internal, uint32_t frames, int ref_mode, bool fast, bool pair_e8, bool wide);
+// Atomically reserves the next unused clip_XXXX directory under base_dir; returns false on failure.
+bool reserve_exclusive_clip_dir(const std::string& base_dir, uint32_t& next_clip_id, uint32_t& out_clip_id, std::string& out_dir_u8);
+
 class Engine {
 public:
     void init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
@@ -229,6 +254,93 @@ private:
     uint64_t deep_wrote_ = ~0ull;    // frame_ of the last frame that wrote them
     uint64_t deep_wb_[2] = {~0ull, ~0ull};   // mode 3: per buffer
     uint64_t deep_since_ = 0;        // fast mode frames since the last reset
+
+    // Optional offline diagnostic capture (disabled by default; zero overhead when !cap_.enabled)
+    static constexpr uint32_t kCapRing = 6;
+    static constexpr uint32_t kCapDoneMagic = 0x4F4E5243u;   // "ONRC" GPU-written completion sentinel
+    struct CapBlobDesc {
+        uint32_t id = 0;
+        uint32_t bytes = 0;
+        uint64_t offset = 0;
+    };
+    struct CapHeader {
+        char magic[8];
+        uint32_t version;
+        uint32_t clip_id;
+        uint32_t clip_frame;
+        uint32_t flags;
+        uint64_t engine_frame;
+        int32_t render_w, render_h;
+        int32_t output_w, output_h;
+        int32_t pad_w, pad_h;
+        int32_t internal_w, internal_h;
+        int32_t ds_w, ds_h;
+        float jitter[2];
+        float prev_jitter[2];
+        float mv_scale[2];
+        float post_gate;
+        float head_k_scale;
+        float head_k_tanh;
+        float depth_sign;
+        uint32_t attr_stride_bytes;
+        uint32_t blob_count;
+        uint32_t reserved0[2];
+        CapBlobDesc blobs[12];
+        uint8_t reserved1[192];
+    };
+    static_assert(sizeof(CapBlobDesc) == 16);
+    static_assert(sizeof(CapHeader) == 512);
+
+    struct CapSlot {
+        Buffer buf;
+        void* map = nullptr;
+        CapHeader hdr{};
+        std::string clip_dir;
+        uint64_t rb_off[12] = {};
+        uint64_t serial = 0;
+        uint64_t total_rb_bytes = 0;
+        bool pending = false;
+        bool tracked = false;
+        bool post_recorded = false;
+        bool sentinel_written = false;
+        bool deferred_tile = false;
+    };
+    struct CaptureState {
+        bool enabled = false;
+        std::string dir;
+        std::string active_clip_dir;
+        std::string clip_report_dir;
+        Buffer done_buf;             // 16 B device buffer holding kCapDoneMagic for post-barrier completion sentinel
+        uint32_t clip_frames = kCaptureDefaultFrames;
+        int64_t start_frame = -1;
+        int ref_mode = 1;
+        uint64_t min_free_bytes = kCaptureDefaultMinFreeBytes;
+        bool recording = false;
+        bool clip_report_pending = false;
+        bool auto_triggered = false;
+        bool hotkey_prev = false;
+        bool io_error_logged = false;
+        uint32_t next_clip_id = 0;
+        uint32_t clip_id = 0;
+        uint32_t clip_frame = 0;
+        uint32_t clip_written_frames = 0;
+        uint32_t ring_cursor = 0;
+        uint32_t pending_count = 0;
+        int active_slot = -1;
+        CapSlot ring[kCapRing];
+    } cap_;
+
+    void cap_init();
+    void cap_destroy();
+    void cap_drain_ready(bool at_destroy);
+    bool cap_write_slot(CapSlot& s);
+    bool cap_resolve_buf(const Buffer& b, const Buffer*& out_buf, VkDeviceSize& out_off, VkDeviceSize copy_bytes) const;
+    void cap_copy_blob(CapSlot& s, uint32_t blob_id, const Buffer& src, uint32_t bytes);
+    void cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, bool wide, bool reset_k32,
+                         const Buffer& attr_src, uint32_t attr_stride, uint32_t attr_bytes, int cur, int old);
+    void cap_after_head(int cur);
+    void cap_after_post_tile();
+    void cap_after_post();
 };
 
 }  // namespace onr

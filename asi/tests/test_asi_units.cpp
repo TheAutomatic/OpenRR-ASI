@@ -6568,6 +6568,140 @@ static int test_luid_fallback_and_sampler_status() {
     return 0;
 }
 
+static int test_debug_capture_config() {
+    char tmp_root[MAX_PATH] = {};
+    if (!GetTempPathA(MAX_PATH, tmp_root)) {
+        std::fprintf(stderr, "FAIL: GetTempPathA for debug capture test\n");
+        return 1;
+    }
+    const std::string dir = std::string(tmp_root) + "openrr_cap_cfg_test_" + std::to_string(GetCurrentProcessId());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // 1. Default template written by restore_ini must keep [Debug] disabled by default
+    openrr::pe::restore_ini(dir);
+    const std::string ini_path = dir + "\\openrr-amd.ini";
+    const openrr::pe::Config def_cfg = openrr::pe::load_config_file(ini_path);
+    if (def_cfg.capture_enabled || !def_cfg.capture_dir.empty() || def_cfg.capture_frames != 16 || def_cfg.capture_ref != 1) {
+        std::fprintf(stderr, "FAIL: default INI must have Debug capture disabled (en=%d frames=%d ref=%d)\n",
+                     int(def_cfg.capture_enabled), def_cfg.capture_frames, def_cfg.capture_ref);
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+    {
+        std::ifstream f(ini_path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(f)), {});
+        if (text.find("Ctrl + Shift + F9") == std::string::npos || text.find(";[Debug]") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] hotkey guide\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+    }
+
+    // 2. Uncommented [Debug] parses values and enforces safe clamping [1..60] and [0..2]
+    const std::string custom_ini = dir + "\\custom.ini";
+    {
+        std::ofstream f(custom_ini, std::ios::binary | std::ios::trunc);
+        f << "[OpenRR]\nMode = new\n[Debug]\nCaptureEnabled = true\nCaptureDir = D:\\openrr-captures\n"
+             "CaptureFrames = 36\nCaptureRef = 2\n";
+    }
+    const openrr::pe::Config c1 = openrr::pe::load_config_file(custom_ini);
+    if (!c1.capture_enabled || c1.capture_dir != "D:\\openrr-captures" || c1.capture_frames != 36 || c1.capture_ref != 2) {
+        std::fprintf(stderr, "FAIL: [Debug] custom parse mismatch (en=%d dir=%s frames=%d ref=%d)\n",
+                     int(c1.capture_enabled), c1.capture_dir.c_str(), c1.capture_frames, c1.capture_ref);
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+    {
+        std::ofstream f(custom_ini, std::ios::binary | std::ios::trunc);
+        f << "[Debug]\nCaptureEnabled = 1\nCaptureFrames = 999\nCaptureRef = 9\n";
+    }
+    const openrr::pe::Config c_hi = openrr::pe::load_config_file(custom_ini);
+    if (!c_hi.capture_enabled || c_hi.capture_frames != 60 || c_hi.capture_ref != 2) {
+        std::fprintf(stderr, "FAIL: [Debug] upper clamp mismatch (frames=%d ref=%d)\n", c_hi.capture_frames, c_hi.capture_ref);
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+    {
+        std::ofstream f(custom_ini, std::ios::binary | std::ios::trunc);
+        f << "[Debug]\nCaptureEnabled = true\nCaptureFrames = 0\nCaptureRef = -3\n";
+    }
+    const openrr::pe::Config c_lo = openrr::pe::load_config_file(custom_ini);
+    if (!c_lo.capture_enabled || c_lo.capture_frames != 1 || c_lo.capture_ref != 0) {
+        std::fprintf(stderr, "FAIL: [Debug] lower clamp mismatch (frames=%d ref=%d)\n", c_lo.capture_frames, c_lo.capture_ref);
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+
+    // 3. resolve_capture_dir: empty / "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeStem>; custom preserved
+    const std::string auto1 = onr::resolve_capture_dir("");
+    const std::string auto2 = onr::resolve_capture_dir("  AUTO ");
+    if (auto1.empty() || auto1 != auto2 || auto1.find("OpenRR") == std::string::npos || auto1.find("captures") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: resolve_capture_dir auto mismatch (auto1='%s' auto2='%s')\n", auto1.c_str(), auto2.c_str());
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+    const std::string custom_dir = onr::resolve_capture_dir("  \"D:\\openrr-captures\"  ");
+    if (custom_dir != "D:\\openrr-captures") {
+        std::fprintf(stderr, "FAIL: resolve_capture_dir custom trim mismatch ('%s')\n", custom_dir.c_str());
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+
+    // 4. CaptureConfig round-trip (and restore disabled default)
+    onr::CaptureConfig cc{};
+    cc.enabled = true;
+    cc.dir = "D:\\openrr-captures";
+    cc.frames = 36;
+    cc.ref_mode = 1;
+    onr::set_capture_config(cc);
+    const onr::CaptureConfig got = onr::get_capture_config();
+    onr::set_capture_config(onr::CaptureConfig{});
+    if (!got.enabled || got.dir != cc.dir || got.frames != 36 || got.ref_mode != 1) {
+        std::fprintf(stderr, "FAIL: set/get_capture_config round-trip mismatch\n");
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+
+    // 5. P2: Atomic exclusive clip directory reservation (two callers starting from 0 must get distinct dirs)
+    const std::string clips_root = dir + "\\clips";
+    uint32_t next_a = 0, next_b = 0, id_a = 999, id_b = 999;
+    std::string dir_a, dir_b;
+    if (!onr::reserve_exclusive_clip_dir(clips_root, next_a, id_a, dir_a) ||
+        !onr::reserve_exclusive_clip_dir(clips_root, next_b, id_b, dir_b)) {
+        std::fprintf(stderr, "FAIL: reserve_exclusive_clip_dir failed\n");
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+    if (id_a != 0 || id_b != 1 || dir_a == dir_b || !std::filesystem::is_directory(dir_a) || !std::filesystem::is_directory(dir_b)) {
+        std::fprintf(stderr, "FAIL: reserve_exclusive_clip_dir collision (id_a=%u id_b=%u)\n", id_a, id_b);
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+
+    // 6. P2: Full-clip estimated disk usage scales with resolution, frames, and ref_mode
+    const uint64_t est_720p_60_r2 =
+        onr::estimate_capture_clip_bytes({1280, 720}, {1280, 736}, {2880, 1620}, 60, 2, true, true, false);
+    const uint64_t est_4k_60_r2 =
+        onr::estimate_capture_clip_bytes({2560, 1440}, {2560, 1440}, {5760, 3240}, 60, 2, true, true, false);
+    const uint64_t est_720p_16_r1 =
+        onr::estimate_capture_clip_bytes({1280, 720}, {1280, 736}, {2880, 1620}, 16, 1, true, true, false);
+    if (est_720p_60_r2 < (6ull << 30) || est_720p_60_r2 > (8ull << 30) ||
+        est_4k_60_r2 < (26ull << 30) || est_4k_60_r2 > (30ull << 30) ||
+        est_720p_16_r1 < (900ull << 20) || est_720p_16_r1 > (1400ull << 20)) {
+        std::fprintf(stderr, "FAIL: estimate_capture_clip_bytes out of expected bounds (720p60=%.2fG 4k60=%.2fG 720p16=%.2fG)\n",
+                     double(est_720p_60_r2) / double(1ull << 30), double(est_4k_60_r2) / double(1ull << 30),
+                     double(est_720p_16_r1) / double(1ull << 30));
+        std::filesystem::remove_all(dir, ec);
+        return 1;
+    }
+
+    std::filesystem::remove_all(dir, ec);
+    std::printf("[PASS] Hidden [Debug] capture INI parsing, bounds clamping, atomic clip reservation, and clip-size estimation\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -6600,6 +6734,7 @@ int main() {
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
     if (test_wave_f_redteam_fixes() != 0) return 1;
+    if (test_debug_capture_config() != 0) return 1;
     if (test_luid_fallback_and_sampler_status() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;

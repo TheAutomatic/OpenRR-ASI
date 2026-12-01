@@ -712,6 +712,73 @@ void D3dDevice::destroy(Buffer& b) {
     b = Buffer{};
 }
 
+Buffer D3dDevice::create_readback(VkDeviceSize size, void** map) {
+    Buffer b;
+    ID3D12Resource* rb = buffer(dev_, size, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+    if (map) {
+        try {
+            check(rb->Map(0, nullptr, map), "Map readback");
+        } catch (...) {
+            rb->Release();
+            throw;
+        }
+    }
+    b.res = rb;
+    b.addr = rb->GetGPUVirtualAddress();
+    b.size = size;
+    return b;
+}
+
+void D3dDevice::destroy_readback(Buffer& b) {
+    if (b.res) {
+        auto* rb = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RANGE empty{0, 0};
+        rb->Unmap(0, &empty);
+        bury(rb);
+    }
+    b = Buffer{};
+}
+
+void D3dDevice::copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) {
+    if (!size) return;
+    if (!cl_) throw std::runtime_error("D3dDevice::copy_recorded: recording outside bind()");
+    auto* s = static_cast<ID3D12Resource*>(src.res);
+    auto* d = static_cast<ID3D12Resource*>(dst.res);
+    if (!s || !d) throw std::runtime_error("D3dDevice::copy_recorded: null resource");
+    if (dirty_) barrier();
+    D3D12_RESOURCE_BARRIER t = transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl_->ResourceBarrier(1, &t);
+    cl_->CopyBufferRegion(d, dst_off, s, src_off, size);
+    t = transition(s, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    cl_->ResourceBarrier(1, &t);
+}
+
+bool D3dDevice::recording_tracked(uint64_t serial) {
+    if (!serial) return false;
+    if (serial == current_serial_) {
+        if (using_overflow_ && active_overflow_idx_ < overflow_.size()) {
+            const auto& o = overflow_[active_overflow_idx_];
+            return o.alloc != nullptr && o.alloc_epoch != 0;
+        }
+        const auto& s = slots_[slot_];
+        return s.own || (s.alloc != nullptr && s.alloc_epoch != 0);
+    }
+    for (uint32_t i = 0; i < kSlots; ++i)
+        if (slots_[i].serial == serial) return slots_[i].own || (slots_[i].alloc != nullptr && slots_[i].alloc_epoch != 0);
+    for (const auto& o : overflow_)
+        if (o.serial == serial) return o.alloc != nullptr && o.alloc_epoch != 0;
+    return true;   // already reaped after retirement proof
+}
+
+bool D3dDevice::recording_retired(uint64_t serial) {
+    if (!serial) return true;
+    return serial_retired(serial);
+}
+
+bool D3dDevice::device_lost() const {
+    return dev_ && FAILED(dev_->GetDeviceRemovedReason());
+}
+
 // Buffers stay in COMMON between the API's own uses of them (copies, indirect arguments): the kernels reach them by
 // address, which the API state does not cover. Every copy moves the buffer out of COMMON and back, after a UAV
 // barrier when a kernel may still touch it.

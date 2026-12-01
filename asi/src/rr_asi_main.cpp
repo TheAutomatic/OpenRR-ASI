@@ -20,6 +20,7 @@
 #include "camera_and_sl.hpp"
 #include "opennr_rr_api.h"
 #include "opennr_rr/vk.hpp"
+#include "opennr_rr/engine.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -2277,6 +2278,9 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
             return t;
         const auto& v = res->Resource.ImageViewInfo;
         OnrRrVkImage& img = ctx.vk_images[ctx.num_vk_images++];
+        // NVSDK_NGX_Resource_VK carries only ImageViewInfo + bool ReadWrite (no VkImageUsageFlags).
+        // NVIDIA's SDK defines ReadWrite for STORAGE capability on the associated VkImage and assumes
+        // output views passed to NGX allow storage imageStore without VkImageViewUsageCreateInfo stripping it.
         img = {reinterpret_cast<uint64_t>(v.Image),
                reinterpret_cast<uint64_t>(v.ImageView),
                uint32_t(v.Format),
@@ -2681,6 +2685,19 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ci.vk_device = vkd3d_session ? &vkd_info : nullptr;
 
     openrr::pe::vulkan_entry_points();
+    {
+        onr::CaptureConfig cap_cfg{};
+        cap_cfg.enabled = cfg.capture_enabled;
+        cap_cfg.dir = cfg.capture_dir;
+        cap_cfg.frames = cfg.capture_frames;
+        cap_cfg.ref_mode = cfg.capture_ref;
+        onr::set_capture_config(cap_cfg);
+        if (cap_cfg.enabled) {
+            const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
+            log("[openrr] [Debug] diagnostic capture armed (hotkey=Ctrl+Shift+F9, dir=%s, frames=%d, ref=%d)",
+                resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
+        }
+    }
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;
@@ -3303,6 +3320,20 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ci.vk_device = &vkd;
 
     openrr::pe::vulkan_entry_points();
+    {
+        const openrr::pe::Config cfg_pre = openrr::pe::current_config();
+        onr::CaptureConfig cap_cfg{};
+        cap_cfg.enabled = cfg_pre.capture_enabled;
+        cap_cfg.dir = cfg_pre.capture_dir;
+        cap_cfg.frames = cfg_pre.capture_frames;
+        cap_cfg.ref_mode = cfg_pre.capture_ref;
+        onr::set_capture_config(cap_cfg);
+        if (cap_cfg.enabled) {
+            const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
+            log("[openrr] [Debug] diagnostic capture armed (hotkey=Ctrl+Shift+F9, dir=%s, frames=%d, ref=%d)",
+                resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
+        }
+    }
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;

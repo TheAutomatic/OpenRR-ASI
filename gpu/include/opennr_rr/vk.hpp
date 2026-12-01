@@ -93,6 +93,8 @@ public:
     virtual Buffer create(VkDeviceSize size) = 0;
     virtual Buffer create_unzeroed(VkDeviceSize size) { return create(size); }
     virtual void destroy(Buffer& b) = 0;
+    virtual Buffer create_readback(VkDeviceSize size, void** map) = 0;
+    virtual void destroy_readback(Buffer& b) = 0;
     virtual void upload(const Buffer& b, const void* src, VkDeviceSize size, VkDeviceSize off = 0) = 0;
     virtual void download(const Buffer& b, void* dst, VkDeviceSize size, VkDeviceSize off = 0) = 0;
     virtual void fill(const Buffer& b, uint32_t value) = 0;
@@ -105,6 +107,12 @@ public:
     virtual void dispatch_indirect(const Kernel& k, const void* push, uint32_t push_size, const Buffer& args, VkDeviceSize off = 0) = 0;
     virtual void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) = 0;
     virtual void update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) = 0;
+    virtual void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) = 0;
+    virtual void flush_readback_host() {}
+    virtual uint64_t recording_serial() const { return 0; }
+    virtual bool recording_tracked(uint64_t /*serial*/) { return false; }
+    virtual bool recording_retired(uint64_t /*serial*/) { return true; }
+    virtual bool device_lost() const { return false; }
     virtual void barrier() = 0;
     virtual void barrier_wide() = 0;
     virtual void stamp() = 0;
@@ -152,6 +160,8 @@ public:
     Buffer create(VkDeviceSize size) override;
     Buffer create_host_coherent(VkDeviceSize size, void** map = nullptr);
     void destroy(Buffer& b) override;
+    Buffer create_readback(VkDeviceSize size, void** map) override;
+    void destroy_readback(Buffer& b) override;
     void upload(const Buffer& b, const void* src, VkDeviceSize size, VkDeviceSize off = 0) override;
     void download(const Buffer& b, void* dst, VkDeviceSize size, VkDeviceSize off = 0) override;
     void fill(const Buffer& b, uint32_t value) override;
@@ -206,6 +216,12 @@ public:
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void dispatch_indirect(const Kernel& k, const void* push, uint32_t push_size, const Buffer& args, VkDeviceSize off = 0) override;
     void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;   // recorded, no barrier
+    void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) override;
+    void flush_readback_host() override;
+    uint64_t recording_serial() const override { return current_serial_; }
+    bool recording_tracked(uint64_t serial) override;
+    bool recording_retired(uint64_t serial) override;
+    bool device_lost() const override;
     void barrier() override;        // compute -> compute (wide after a fill / update)
     void barrier_wide() override;   // compute and transfer -> compute, transfer and indirect
     std::vector<double> submit();
