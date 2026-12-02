@@ -13,14 +13,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace onr {
 
@@ -111,6 +113,14 @@ std::vector<float> value_tables() {
 I2 half_up(I2 s) { return {(s.x + 1) / 2, (s.y + 1) / 2}; }
 I2 shr(I2 s, int l) { return {s.x >> l, s.y >> l}; }
 uint32_t windows(const EncBlockPC& b) { return uint32_t(b.nwx * ((b.size.y + b.shift.y + 7) / 8)); }
+
+void cap_debug_log(const char* msg) {
+#ifdef _WIN32
+    OutputDebugStringA(msg);
+#else
+    std::fputs(msg, stderr);
+#endif
+}
 
 }  // namespace
 
@@ -470,6 +480,38 @@ void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
     cap_init();
 }
 
+struct Engine::CapIo {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread writer;
+    std::array<uint32_t, kCapRing> queue{};
+    uint32_t q_head = 0;
+    uint32_t q_tail = 0;
+    uint32_t q_count = 0;
+    uint32_t gpu_pending = 0;
+    uint32_t io_pending = 0;
+    bool stop = false;
+    bool recording = false;
+    bool io_error = false;
+    bool io_error_logged = false;
+    uint32_t clip_written_frames = 0;
+    std::vector<uint8_t> io_buf;
+
+    ~CapIo() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+            to_join = std::move(writer);
+        }
+        cv.notify_all();
+        if (to_join.joinable()) to_join.join();
+    }
+};
+
+Engine::Engine() = default;
+Engine::~Engine() = default;
+
 void Engine::drop_display_history() {
     for (auto& b : dh_)
         if (b.addr) dev_->destroy(b);
@@ -658,24 +700,48 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
     if (fast_) fast_layout(pad_, rp, ip, arena_.addr);
     if (cap_.enabled) {
         cap_.active_slot = -1;
-        if (need_alloc && cap_.recording) {
-            // Output resolution or backing buffer allocation changed: abort active clip explicitly.
-            // Intra-capacity DRS render changes (!need_alloc) keep recording seamlessly per-frame.
-            char msg[256];
-            std::snprintf(msg, sizeof msg,
-                          "[openrr capture] clip_%04u aborted at frame %u/%u: output/capacity resized (%dx%d -> %dx%d)\n",
-                          cap_.clip_id, cap_.clip_frame, cap_.clip_frames, render.x, render.y, output.x, output.y);
-            cap_.recording = false;
-            cap_.active_clip_dir.clear();
-#ifdef _WIN32
-            OutputDebugStringA(msg);
-            if (cap_.start_frame < 0) {
-                Beep(440, 60);
-                Beep(440, 60);
+        if (need_alloc && cap_.io) {
+            bool was_recording = false;
+            bool wait_timed_out = false;
+            {
+                std::unique_lock<std::mutex> lock(cap_.io->mutex);
+                was_recording = cap_.io->recording;
+                if (was_recording) cap_.io->recording = false;
+                if (cap_.io->io_pending > 0) {
+                    const bool ready = cap_.io->cv.wait_for(
+                        lock, std::chrono::milliseconds(cap_.wait_timeout_ms),
+                        [&] { return cap_.io->io_pending == 0 || cap_.io->stop; });
+                    if (!ready && cap_.io->io_pending > 0 && !cap_.io->stop) {
+                        wait_timed_out = true;
+                        cap_.io->io_error = true;
+                        cap_.io->io_error_logged = true;
+                    }
+                }
             }
-#else
-            std::fputs(msg, stderr);
+            if (was_recording || wait_timed_out) {
+                // Output resolution or backing buffer allocation changed: abort active clip explicitly.
+                // Intra-capacity DRS render changes (!need_alloc) keep recording seamlessly per-frame.
+                // Note: resize() never frees cap_.ring[*].buf so any IoQueued buffers remain valid.
+                char msg[256];
+                if (wait_timed_out) {
+                    std::snprintf(msg, sizeof msg,
+                                  "[openrr capture] clip_%04u aborted on resize: capture writer timed out after %u ms\n",
+                                  cap_.clip_id, cap_.wait_timeout_ms);
+                } else {
+                    std::snprintf(msg, sizeof msg,
+                                  "[openrr capture] clip_%04u aborted at frame %u/%u: output/capacity resized (%dx%d -> %dx%d)\n",
+                                  cap_.clip_id, cap_.clip_frame, cap_.clip_frames, render.x, render.y, output.x, output.y);
+                }
+                cap_.active_clip_dir.clear();
+                cap_debug_log(msg);
+#ifdef _WIN32
+                if (cap_.start_frame < 0) {
+                    Beep(440, 60);
+                    Beep(440, 60);
+                }
 #endif
+            }
+            cap_maybe_report_clip();
         }
     }
     fresh_ = true;
@@ -1062,14 +1128,6 @@ namespace {
 std::mutex g_cap_cfg_mutex;
 CaptureConfig g_cap_cfg{};
 
-void cap_debug_log(const char* msg) {
-#ifdef _WIN32
-    OutputDebugStringA(msg);
-#else
-    std::fputs(msg, stderr);
-#endif
-}
-
 std::string cap_trim_quotes(std::string s) {
     const auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
     while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
@@ -1087,19 +1145,16 @@ std::string cap_lower(std::string s) {
     return s;
 }
 
-std::string cap_wstr_to_u8(const wchar_t* ws) {
 #ifdef _WIN32
+std::string cap_wstr_to_u8(const wchar_t* ws) {
     if (!ws || !*ws) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 1) return {};
     std::string out(size_t(n - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
     return out;
-#else
-    (void)ws;
-    return {};
-#endif
 }
+#endif
 
 std::string cap_env_u8(const char* name, const wchar_t* wname) {
 #ifdef _WIN32
@@ -1218,7 +1273,36 @@ bool reserve_exclusive_clip_dir(const std::string& base_dir, uint32_t& next_clip
     return false;
 }
 
+bool Engine::cap_busy() const {
+    if (!cap_.enabled || !cap_.io) return false;
+    std::lock_guard<std::mutex> lock(cap_.io->mutex);
+    return cap_.io->recording || cap_.io->gpu_pending > 0 || cap_.io->io_pending > 0;
+}
+
+bool Engine::cap_has_writer_thread() const {
+    if (!cap_.io) return false;
+    std::lock_guard<std::mutex> lock(cap_.io->mutex);
+    return cap_.io->writer.joinable();
+}
+
+void Engine::cap_test_access_io(int gpu_delta, int io_delta, int set_recording, bool* out_recording, bool* out_io_error) {
+    if (!cap_.io) {
+        if (out_recording) *out_recording = false;
+        if (out_io_error) *out_io_error = false;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(cap_.io->mutex);
+    if (gpu_delta > 0) cap_.io->gpu_pending += uint32_t(gpu_delta);
+    else if (gpu_delta < 0 && cap_.io->gpu_pending >= uint32_t(-gpu_delta)) cap_.io->gpu_pending -= uint32_t(-gpu_delta);
+    if (io_delta > 0) cap_.io->io_pending += uint32_t(io_delta);
+    else if (io_delta < 0 && cap_.io->io_pending >= uint32_t(-io_delta)) cap_.io->io_pending -= uint32_t(-io_delta);
+    if (set_recording >= 0) cap_.io->recording = (set_recording != 0);
+    if (out_recording) *out_recording = cap_.io->recording;
+    if (out_io_error) *out_io_error = cap_.io->io_error;
+}
+
 void Engine::cap_init() {
+    if (cap_.enabled) cap_destroy();
     cap_ = CaptureState{};
     const std::string env_dir = cap_env_u8("ONR_RR_CAPTURE_DIR", L"ONR_RR_CAPTURE_DIR");
     if (!env_dir.empty()) {
@@ -1262,7 +1346,11 @@ void Engine::cap_init() {
         const uint32_t sentinel_words[4] = {kCapDoneMagic, kCapDoneMagic, kCapDoneMagic, kCapDoneMagic};
         cap_.done_buf = dev_->create(sizeof(sentinel_words));
         dev_->upload(cap_.done_buf, sentinel_words, sizeof(sentinel_words));
+        cap_.io = std::make_unique<CapIo>();
     } catch (...) {
+        if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) dev_->destroy(cap_.done_buf);
+        cap_.done_buf = Buffer{};
+        cap_.io.reset();
         cap_.enabled = false;
         return;
     }
@@ -1276,8 +1364,22 @@ void Engine::cap_init() {
 
 void Engine::cap_destroy() {
     if (!cap_.enabled) return;
-    cap_.recording = false;
+    if (cap_.io) {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        cap_.io->recording = false;
+    }
     cap_drain_ready(true);
+    if (cap_.io) {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(cap_.io->mutex);
+            cap_.io->stop = true;
+            to_join = std::move(cap_.io->writer);
+        }
+        cap_.io->cv.notify_all();
+        if (to_join.joinable()) to_join.join();
+    }
+    cap_maybe_report_clip();
     for (uint32_t i = 0; i < kCapRing; ++i) {
         auto& s = cap_.ring[i];
         if (dev_ && (s.buf.res || s.buf.buf)) dev_->destroy_readback(s.buf);
@@ -1285,7 +1387,7 @@ void Engine::cap_destroy() {
         s.map = nullptr;
         s.clip_dir.clear();
         s.serial = 0;
-        s.pending = false;
+        s.state = CapSlotState::Free;
         s.tracked = false;
         s.post_recorded = false;
         s.sentinel_written = false;
@@ -1293,12 +1395,12 @@ void Engine::cap_destroy() {
     }
     if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) dev_->destroy(cap_.done_buf);
     cap_.done_buf = Buffer{};
-    cap_.pending_count = 0;
     cap_.active_slot = -1;
-    cap_.recording = false;
     cap_.clip_report_pending = false;
     cap_.active_clip_dir.clear();
     cap_.clip_report_dir.clear();
+    cap_.io.reset();
+    cap_.enabled = false;
 }
 
 bool Engine::cap_resolve_buf(const Buffer& b, const Buffer*& out_buf, VkDeviceSize& out_off, VkDeviceSize copy_bytes) const {
@@ -1319,7 +1421,7 @@ bool Engine::cap_resolve_buf(const Buffer& b, const Buffer*& out_buf, VkDeviceSi
     return false;
 }
 
-bool Engine::cap_write_slot(CapSlot& s) {
+bool Engine::cap_write_slot(CapSlot& s, std::vector<uint8_t>& io_buf) {
     if (!s.map || s.clip_dir.empty()) return false;
     try {
         const auto clip_dir = u8_to_path(s.clip_dir);
@@ -1338,21 +1440,50 @@ bool Engine::cap_write_slot(CapSlot& s) {
         auto tmp_path = final_path;
         tmp_path += ".tmp";
 
-        {
-            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-            if (!out) return false;
-            out.write(reinterpret_cast<const char*>(&s.hdr), sizeof(CapHeader));
-            const auto* base = static_cast<const char*>(s.map);
-            for (uint32_t i = 0; i < s.hdr.blob_count; ++i) {
-                out.write(base + s.rb_off[i], std::streamsize(s.hdr.blobs[i].bytes));
+        if (io_buf.size() < (4u << 20)) io_buf.resize(4u << 20);
+
+        std::FILE* fp =
+#ifdef _WIN32
+            ::_wfopen(tmp_path.c_str(), L"wb");
+#else
+            std::fopen(tmp_path.c_str(), "wb");
+#endif
+        if (!fp) return false;
+
+        bool write_ok = true;
+        (void)std::setvbuf(fp, reinterpret_cast<char*>(io_buf.data()), _IOFBF, io_buf.size());
+
+        auto write_all = [&](const void* data, size_t bytes) -> bool {
+            const auto* p = static_cast<const uint8_t*>(data);
+            size_t done = 0;
+            constexpr size_t kChunk = 4u << 20;
+            while (done < bytes) {
+                const size_t n = std::min(kChunk, bytes - done);
+                if (std::fwrite(p + done, 1, n, fp) != n) return false;
+                done += n;
             }
-            out.flush();
-            if (!out) {
-                out.close();
-                std::filesystem::remove(tmp_path, ec);
-                return false;
+            return true;
+        };
+
+        if (!write_all(&s.hdr, sizeof(CapHeader))) {
+            write_ok = false;
+        } else {
+            const auto* base = static_cast<const uint8_t*>(s.map);
+            for (uint32_t i = 0; i < s.hdr.blob_count; ++i) {
+                if (!write_all(base + s.rb_off[i], size_t(s.hdr.blobs[i].bytes))) {
+                    write_ok = false;
+                    break;
+                }
             }
         }
+
+        if (write_ok && std::fflush(fp) != 0) write_ok = false;
+        if (std::fclose(fp) != 0) write_ok = false;
+        if (!write_ok) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+
         // Never overwrite an already-written frame file: atomic non-replacing rename.
 #ifdef _WIN32
         if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), 0)) {
@@ -1360,7 +1491,7 @@ bool Engine::cap_write_slot(CapSlot& s) {
             return false;
         }
 #else
-        if (std::filesystem::exists(final_path, ec)) {
+        if (std::filesystem::exists(final_path, ec) || ec) {
             std::filesystem::remove(tmp_path, ec);
             return false;
         }
@@ -1370,93 +1501,187 @@ bool Engine::cap_write_slot(CapSlot& s) {
             return false;
         }
 #endif
-
-        ++cap_.clip_written_frames;
         return true;
     } catch (...) {
         return false;
     }
 }
 
-void Engine::cap_drain_ready(bool at_destroy) {
-    if (cap_.pending_count > 0) {
-        const bool dev_lost = dev_ && dev_->device_lost();
-        const uint64_t cur_serial = dev_ ? dev_->recording_serial() : 0;
-        for (uint32_t step = 0; step < kCapRing; ++step) {
-            const uint32_t idx = (cap_.ring_cursor + step) % kCapRing;
-            auto& s = cap_.ring[idx];
-            if (!s.pending) continue;
+void Engine::cap_writer_loop() {
+    for (;;) {
+        uint32_t idx = 0;
+        bool skip_write = false;
+        {
+            std::unique_lock<std::mutex> lock(cap_.io->mutex);
+            cap_.io->cv.wait(lock, [&] { return cap_.io->q_count > 0 || cap_.io->stop; });
+            if (cap_.io->q_count == 0 && cap_.io->stop) return;
+            idx = cap_.io->queue[cap_.io->q_head];
+            cap_.io->q_head = (cap_.io->q_head + 1u) % kCapRing;
+            --cap_.io->q_count;
+            skip_write = cap_.io->io_error;
+        }
 
-            bool sentinel_ok = false;
-            if (s.tracked) {
-                // Confirm GPU retirement (Destroy() contract requires GPU idle, or device loss) BEFORE
-                // dereferencing s.map to avoid reading readback memory while GPU writes may still be in flight.
-                const bool retired = at_destroy || (dev_ && dev_->recording_retired(s.serial)) || dev_lost;
-                if (!retired) continue;
-                sentinel_ok = s.map && s.sentinel_written &&
-                              (*reinterpret_cast<const volatile uint32_t*>(s.map) == kCapDoneMagic);
-            } else {
-                // Unhooked standalone/synchronous callers only (e.g. openrr_bench, which waits per frame;
-                // all live game ASI sessions use tracked allocator/command-buffer retirement hooks above).
-                // Never inspect the currently-recording serial; wait for the post-barrier GPU sentinel.
-                if (!at_destroy && s.serial != 0 && s.serial == cur_serial) continue;
-                sentinel_ok = s.map && s.sentinel_written &&
-                              (*reinterpret_cast<const volatile uint32_t*>(s.map) == kCapDoneMagic);
-                if (!at_destroy && !sentinel_ok && !dev_lost) continue;
-            }
+        CapSlot& s = cap_.ring[idx];
+        const bool ok = skip_write ? false : cap_write_slot(s, cap_.io->io_buf);
+        if (s.map) *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
+        s.clip_dir.clear();
+        s.serial = 0;
+        s.tracked = false;
+        s.post_recorded = false;
+        s.sentinel_written = false;
+        s.deferred_tile = false;
 
-            if (s.post_recorded && sentinel_ok) {
-                if (!cap_write_slot(s)) {
-                    cap_.recording = false;
-                    if (!cap_.io_error_logged) {
-                        cap_.io_error_logged = true;
-                        cap_debug_log("[openrr capture] write error: aborting active clip safely\n");
+        bool log_io_err = false;
+        {
+            std::lock_guard<std::mutex> lock(cap_.io->mutex);
+            if (!skip_write) {
+                if (ok) {
+                    ++cap_.io->clip_written_frames;
+                } else {
+                    cap_.io->recording = false;
+                    cap_.io->io_error = true;
+                    if (!cap_.io->io_error_logged) {
+                        cap_.io->io_error_logged = true;
+                        log_io_err = true;
                     }
                 }
-            } else if (s.post_recorded && !sentinel_ok) {
+            }
+            s.state = CapSlotState::Free;
+            if (cap_.io->io_pending > 0) --cap_.io->io_pending;
+        }
+        cap_.io->cv.notify_all();
+        if (log_io_err) cap_debug_log("[openrr capture] write error: aborting active clip safely\n");
+    }
+}
+
+void Engine::cap_maybe_report_clip() {
+    if (!cap_.clip_report_pending) return;
+    uint32_t written = 0;
+    if (cap_.io) {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        if (cap_.io->recording || cap_.io->gpu_pending > 0 || cap_.io->io_pending > 0) return;
+        written = cap_.io->clip_written_frames;
+    }
+    // Settle clip status only after recording ends AND every GPU/IO slot in the ring has drained,
+    // so out-of-order retirement or async disk writes never prematurely report completion/incompletion.
+    cap_.clip_report_pending = false;
+    ++cap_.reported_clips;
+    cap_.last_reported_clip_id = cap_.clip_id;
+    cap_.last_reported_written = written;
+    char msg[512];
+    if (written == cap_.clip_frames) {
+        std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u complete (%u/%u frames) -> %s\n",
+                      cap_.clip_id, written, cap_.clip_frames, cap_.clip_report_dir.c_str());
+        cap_debug_log(msg);
+#ifdef _WIN32
+        if (cap_.start_frame < 0) Beep(1320, 70);
+#endif
+    } else {
+        std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u incomplete (wrote %u/%u frames) -> %s\n",
+                      cap_.clip_id, written, cap_.clip_frames, cap_.clip_report_dir.c_str());
+        cap_debug_log(msg);
+#ifdef _WIN32
+        if (cap_.start_frame < 0) {
+            Beep(440, 60);
+            Beep(440, 60);
+        }
+#endif
+    }
+    cap_.clip_report_dir.clear();
+}
+
+void Engine::cap_drain_ready(bool at_destroy) {
+    if (!cap_.io) {
+        cap_maybe_report_clip();
+        return;
+    }
+    std::array<uint32_t, kCapRing> gpu_idxs{};
+    uint32_t gpu_n = 0;
+    {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        if (cap_.io->gpu_pending > 0) {
+            for (uint32_t step = 0; step < kCapRing; ++step) {
+                const uint32_t idx = (cap_.ring_cursor + step) % kCapRing;
+                if (cap_.ring[idx].state == CapSlotState::GpuPending) gpu_idxs[gpu_n++] = idx;
+            }
+        }
+    }
+
+    if (gpu_n > 0) {
+        const bool dev_lost = dev_ && dev_->device_lost();
+        for (uint32_t k = 0; k < gpu_n; ++k) {
+            const uint32_t idx = gpu_idxs[k];
+            auto& s = cap_.ring[idx];
+
+            // Require explicit GPU retirement proof (or Destroy() GPU-idle contract / device loss) BEFORE
+            // dereferencing s.map. On dev_lost, never dereference s.map.
+            const bool retired = at_destroy || dev_lost || (s.tracked && dev_ && dev_->recording_retired(s.serial));
+            if (!retired) continue;
+
+            const bool sentinel_ok =
+                !dev_lost && s.post_recorded && s.map && s.sentinel_written &&
+                (*reinterpret_cast<const volatile uint32_t*>(s.map) == kCapDoneMagic);
+
+            if (sentinel_ok) {
+                bool enqueued = false;
+                bool log_spawn_err = false;
+                {
+                    std::lock_guard<std::mutex> lock(cap_.io->mutex);
+                    if (!cap_.io->io_error) {
+                        if (!cap_.io->writer.joinable()) {
+                            try {
+                                cap_.io->stop = false;
+                                cap_.io->writer = std::thread(&Engine::cap_writer_loop, this);
+                            } catch (...) {
+                                cap_.io->recording = false;
+                                cap_.io->io_error = true;
+                                if (!cap_.io->io_error_logged) {
+                                    cap_.io->io_error_logged = true;
+                                    log_spawn_err = true;
+                                }
+                            }
+                        }
+                        if (!cap_.io->io_error) {
+                            s.state = CapSlotState::IoQueued;
+                            cap_.io->queue[cap_.io->q_tail] = idx;
+                            cap_.io->q_tail = (cap_.io->q_tail + 1u) % kCapRing;
+                            ++cap_.io->q_count;
+                            ++cap_.io->io_pending;
+                            if (cap_.io->gpu_pending > 0) --cap_.io->gpu_pending;
+                            enqueued = true;
+                        }
+                    }
+                }
+                if (enqueued) {
+                    cap_.io->cv.notify_one();
+                    continue;
+                }
+                if (log_spawn_err) cap_debug_log("[openrr capture] writer thread error: aborting active clip safely\n");
+            } else if (s.post_recorded && !dev_lost) {
                 char msg[256];
                 std::snprintf(msg, sizeof msg,
                               "[openrr capture] skipped unexecuted/discarded GPU slot (clip_%04u frame %u)\n",
                               s.hdr.clip_id, s.hdr.clip_frame);
                 cap_debug_log(msg);
             }
-            if (s.map) *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
+
+            if (s.map && !dev_lost) *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
             s.clip_dir.clear();
             s.serial = 0;
-            s.pending = false;
             s.tracked = false;
             s.post_recorded = false;
             s.sentinel_written = false;
             s.deferred_tile = false;
-            if (cap_.pending_count > 0) --cap_.pending_count;
+            {
+                std::lock_guard<std::mutex> lock(cap_.io->mutex);
+                s.state = CapSlotState::Free;
+                if (cap_.io->gpu_pending > 0) --cap_.io->gpu_pending;
+            }
+            cap_.io->cv.notify_all();
         }
     }
 
-    // Settle clip status only after recording ends AND every pending slot in the ring has drained,
-    // so out-of-order retirement of the last frame never falsely reports a complete clip as incomplete.
-    if (cap_.clip_report_pending && !cap_.recording && cap_.pending_count == 0) {
-        cap_.clip_report_pending = false;
-        char msg[512];
-        if (cap_.clip_written_frames == cap_.clip_frames) {
-            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u complete (%u/%u frames) -> %s\n",
-                          cap_.clip_id, cap_.clip_written_frames, cap_.clip_frames, cap_.clip_report_dir.c_str());
-            cap_debug_log(msg);
-#ifdef _WIN32
-            if (cap_.start_frame < 0) Beep(1320, 70);
-#endif
-        } else {
-            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u incomplete (wrote %u/%u frames) -> %s\n",
-                          cap_.clip_id, cap_.clip_written_frames, cap_.clip_frames, cap_.clip_report_dir.c_str());
-            cap_debug_log(msg);
-#ifdef _WIN32
-            if (cap_.start_frame < 0) {
-                Beep(440, 60);
-                Beep(440, 60);
-            }
-#endif
-        }
-        cap_.clip_report_dir.clear();
-    }
+    cap_maybe_report_clip();
 }
 
 void Engine::cap_copy_blob(CapSlot& s, uint32_t blob_id, const Buffer& src, uint32_t bytes) {
@@ -1476,9 +1701,27 @@ void Engine::cap_copy_blob(CapSlot& s, uint32_t blob_id, const Buffer& src, uint
 void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, bool wide, bool reset_k32,
                              const Buffer& attr_src, uint32_t attr_stride, uint32_t attr_bytes, int cur, int old) {
     cap_.active_slot = -1;
-    if (cap_.pending_count > 0 || (cap_.clip_report_pending && !cap_.recording)) cap_drain_ready(false);
+    if (!cap_.io) return;
 
-    if (!cap_.recording) {
+    {
+        bool need_drain = cap_.clip_report_pending;
+        if (!need_drain) {
+            std::lock_guard<std::mutex> lock(cap_.io->mutex);
+            need_drain = (cap_.io->gpu_pending > 0 || cap_.io->io_pending > 0);
+        }
+        if (need_drain) cap_drain_ready(false);
+    }
+
+    bool recording = false;
+    uint32_t total_pending = 0;
+    {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        recording = cap_.io->recording;
+        total_pending = cap_.io->gpu_pending + cap_.io->io_pending;
+        if (!recording && !cap_.active_clip_dir.empty()) cap_.active_clip_dir.clear();
+    }
+
+    if (!recording) {
         bool start_now = false;
         if (cap_.start_frame >= 0) {
             if (!cap_.auto_triggered && frame_ == uint64_t(cap_.start_frame)) {
@@ -1494,7 +1737,8 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
             cap_.hotkey_prev = combo_down;
 #endif
         }
-        if (start_now && cap_.pending_count == 0) {
+        if (start_now && total_pending == 0) {
+            if (cap_.clip_report_pending) cap_maybe_report_clip();
             // Estimate worst-case clip size using DRS max allocated render extent AND worst-case
             // wide attribute layout (pair_e8=false, wide=true -> 64 B/px on fast, 96 B/px on legacy)
             // so mid-clip DRS upscale or transparent/SSS wide-attr switches never bypass the reserve.
@@ -1535,10 +1779,15 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
             cap_.active_clip_dir = std::move(reserved_dir);
             cap_.clip_report_dir = cap_.active_clip_dir;
             cap_.clip_frame = 0;
-            cap_.clip_written_frames = 0;
-            cap_.io_error_logged = false;
-            cap_.recording = true;
             cap_.clip_report_pending = true;
+            {
+                std::lock_guard<std::mutex> lock(cap_.io->mutex);
+                cap_.io->clip_written_frames = 0;
+                cap_.io->io_error = false;
+                cap_.io->io_error_logged = false;
+                cap_.io->recording = true;
+                recording = true;
+            }
             char msg[512];
             std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u start (%ux%u -> %ux%u, frames=%u, ref=%d, est=%.2f GiB) -> %s\n",
                           cap_.clip_id, render_.x, render_.y, output_.x, output_.y, cap_.clip_frames, cap_.ref_mode,
@@ -1549,16 +1798,53 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
 #endif
         }
     }
-    if (!cap_.recording) return;
+    if (!recording) return;
 
-    // Pick a retired/free slot; never overwrite a slot whose GPU copy has not retired yet.
+    // Pick a free slot; backpressure on the writer CV if all slots are occupied and at least one is IoQueued
+    // so mid-clip frames are never silently dropped on slow disks.
     int free_idx = -1;
-    for (uint32_t step = 0; step < kCapRing; ++step) {
-        const uint32_t cand = (cap_.ring_cursor + step) % kCapRing;
-        if (!cap_.ring[cand].pending) {
-            free_idx = int(cand);
-            break;
+    bool wait_timed_out = false;
+    {
+        std::unique_lock<std::mutex> lock(cap_.io->mutex);
+        auto find_free = [&]() -> int {
+            for (uint32_t step = 0; step < kCapRing; ++step) {
+                const uint32_t cand = (cap_.ring_cursor + step) % kCapRing;
+                if (cap_.ring[cand].state == CapSlotState::Free) return int(cand);
+            }
+            return -1;
+        };
+        free_idx = find_free();
+        if (free_idx < 0 && cap_.io->io_pending > 0) {
+            const bool ready = cap_.io->cv.wait_for(lock, std::chrono::milliseconds(cap_.wait_timeout_ms), [&] {
+                free_idx = find_free();
+                return free_idx >= 0 || cap_.io->io_pending == 0 || !cap_.io->recording || cap_.io->stop;
+            });
+            if (free_idx < 0) free_idx = find_free();
+            if (!ready && free_idx < 0 && cap_.io->io_pending > 0 && cap_.io->recording && !cap_.io->stop) {
+                wait_timed_out = true;
+                cap_.io->recording = false;
+                cap_.io->io_error = true;
+                cap_.io->io_error_logged = true;
+            }
         }
+        if (!cap_.io->recording) {
+            cap_.active_clip_dir.clear();
+            if (!wait_timed_out) return;
+        }
+    }
+    if (wait_timed_out) {
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "[openrr capture] clip_%04u aborted at frame %u/%u: capture writer timed out after %u ms\n",
+                      cap_.clip_id, cap_.clip_frame, cap_.clip_frames, cap_.wait_timeout_ms);
+        cap_debug_log(msg);
+#ifdef _WIN32
+        if (cap_.start_frame < 0) {
+            Beep(440, 60);
+            Beep(440, 60);
+        }
+#endif
+        return;
     }
     if (free_idx < 0) return;
     CapSlot& s = cap_.ring[free_idx];
@@ -1590,14 +1876,18 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
         }
     } catch (...) {
         s.map = nullptr;
-        cap_.recording = false;
+        {
+            std::lock_guard<std::mutex> lock(cap_.io->mutex);
+            cap_.io->recording = false;
+        }
+        cap_.active_clip_dir.clear();
         return;
     }
 
     // Clear completion sentinel before recording any GPU copies into this slot.
     *reinterpret_cast<volatile uint32_t*>(s.map) = 0u;
 
-    std::memset(&s.hdr, 0, sizeof(s.hdr));
+    s.hdr = CapHeader{};
     std::memcpy(s.hdr.magic, "ONRCAP01", 8);
     s.hdr.version = 1u;
     s.hdr.clip_id = cap_.clip_id;
@@ -1685,15 +1975,18 @@ void Engine::cap_after_post() {
     s.serial = dev_ ? dev_->recording_serial() : 0;
     s.tracked = dev_ && dev_->recording_tracked(s.serial);
     s.post_recorded = true;
-    s.pending = true;
-    ++cap_.pending_count;
+    if (cap_.io) {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        s.state = CapSlotState::GpuPending;
+        ++cap_.io->gpu_pending;
+        ++cap_.clip_frame;
+        if (cap_.clip_frame >= cap_.clip_frames) {
+            cap_.io->recording = false;
+            cap_.active_clip_dir.clear();
+        }
+    }
     cap_.ring_cursor = (uint32_t(cap_.active_slot) + 1u) % kCapRing;
     cap_.active_slot = -1;
-    ++cap_.clip_frame;
-    if (cap_.clip_frame >= cap_.clip_frames) {
-        cap_.recording = false;
-        cap_.active_clip_dir.clear();
-    }
 }
 
 }  // namespace onr

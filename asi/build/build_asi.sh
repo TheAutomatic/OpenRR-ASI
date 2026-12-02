@@ -165,6 +165,7 @@ EXPORTS
     OnrRrGetFp8
     OnrRrGetGpuTiming
     OnrRrGetDirectStatus
+    OnrRrIsCaptureBusy
     OnrRrDiagnostic
     OnrRrNotifyD3d12ListReset
     OnrRrNotifyD3d12ListReleased

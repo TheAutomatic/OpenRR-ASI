@@ -6,7 +6,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "opennr_rr/gpu_arch.hpp"
@@ -222,6 +224,9 @@ public:
     bool recording_tracked(uint64_t serial) override;
     bool recording_retired(uint64_t serial) override;
     bool device_lost() const override;
+    void note_external_submit(uint64_t serial, VkFence fence);
+    void note_external_retired(uint64_t serial);
+    void clear_external_fences();
     void barrier() override;        // compute -> compute (wide after a fill / update)
     void barrier_wide() override;   // compute and transfer -> compute, transfer and indirect
     std::vector<double> submit();
@@ -311,6 +316,9 @@ private:
     bool host_query_reset_ = false;
     bool compute_full_subgroups_ = false;
     bool own_fence_pending_ = false;
+    bool lost_ = false;
+    mutable std::mutex ext_fences_m_;
+    std::unordered_map<uint64_t, VkFence> ext_fences_;
     std::vector<uint32_t> families_;          // hosted: the buffers' and images' concurrent queue families
     std::vector<QueryProof> active_queries_;
     std::vector<Grave> grave_;

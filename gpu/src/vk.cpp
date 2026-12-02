@@ -1000,6 +1000,7 @@ void Device::poll_own_fence() {
         vkResetFences(dev_, 1, &fence_);
     } else if (r == VK_ERROR_DEVICE_LOST) {
         own_fence_pending_ = false;
+        lost_ = true;
     }
 }
 
@@ -1030,6 +1031,7 @@ void Device::submit_own() {
         vkResetFences(dev_, 1, &fence_);
     } else if (r == VK_ERROR_DEVICE_LOST) {
         own_fence_pending_ = false;
+        lost_ = true;
     }
     check(r, "vkWaitForFences");
 }
@@ -1040,6 +1042,7 @@ Device::Device() = default;
 Device::~Device() {
     if (!dev_) return;
     aco_state_.reset();
+    clear_external_fences();
     // hosted: the host's device is idle by now (the runtime's Destroy contract); everything goes at once
     const bool hosted = std::exchange(hosted_, false);
     if (!hosted) vkDeviceWaitIdle(dev_);
@@ -2340,8 +2343,51 @@ bool Device::recording_tracked(uint64_t serial) {
     return true;   // already swept out on confirmed command-buffer retirement
 }
 
+void Device::note_external_submit(uint64_t serial, VkFence fence) {
+    if (!serial || !fence) return;
+    std::lock_guard<std::mutex> lock(ext_fences_m_);
+    ext_fences_[serial] = fence;
+}
+
+void Device::note_external_retired(uint64_t serial) {
+    if (!serial) return;
+    std::lock_guard<std::mutex> lock(ext_fences_m_);
+    ext_fences_.erase(serial);
+}
+
+void Device::clear_external_fences() {
+    std::lock_guard<std::mutex> lock(ext_fences_m_);
+    ext_fences_.clear();
+}
+
 bool Device::recording_retired(uint64_t serial) {
-    if (!hosted_) return !own_fence_pending_;
+    if (!hosted_) {
+        if (!serial) return true;
+        if (serial == current_serial_) return false;
+        VkFence f = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lock(ext_fences_m_);
+            auto it = ext_fences_.find(serial);
+            if (it != ext_fences_.end()) f = it->second;
+        }
+        if (f != VK_NULL_HANDLE) {
+            if (!dev_ || vk_device_is_destroyed(dev_)) {
+                note_external_retired(serial);
+                return true;
+            }
+            const VkResult r = vkGetFenceStatus(dev_, f);
+            if (r == VK_SUCCESS) {
+                note_external_retired(serial);
+                return true;
+            }
+            if (r == VK_ERROR_DEVICE_LOST) {
+                lost_ = true;
+                note_external_retired(serial);
+            }
+            return false;
+        }
+        return !own_fence_pending_;
+    }
     if (!serial) return true;
     if (serial == current_serial_) return false;
     sweep(false);
@@ -2350,7 +2396,7 @@ bool Device::recording_retired(uint64_t serial) {
 }
 
 bool Device::device_lost() const {
-    return dev_ && vk_device_is_destroyed(dev_);
+    return lost_ || (dev_ && vk_device_is_destroyed(dev_));
 }
 
 void Device::bind(VkCommandBuffer c, VkQueryPool q) {

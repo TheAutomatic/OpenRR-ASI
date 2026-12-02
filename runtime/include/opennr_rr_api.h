@@ -410,6 +410,11 @@ typedef struct OnrRrDirectStatus {
 __declspec(dllexport)
 #endif
 int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out);
+// Returns 1 while offline diagnostic capture is actively recording or draining GPU/disk I/O slots, 0 otherwise.
+#if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
+__declspec(dllexport)
+#endif
+int32_t OnrRrIsCaptureBusy(void* context);
 /*
  * Host command-recording lifecycle notifications (required for slot & resource retirement on
  * Record / RecordPost / RecordVk when not using the ASI plugin's automatic API hooks):

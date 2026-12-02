@@ -8,9 +8,11 @@
 #include "rr_pe_crash.hpp"
 #include "rr_pe_d3d12_hook_policy.hpp"
 #include "rr_pe_d3d12_direct_hooks.hpp"
+#include "rr_d3d12_direct_state.hpp"
 #include "rr_pe_d3d12split.hpp"
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
+#include "rr_frame_reset.hpp"
 #include "rr_pe_log.hpp"
 #include "rr_pe_nvapi_compat.hpp"
 #include "rr_pe_vkdevice.hpp"
@@ -61,14 +63,13 @@ using openrr::pe::log;
 
 HMODULE g_self = nullptr;
 
-template <class T>
-struct ComPtrHold {
-    T* p = nullptr;
-    ComPtrHold() = default;
-    explicit ComPtrHold(T* ptr) : p(ptr) {}
-    ~ComPtrHold() { if (p) p->Release(); }
-    ComPtrHold(const ComPtrHold&) = delete;
-    ComPtrHold& operator=(const ComPtrHold&) = delete;
+using openrr::pe::ComPtrHold;
+using openrr::pe::DirectListState;
+using openrr::pe::DirectRootArgs;
+
+struct EvalEndNote {
+    openrr::pe::HistoryResetTracker& tracker;
+    ~EvalEndNote() { tracker.note_eval_end(GetTickCount64()); }
 };
 
 std::wstring wide_from_utf8(const std::string& s) {
@@ -186,60 +187,6 @@ bool in_hookable_d3d12_module(const void* fn, std::string* out_mod = nullptr) {
     return openrr::pe::is_hookable_d3d12_target(fn, g_self, out_mod);
 }
 
-struct DirectRootArgs {
-    ID3D12RootSignature* rs = nullptr;
-    bool rs_set = false;
-    uint64_t mask = 0;
-    uint8_t kind[64]{};   // 1 table, 2 CBV, 3 SRV, 4 UAV
-    uint64_t value[64]{};
-    uint64_t const_param_mask = 0;
-    uint64_t const_dword_mask[64]{};
-    std::unique_ptr<std::array<uint32_t, 64>> const_vals[64]{};
-
-    void clear_bindings() {
-        mask = 0;
-        const_param_mask = 0;
-    }
-
-    void set_rs(ID3D12RootSignature* r) {
-        if (!rs_set || r != rs) clear_bindings();
-        rs = r;
-        rs_set = true;
-    }
-
-    void set(UINT index, uint8_t k, uint64_t v) {
-        if (index >= 64) return;
-        mask |= (1ull << index);
-        kind[index] = k;
-        value[index] = v;
-    }
-
-    void constant(UINT index, UINT offset, uint32_t v) {
-        if (index >= 64 || offset >= 64) return;
-        if (!const_vals[index]) const_vals[index] = std::make_unique<std::array<uint32_t, 64>>();
-        if (!(const_param_mask & (1ull << index))) {
-            const_dword_mask[index] = 0;
-            const_param_mask |= (1ull << index);
-        }
-        (*const_vals[index])[offset] = v;
-        const_dword_mask[index] |= (1ull << offset);
-    }
-
-    void clear_constant_range(UINT index, UINT offset, UINT count) {
-        if (index >= 64 || offset >= 64 || count == 0) return;
-        for (UINT i = 0; i < count && (offset + i) < 64; ++i) {
-            constant(index, offset + i, 0u);
-        }
-    }
-
-    void clear_root_view(UINT index, uint8_t k) {
-        if (index >= 64) return;
-        if ((mask & (1ull << index)) && (k == 0 || kind[index] == k)) {
-            mask &= ~(1ull << index);
-        }
-    }
-};
-
 struct DirectCmdSigInfo {
     uint8_t pipeline_kind = 0; // 1 = graphics, 2 = compute
     uint64_t view_clear_mask = 0;
@@ -263,79 +210,7 @@ void apply_cmd_sig_to_root(DirectRootArgs& r, const DirectCmdSigInfo* sig) {
     }
 }
 
-struct ObservedTextureBarrier {
-    ID3D12Resource* resource;
-    bool enhanced;
-    UINT before, after;
-    UINT access_before, access_after;
-    UINT flags;
-    D3D12_BARRIER_SUBRESOURCE_RANGE range;
-};
-
-struct DirectListState {
-    // Diagnostic history only. A command list can inherit states from earlier submissions.
-    std::vector<ObservedTextureBarrier> barriers;
-    size_t barrier_cursor = 0;
-
-    void note_barrier(const ObservedTextureBarrier& b) {
-        constexpr size_t capacity = 128;
-        if (barriers.size() < capacity) barriers.push_back(b);
-        else barriers[barrier_cursor] = b;
-        barrier_cursor = (barrier_cursor + 1) % capacity;
-    }
-
-    void clear_barriers() {
-        barriers.clear();
-        barrier_cursor = 0;
-    }
-
-    const ObservedTextureBarrier* last_barrier(const void* resource) const {
-        for (size_t i = 0; i < barriers.size(); ++i) {
-            const size_t pos = (barrier_cursor + barriers.size() - i - 1) % barriers.size();
-            if (barriers[pos].resource == resource) return &barriers[pos];
-        }
-        return nullptr;
-    }
-    bool valid = false;
-    bool unknown = false;
-    UINT heap_count = 0;
-    ID3D12DescriptorHeap* heaps[2]{};
-    DirectRootArgs compute_root{};
-    ID3D12PipelineState* pso = nullptr;
-    bool pso_set = false;
-    ID3D12StateObject* state_object = nullptr;
-    bool so_set = false;
-    bool so_last = false;
-
-    void reset(ID3D12PipelineState* initial) {
-        valid = true;
-        unknown = false;
-        heap_count = 0;
-        heaps[0] = heaps[1] = nullptr;
-        compute_root.rs = nullptr;
-        compute_root.rs_set = false;
-        compute_root.clear_bindings();
-        pso = initial;
-        pso_set = (initial != nullptr);
-        state_object = nullptr;
-        so_set = false;
-        so_last = false;
-    }
-
-    void clear_state(ID3D12PipelineState* initial) {
-        const bool v = valid;
-        const bool u = unknown;
-        reset(initial);
-        valid = v;
-        unknown = u;
-    }
-};
-
-struct DirectStateShard {
-    std::mutex mutex;
-    std::unordered_map<void*, DirectListState*> map;
-};
-DirectStateShard g_direct_shards[16];
+openrr::pe::DirectStateTable g_direct_states;
 thread_local void* t_direct_last_key = nullptr;
 thread_local DirectListState* t_direct_last_state = nullptr;
 
@@ -343,11 +218,7 @@ thread_local DirectListState* t_direct_last_state = nullptr;
 DirectListState* direct_state_of(void* list) {
     if (!list) return nullptr;
     if (list == t_direct_last_key && t_direct_last_state) return t_direct_last_state;
-    const size_t idx = (reinterpret_cast<uintptr_t>(list) >> 4) & 15u;
-    DirectStateShard& shard = g_direct_shards[idx];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    auto& ptr = shard.map[list];
-    if (!ptr) ptr = new DirectListState();
+    DirectListState* ptr = g_direct_states.of(list);
     t_direct_last_key = list;
     t_direct_last_state = ptr;
     return ptr;
@@ -359,15 +230,7 @@ void direct_forget_list(void* list) {
         t_direct_last_key = nullptr;
         t_direct_last_state = nullptr;
     }
-    const size_t idx = (reinterpret_cast<uintptr_t>(list) >> 4) & 15u;
-    DirectStateShard& shard = g_direct_shards[idx];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    auto it = shard.map.find(list);
-    if (it != shard.map.end() && it->second) {
-        it->second->reset(nullptr);
-        it->second->clear_barriers();
-        it->second->valid = false;
-    }
+    g_direct_states.forget(list);
 }
 
 std::mutex g_direct_cmd_sig_mutex;
@@ -572,11 +435,11 @@ HRESULT STDMETHODCALLTYPE hk_cl_reset(ID3D12GraphicsCommandList* cl, ID3D12Comma
     const HRESULT hr = real_cl_reset(cl, alloc, pso);
     if (SUCCEEDED(hr) && cl && !in_openrr_or_peer_record()) {
         OnrRrNotifyD3d12ListReset(cl, alloc);
-        ComPtrHold<ID3D12GraphicsCommandList> native_cl{onr::unwrap_d3d12_command_list(cl)};
-        if (VkCommandBuffer vk_cb = openrr::pe::vkd3d::peek_vk_cmd(native_cl.p ? native_cl.p : cl)) {
+        const auto resolved = openrr::pe::resolve_direct_state_cmd(cl);
+        if (VkCommandBuffer vk_cb = openrr::pe::vkd3d::peek_vk_cmd(resolved.state_cl)) {
             OnrRrNotifyVkCommandBufferReset(vk_cb);
         }
-        DirectListState* state = direct_state_of(cl);
+        DirectListState* state = direct_state_of(resolved.state_cl);
         state->reset(pso);
         state->clear_barriers();
     }
@@ -794,7 +657,8 @@ HRESULT STDMETHODCALLTYPE hk_dev_create_cl(ID3D12Device* dev, UINT mask, D3D12_C
         ID3D12GraphicsCommandList* list = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             OnrRrNotifyD3d12ListReset(list, alloc);
-            DirectListState* state = direct_state_of(list);
+            const auto resolved = openrr::pe::resolve_direct_state_cmd(list);
+            DirectListState* state = direct_state_of(resolved.state_cl);
             state->reset(pso);
             state->clear_barriers();
             list->Release();
@@ -810,7 +674,8 @@ HRESULT STDMETHODCALLTYPE hk_dev4_create_cl1(void* dev4, UINT mask, D3D12_COMMAN
         ID3D12GraphicsCommandList* list = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             OnrRrNotifyD3d12ListReset(list, nullptr);
-            DirectListState* state = direct_state_of(list);
+            const auto resolved = openrr::pe::resolve_direct_state_cmd(list);
+            DirectListState* state = direct_state_of(resolved.state_cl);
             state->reset(nullptr);
             state->clear_barriers();
             list->Release();
@@ -983,26 +848,10 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
     if (g_direct_hooks_installed.load(std::memory_order_relaxed))
         return g_direct_hooks_ok.load(std::memory_order_relaxed) && cmd_sig_ok;
 
-    ID3D12CommandAllocator* temp_alloc = nullptr;
-    ID3D12GraphicsCommandList* temp_cl = nullptr;
-    if (!cl && dev) {
-        if (SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&temp_alloc))) && temp_alloc) {
-            if (SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, temp_alloc, nullptr, IID_PPV_ARGS(&temp_cl))) && temp_cl) {
-                temp_cl->Close();
-                cl = temp_cl;
-            }
-        }
-    }
-    struct TempHold {
-        ID3D12GraphicsCommandList* l;
-        ID3D12CommandAllocator* a;
-        ~TempHold() {
-            if (l) l->Release();
-            if (a) a->Release();
-        }
-    } temp_hold{temp_cl, temp_alloc};
-
-    if (!cl) return false;
+    const auto targets = openrr::pe::resolve_direct_hook_targets(dev, cl);
+    ID3D12Device* target_dev = targets.target_dev;
+    ID3D12GraphicsCommandList* target_cl = targets.target_cl;
+    if (!target_cl) return false;
 
     auto resolve_list_fn = [&](void** table, unsigned slot) -> void* {
         return openrr::pe::resolve_hookable_d3d12_target(
@@ -1011,7 +860,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
             [&](void*) { return unwrap_dlssnr_list_slot(table, slot); });
     };
 
-    void** vt = *reinterpret_cast<void***>(cl);
+    void** vt = *reinterpret_cast<void***>(target_cl);
     const openrr::pe::BatchHookItem cl_items[] = {
         {"Reset",                             10, resolve_list_fn(vt, 10), reinterpret_cast<void*>(&hk_cl_reset),             reinterpret_cast<void**>(&real_cl_reset)},
         {"ClearState",                        11, resolve_list_fn(vt, 11), reinterpret_cast<void*>(&hk_cl_clear_state),       reinterpret_cast<void**>(&real_cl_clear_state)},
@@ -1102,7 +951,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
         legacy_created = create_optional("ResourceBarrier", 26, resolve_list_fn(vt, 26), reinterpret_cast<void*>(&hk_cl_barrier),
                                          reinterpret_cast<void**>(&real_cl_barrier));
         ID3D12GraphicsCommandList7* cl7 = nullptr;
-        if (SUCCEEDED(cl->QueryInterface(IID_PPV_ARGS(&cl7))) && cl7) {
+        if (SUCCEEDED(target_cl->QueryInterface(IID_PPV_ARGS(&cl7))) && cl7) {
             void** vt7 = *reinterpret_cast<void***>(cl7);
             enhanced_created = create_optional("Barrier", 80, resolve_list_fn(vt7, 80), reinterpret_cast<void*>(&hk_cl_barrier7),
                                                reinterpret_cast<void**>(&real_cl_barrier7));
@@ -1111,15 +960,15 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
     }
 
     IUnknown* cl4 = nullptr;
-    if (SUCCEEDED(cl->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
+    if (SUCCEEDED(target_cl->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
         void** vt4 = *reinterpret_cast<void***>(cl4);
         create_optional("SetPipelineState1", 75, resolve_list_fn(vt4, 75), reinterpret_cast<void*>(&hk_cl_set_pso1),
                         reinterpret_cast<void**>(&real_cl_set_pso1));
         cl4->Release();
     }
 
-    if (dev) {
-        void** dvt = *reinterpret_cast<void***>(dev);
+    if (target_dev) {
+        void** dvt = *reinterpret_cast<void***>(target_dev);
         void* create_cl_fn = openrr::pe::resolve_hookable_d3d12_target(
             dvt[12],
             [&](const void* fn, std::string* out_m) { return in_hookable_d3d12_module(fn, out_m); },
@@ -1127,7 +976,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
         create_optional("CreateCommandList", 12, create_cl_fn, reinterpret_cast<void*>(&hk_dev_create_cl),
                         reinterpret_cast<void**>(&real_dev_create_cl));
         IUnknown* dev4 = nullptr;
-        if (SUCCEEDED(dev->QueryInterface(kIID_Dev4, reinterpret_cast<void**>(&dev4))) && dev4) {
+        if (SUCCEEDED(target_dev->QueryInterface(kIID_Dev4, reinterpret_cast<void**>(&dev4))) && dev4) {
             void** dvt4 = *reinterpret_cast<void***>(dev4);
             create_optional("CreateCommandList1", 51, dvt4[51], reinterpret_cast<void*>(&hk_dev4_create_cl1),
                             reinterpret_cast<void**>(&real_dev4_create_cl1));
@@ -1186,47 +1035,7 @@ void log_direct_texture_barriers(ID3D12GraphicsCommandList* cmd, const OnrRrFram
 }
 
 bool restore_direct_state(ID3D12GraphicsCommandList* cmd) {
-    const DirectListState* s = direct_state_of(cmd);
-    if (!s || !s->valid || s->unknown) return false;
-
-    ++t_in_openrr_record;
-    const DirectRootArgs& r = s->compute_root;
-    if (r.rs_set && r.rs) {
-        cmd->SetComputeRootSignature(r.rs);
-        for (UINT i = 0; i < 64; ++i) {
-            if (r.mask & (1ull << i)) {
-                switch (r.kind[i]) {
-                    case 1: cmd->SetComputeRootDescriptorTable(i, {r.value[i]}); break;
-                    case 2: cmd->SetComputeRootConstantBufferView(i, r.value[i]); break;
-                    case 3: cmd->SetComputeRootShaderResourceView(i, r.value[i]); break;
-                    case 4: cmd->SetComputeRootUnorderedAccessView(i, r.value[i]); break;
-                    default: break;
-                }
-            }
-            if ((r.const_param_mask & (1ull << i)) && r.const_vals[i]) {
-                uint64_t dm = r.const_dword_mask[i];
-                while (dm) {
-                    const UINT start = UINT(__builtin_ctzll(dm));
-                    UINT count = 0;
-                    while (start + count < 64 && (dm & (1ull << (start + count)))) ++count;
-                    cmd->SetComputeRoot32BitConstants(i, count, &(*r.const_vals[i])[start], start);
-                    const uint64_t run = (count == 64) ? ~0ull : ((1ull << count) - 1ull);
-                    dm &= ~(run << start);
-                }
-            }
-        }
-    }
-    if (s->so_last && s->so_set && s->state_object) {
-        ID3D12GraphicsCommandList4* cl4 = nullptr;
-        if (SUCCEEDED(cmd->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
-            cl4->SetPipelineState1(s->state_object);
-            cl4->Release();
-        }
-    } else if (s->pso_set && s->pso) {
-        cmd->SetPipelineState(s->pso);
-    }
-    --t_in_openrr_record;
-    return true;
+    return openrr::pe::restore_direct_list_state(direct_state_of(cmd), cmd, t_in_openrr_record);
 }
 
 // ---- Runtime API & nvngx_dlssd.dll discovery ----
@@ -1958,7 +1767,7 @@ struct RrContext {
     int mode_applied = -1;
     uint64_t frame_count = 0;
     uint32_t unknown_streak = 0;
-    ULONGLONG last_eval_tick = 0;
+    openrr::pe::HistoryResetTracker history_reset{};
     bool guides_logged = false;
     int logged_hw_depth = -1;
     uint32_t ngx_log_count = 0;
@@ -2242,12 +2051,10 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
             depth_inverted ? "reversed Z" : "standard Z");
     }
 
-    const ULONGLONG now_tick = GetTickCount64();
-    const bool stale_history = ctx.last_eval_tick != 0 && (now_tick - ctx.last_eval_tick) > 250;
-    ctx.last_eval_tick = now_tick;
-
     uint32_t reset = 0;
-    if ((params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0) || stale_history)
+    const bool game_reset = params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0;
+    const bool cap_busy = ctx.runtime_ctx && OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0;
+    if (ctx.history_reset.should_reset_frame(game_reset, GetTickCount64(), cap_busy))
         frame.flags |= ONR_RR_FRAME_RESET;
     if (hw_depth) frame.flags |= ONR_RR_FRAME_HW_DEPTH;
     if (depth_inverted) frame.flags |= ONR_RR_FRAME_DEPTH_INVERTED;
@@ -2415,12 +2222,10 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
     else if (is_vk_depth_format(VkFormat(depth_img->format))) hw_depth = true;
     else if (ctx.has_ngx_depth_type) hw_depth = ctx.ngx_hw_depth;
 
-    const ULONGLONG now_tick_vk = GetTickCount64();
-    const bool stale_history_vk = ctx.last_eval_tick != 0 && (now_tick_vk - ctx.last_eval_tick) > 250;
-    ctx.last_eval_tick = now_tick_vk;
-
     uint32_t reset = 0;
-    if ((params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0) || stale_history_vk)
+    const bool game_reset_vk = params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0;
+    const bool cap_busy_vk = ctx.runtime_ctx && OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0;
+    if (ctx.history_reset.should_reset_frame(game_reset_vk, GetTickCount64(), cap_busy_vk))
         frame.flags |= ONR_RR_FRAME_RESET;
     if (hw_depth) frame.flags |= ONR_RR_FRAME_HW_DEPTH;
     if (depth_inverted) frame.flags |= ONR_RR_FRAME_DEPTH_INVERTED;
@@ -2820,6 +2625,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     if (!fill_d3d12_frame(ctx, *params, d3d_frame)) {
         return NVSDK_NGX_Result_Fail;
     }
+    EvalEndNote eval_end_note{ctx.history_reset};
 
     OnrRrFrame vk_frame = d3d_frame;
     vk_frame.size = sizeof(vk_frame);
@@ -2862,8 +2668,8 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
         OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
     }
 
-    ComPtrHold<ID3D12GraphicsCommandList> native_cmd{onr::unwrap_d3d12_command_list(cmd)};
-    ID3D12GraphicsCommandList* interop_cmd = native_cmd.p ? native_cmd.p : cmd;
+    const auto interop_resolved = openrr::pe::resolve_direct_state_cmd(cmd);
+    ID3D12GraphicsCommandList* interop_cmd = interop_resolved.state_cl;
     openrr::pe::vkd3d::ScopedCmdInterop cmd_scope(session, interop_cmd);
     if (!cmd_scope.vk_cmd) {
         log("[openrr] vkd3d-proton: failed to obtain VkCommandBuffer for command list %p", static_cast<void*>(interop_cmd));
@@ -2924,6 +2730,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     if (!fill_d3d12_frame(ctx, *params, frame)) {
         return NVSDK_NGX_Result_Fail;
     }
+    EvalEndNote eval_end_note{ctx.history_reset};
 
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx.runtime_ctx, &running_be);
@@ -2958,6 +2765,8 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
 
     if (running_be == ONR_RR_BACKEND_D3D12) {
         ID3D12Device* diag_dev = ctx.d3d12_device;
+        const auto resolved_cmd = openrr::pe::resolve_direct_state_cmd(cmd);
+        ID3D12GraphicsCommandList* state_cl = resolved_cmd.state_cl;
         if (!split_ok) {
             if (!direct_hooks_ok) {
                 static std::atomic<bool> logged_unavail{false};
@@ -2967,7 +2776,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                 return NVSDK_NGX_Result_Fail;
             }
             if (ctx.native_d3d12_device) diag_dev = ctx.native_d3d12_device;
-            const DirectListState* st = direct_state_of(cmd);
+            const DirectListState* st = direct_state_of(state_cl);
             if (!st || !st->valid || st->unknown) {
                 const uint32_t streak = ++ctx.unknown_streak;
                 if (streak <= 2) {
@@ -3006,7 +2815,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         if (trace) {
             log("[d3d12 diag] Evaluate list=%p next_frame=%llu", static_cast<void*>(cmd),
                 static_cast<unsigned long long>(ctx.frame_count + 1));
-            log_direct_texture_barriers(cmd, frame);
+            log_direct_texture_barriers(state_cl, frame);
         }
         ++t_in_openrr_record;
         const int32_t rc = openrr::pe::record_d3d12(ctx.runtime_ctx, &frame, cmd, host_bound, trace);
@@ -3019,7 +2828,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                 openrr::pe::split::restore(cmd, state);
                 restored = true;
             } else {
-                restored = restore_direct_state(cmd);
+                restored = restore_direct_state(state_cl);
             }
         }
         if (trace) {
@@ -3479,6 +3288,7 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
 
     OnrRrFrame frame{};
     if (!fill_vk_frame(ctx, *params, frame)) return NVSDK_NGX_Result_Fail;
+    EvalEndNote eval_end_note{ctx.history_reset};
 
     int32_t rc = ONR_RR_FAILED;
     {

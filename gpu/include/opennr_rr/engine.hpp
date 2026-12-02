@@ -7,6 +7,7 @@
 #include "opennr_rr/weights.hpp"
 
 #include <array>
+#include <memory>
 #include <vector>
 
 namespace onr {
@@ -122,8 +123,11 @@ bool reserve_exclusive_clip_dir(const std::string& base_dir, uint32_t& next_clip
 
 class Engine {
 public:
+    Engine();
+    ~Engine();
     void init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
     void destroy();
+    bool cap_busy() const;
     void set_fast(bool fast) { fast_ = fast; }
     void set_kernels(const Kernels* k, bool fast) { k_ = k, fast_ = fast; }
     const Kernels* kernels() const { return k_; }
@@ -256,8 +260,13 @@ private:
     uint64_t deep_since_ = 0;        // fast mode frames since the last reset
 
     // Optional offline diagnostic capture (disabled by default; zero overhead when !cap_.enabled)
-    static constexpr uint32_t kCapRing = 6;
+    static constexpr uint32_t kCapRing = 8;
     static constexpr uint32_t kCapDoneMagic = 0x4F4E5243u;   // "ONRC" GPU-written completion sentinel
+    enum class CapSlotState : uint8_t {
+        Free = 0,
+        GpuPending = 1,
+        IoQueued = 2,
+    };
     struct CapBlobDesc {
         uint32_t id = 0;
         uint32_t bytes = 0;
@@ -299,12 +308,13 @@ private:
         uint64_t rb_off[12] = {};
         uint64_t serial = 0;
         uint64_t total_rb_bytes = 0;
-        bool pending = false;
+        CapSlotState state = CapSlotState::Free;
         bool tracked = false;
         bool post_recorded = false;
         bool sentinel_written = false;
         bool deferred_tile = false;
     };
+    struct CapIo;
     struct CaptureState {
         bool enabled = false;
         std::string dir;
@@ -315,25 +325,30 @@ private:
         int64_t start_frame = -1;
         int ref_mode = 1;
         uint64_t min_free_bytes = kCaptureDefaultMinFreeBytes;
-        bool recording = false;
         bool clip_report_pending = false;
         bool auto_triggered = false;
         bool hotkey_prev = false;
-        bool io_error_logged = false;
         uint32_t next_clip_id = 0;
         uint32_t clip_id = 0;
         uint32_t clip_frame = 0;
-        uint32_t clip_written_frames = 0;
         uint32_t ring_cursor = 0;
-        uint32_t pending_count = 0;
+        uint32_t wait_timeout_ms = 5000;
+        uint32_t reported_clips = 0;
+        uint32_t last_reported_clip_id = 0;
+        uint32_t last_reported_written = 0;
         int active_slot = -1;
         CapSlot ring[kCapRing];
+        std::unique_ptr<CapIo> io;
     } cap_;
 
     void cap_init();
     void cap_destroy();
+    void cap_writer_loop();
+    void cap_maybe_report_clip();
     void cap_drain_ready(bool at_destroy);
-    bool cap_write_slot(CapSlot& s);
+    bool cap_write_slot(CapSlot& s, std::vector<uint8_t>& io_buf);
+    bool cap_has_writer_thread() const;
+    void cap_test_access_io(int gpu_delta, int io_delta, int set_recording, bool* out_recording, bool* out_io_error);
     bool cap_resolve_buf(const Buffer& b, const Buffer*& out_buf, VkDeviceSize& out_off, VkDeviceSize copy_bytes) const;
     void cap_copy_blob(CapSlot& s, uint32_t blob_id, const Buffer& src, uint32_t bytes);
     void cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, bool wide, bool reset_k32,

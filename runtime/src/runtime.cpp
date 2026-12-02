@@ -470,6 +470,7 @@ struct Ctx {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd[kSubmits] = {};
     VkFence done[kSubmits] = {};
+    uint64_t slot_serial[kSubmits] = {};
     VkQueryPool qp[kSubmits] = {};
     bool inflight[kSubmits] = {}, timed[kSubmits] = {};
     uint32_t nq[kSubmits] = {};
@@ -1312,6 +1313,8 @@ void retire_slot(Ctx* c, int s) {
         if (!c->inflight[k]) continue;
         VkResult r = vkWaitForFences(c->dev.vk(), 1, &c->done[k], VK_TRUE, 5ull * 1000 * 1000 * 1000);
         if (r != VK_SUCCESS) throw std::runtime_error("the network's earlier frame did not finish (" + std::to_string(int(r)) + ")");
+        c->dev.note_external_retired(c->slot_serial[k]);
+        c->slot_serial[k] = 0;
         vkResetFences(c->dev.vk(), 1, &c->done[k]);
         c->inflight[k] = false;
         ms += harvest(c, k, part);
@@ -1341,6 +1344,7 @@ void submit(Ctx* c, int k, ID3D12CommandQueue* q) {
     si.pSignalSemaphores = &c->fromVk.sem;
     VkResult r = vkQueueSubmit(c->dev.queue(), 1, &si, c->done[k]);
     if (r != VK_SUCCESS) throw std::runtime_error("vkQueueSubmit failed (" + std::to_string(int(r)) + ")");
+    c->dev.note_external_submit(c->slot_serial[k], c->done[k]);
     c->inflight[k] = true;
     hr = q->Wait(c->fromVk.fence, v);
     if (FAILED(hr)) throw std::runtime_error("game queue Wait failed");
@@ -1353,11 +1357,13 @@ void record_submit(Ctx* c, int k, bool timed, F&& record) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
+    c->slot_serial[k] = 0;
     c->dev.bind(cb, c->qp[k]);
     c->dev.stamp();
     try {
         record();
     } catch (...) {
+        c->slot_serial[k] = 0;
         c->dev.unbind();
         vkEndCommandBuffer(cb);
         throw;
@@ -1366,6 +1372,7 @@ void record_submit(Ctx* c, int k, bool timed, F&& record) {
     c->nq[k] = c->dev.queries();
     c->timed[k] = timed;
     c->dev.barrier();
+    c->slot_serial[k] = c->dev.recording_serial();
     c->dev.unbind();
     vkEndCommandBuffer(cb);
 }
@@ -1532,6 +1539,8 @@ void stop_ctx_threads(Ctx* c) {
 void teardown_ctx_resources(Ctx* c) {
     stop_ctx_threads(c);
     if (c->dev.vk() && !c->vk_host) vkDeviceWaitIdle(c->dev.vk());
+    c->dev.clear_external_fences();
+    for (int s = 0; s < kSubmits; ++s) c->slot_serial[s] = 0;
     c->engine.destroy();
     if (c->dx || c->dev.vk()) {
         Gpu& net = c->use_d3d ? static_cast<Gpu&>(*c->dx) : c->dev;
@@ -4303,6 +4312,13 @@ extern "C" int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out) {
         copy_str(out->fallback_sampler, sizeof(out->fallback_sampler), sampler_reason);
     }
     return ONR_RR_OK;
+}
+
+extern "C" int32_t OnrRrIsCaptureBusy(void* context) {
+    if (!context) return 0;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    return (c->engine_ready && c->engine.cap_busy()) ? 1 : 0;
 }
 
 extern "C" void OnrRrNotifyD3d12ListReset(void* list, void* allocator) {

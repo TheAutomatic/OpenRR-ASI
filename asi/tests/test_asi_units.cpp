@@ -9,6 +9,7 @@
 #include "rr_ini_edit.hpp"
 #include "rr_pe_d3d12_hook_policy.hpp"
 #include "rr_pe_d3d12_direct_hooks.hpp"
+#include "rr_d3d12_direct_state.hpp"
 #include "rr_pe_d3d12split.hpp"
 #include "rr_pe_nvapi_compat.hpp"
 #include "rr_pe_vkdevice.hpp"
@@ -18,6 +19,7 @@
 #include "opennr_rr_api.h"
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
+#include "rr_frame_reset.hpp"
 #include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
@@ -41,6 +43,16 @@
 #include <thread>
 #include <vector>
 #include "aco_compare.hpp"
+
+namespace onr {
+struct VkTestAccess {
+    static int run_retirement_and_gate_tests();
+    static int run_vulkan_bridge_capture_tests(Device& vk, const Weights& w, const std::string& spv_dir,
+                                               const std::vector<std::string>& names,
+                                               const std::vector<std::string>& flow_names,
+                                               const std::filesystem::path& cap_root);
+};
+}  // namespace onr
 
 // ---- R33: count-only probes for host-visible command-list state mutations ----
 // They deliberately do not forward: the D3D12 vtable entries they shadow are already MinHook-detoured by the split
@@ -1938,11 +1950,795 @@ static int test_d3d12_gpu_and_engine() {
             for (onr::Buffer* b : {&b_col, &b_alb, &b_spc, &b_nrm, &b_rgh, &b_dep, &b_mv, &b_hit, &b_out})
                 d3d.destroy(*b);
             eng.destroy();
-            k_lite.unload(d3d);
-            k_fast.unload(d3d);
             if (non_finite != 0 || non_zero == 0 || k2_failed) {
+                k_lite.unload(d3d);
+                k_fast.unload(d3d);
                 dev->Release();
                 return 1;
+            }
+
+            // ---- Async capture writer thread lifecycle, .onrcap integrity, non-replacing rename, resize/destroy drain & OnrRrIsCaptureBusy ----
+            {
+                namespace fs = std::filesystem;
+                const onr::CaptureConfig saved_cap_cfg = onr::get_capture_config();
+                const char* prev_cap_dir = std::getenv("ONR_RR_CAPTURE_DIR");
+                const std::string saved_cap_dir = prev_cap_dir ? prev_cap_dir : "";
+                struct CapEnvGuard {
+                    onr::CaptureConfig cfg;
+                    std::string dir;
+                    bool had_dir;
+                    ~CapEnvGuard() {
+                        onr::set_capture_config(cfg);
+                        _putenv_s("ONR_RR_CAPTURE_DIR", had_dir ? dir.c_str() : "");
+                    }
+                } cap_guard{saved_cap_cfg, saved_cap_dir, prev_cap_dir != nullptr};
+                _putenv_s("ONR_RR_CAPTURE_DIR", "");
+
+                char tmp_root[MAX_PATH] = {};
+                if (!GetTempPathA(MAX_PATH, tmp_root)) {
+                    dev->Release();
+                    return 1;
+                }
+                const fs::path cap_root = fs::path(tmp_root) / ("openrr_async_cap_test_" + std::to_string(GetCurrentProcessId()));
+                std::error_code ec_cap;
+                fs::remove_all(cap_root, ec_cap);
+                fs::create_directories(cap_root, ec_cap);
+                struct CapDirCleanup {
+                    fs::path p;
+                    ~CapDirCleanup() { std::error_code ec; fs::remove_all(p, ec); }
+                } dir_cleanup{cap_root};
+
+                const onr::I2 cr{160, 96}, co{320, 192};
+                const size_t cpx = size_t(cr.x) * cr.y;
+                onr::Buffer c_col = d3d.create_unzeroed(cpx * 8);
+                onr::Buffer c_alb = d3d.create_unzeroed(cpx * 4);
+                onr::Buffer c_spc = d3d.create_unzeroed(cpx * 4);
+                onr::Buffer c_nrm = d3d.create_unzeroed(cpx * 8);
+                onr::Buffer c_rgh = d3d.create_unzeroed(cpx * 2);
+                onr::Buffer c_dep = d3d.create_unzeroed(cpx * 4);
+                onr::Buffer c_mv  = d3d.create_unzeroed(cpx * 4);
+                onr::Buffer c_hit = d3d.create_unzeroed(cpx * 2);
+                onr::Buffer c_out = d3d.create_unzeroed(size_t(co.x) * co.y * 8);
+                d3d.begin_batch();
+                d3d.fill(c_col, 0x38003800u); d3d.fill(c_alb, 0x80808080u); d3d.fill(c_spc, 0x20202020u);
+                d3d.fill(c_nrm, 0x00003C00u); d3d.fill(c_rgh, 0x38003800u); d3d.fill(c_dep, 0x3F800000u);
+                d3d.fill(c_mv, 0u); d3d.fill(c_hit, 0x38003800u); d3d.fill(c_out, 0u);
+                d3d.end_batch();
+                onr::Guides cg{c_col.addr, c_alb.addr, c_spc.addr, c_nrm.addr, c_rgh.addr, c_dep.addr, c_mv.addr, c_hit.addr};
+                onr::EngineFrame cef{};
+                cef.render = cr;
+                cef.output = co;
+                for (int i = 0; i < 16; ++i) {
+                    cef.world_to_view[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+                    cef.view_to_clip[i]  = (i % 5 == 0) ? 1.0f : 0.0f;
+                }
+
+                auto cleanup_cap_bufs = [&] {
+                    for (onr::Buffer* b : {&c_col, &c_alb, &c_spc, &c_nrm, &c_rgh, &c_dep, &c_mv, &c_hit, &c_out})
+                        d3d.destroy(*b);
+                    k_lite.unload(d3d);
+                    k_fast.unload(d3d);
+                };
+
+                // 1. Disabled capture: zero writer thread, zero CapIo, cap_busy() == false
+                {
+                    onr::set_capture_config(onr::CaptureConfig{});
+                    onr::Engine eng_off;
+                    eng_off.init(d3d, k_fast, w);
+                    eng_off.set_fast(true);
+                    eng_off.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_off.resize(cr, co);
+                    bool ok_off = !eng_off.cap_busy() &&
+                                  !onr::EngineTestAccess::cap_has_io(eng_off) &&
+                                  !onr::EngineTestAccess::cap_has_writer_thread(eng_off);
+                    for (int f = 0; f < 3 && ok_off; ++f) {
+                        cef.reset = (f == 0);
+                        d3d.begin_own();
+                        eng_off.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                        ok_off = !eng_off.cap_busy() &&
+                                 !onr::EngineTestAccess::cap_has_io(eng_off) &&
+                                 !onr::EngineTestAccess::cap_has_writer_thread(eng_off);
+                    }
+                    eng_off.destroy();
+                    if (!ok_off) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: disabled capture allocated CapIo/writer thread or reported busy\n");
+                        return 1;
+                    }
+                }
+
+                // 2. Enabled async capture (> kCapRing frames): lazy thread spawn, valid .onrcap, cap_destroy() drain+join
+                {
+                    const fs::path clip_base = cap_root / "async_clip";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(clip_base);
+                    cc.frames = 10;     // > kCapRing (8) so ring wraps and backpressures cleanly
+                    cc.ref_mode = 1;    // first + last ref
+                    cc.start_frame = 1;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    onr::Engine eng_cap;
+                    eng_cap.init(d3d, k_fast, w);
+                    eng_cap.set_fast(true);
+                    eng_cap.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_cap.resize(cr, co);
+
+                    if (!onr::EngineTestAccess::cap_has_io(eng_cap) ||
+                        onr::EngineTestAccess::cap_has_writer_thread(eng_cap) ||
+                        eng_cap.cap_busy()) {
+                        eng_cap.destroy();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: capture writer thread must stay lazy before any slot is queued\n");
+                        return 1;
+                    }
+
+                    // Frame 0 (before start_frame == 1): still idle, no writer thread
+                    cef.reset = true;
+                    d3d.begin_own();
+                    eng_cap.record(cef, cg, c_out.addr);
+                    d3d.submit_own();
+                    if (eng_cap.cap_busy() || onr::EngineTestAccess::cap_has_writer_thread(eng_cap)) {
+                        eng_cap.destroy();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: capture started before start_frame\n");
+                        return 1;
+                    }
+
+                    // Frames 1..10: active clip
+                    bool busy_during_clip = true;
+                    for (int f = 1; f <= 10; ++f) {
+                        cef.reset = (f == 1);
+                        d3d.begin_own();
+                        eng_cap.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                        if (!eng_cap.cap_busy()) busy_during_clip = false;
+                    }
+                    // Frame 11: triggers drain of GPU-retired slots onto lazy writer thread
+                    cef.reset = false;
+                    d3d.begin_own();
+                    eng_cap.record(cef, cg, c_out.addr);
+                    d3d.submit_own();
+                    const bool writer_spawned = onr::EngineTestAccess::cap_has_writer_thread(eng_cap);
+
+                    // Immediately destroy without waiting: cap_destroy() must drain all remaining GPU/IO slots and join writer
+                    eng_cap.destroy();
+                    const bool clean_after_destroy = !eng_cap.cap_busy() && !onr::EngineTestAccess::cap_has_writer_thread(eng_cap);
+
+                    if (!busy_during_clip || !writer_spawned || !clean_after_destroy) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: async capture lifecycle mismatch (busy=%d spawned=%d clean=%d)\n",
+                                     int(busy_during_clip), int(writer_spawned), int(clean_after_destroy));
+                        return 1;
+                    }
+
+                    const fs::path cdir = clip_base / "clip_0000";
+                    for (const auto& entry : fs::directory_iterator(cdir)) {
+                        if (entry.path().extension() == ".tmp") {
+                            cleanup_cap_bufs();
+                            dev->Release();
+                            std::fprintf(stderr, "FAIL: leftover .tmp file after cap_destroy(): %s\n", entry.path().string().c_str());
+                            return 1;
+                        }
+                    }
+
+                    struct CapHdrCheck {
+                        char magic[8];
+                        uint32_t version, clip_id, clip_frame, flags;
+                        uint64_t engine_frame;
+                        int32_t render_w, render_h, output_w, output_h, pad_w, pad_h, internal_w, internal_h, ds_w, ds_h;
+                        float jitter[2], prev_jitter[2], mv_scale[2], post_gate, head_k_scale, head_k_tanh, depth_sign;
+                        uint32_t attr_stride_bytes, blob_count, reserved0[2];
+                        struct { uint32_t id, bytes; uint64_t offset; } blobs[12];
+                        uint8_t reserved1[192];
+                    };
+                    static_assert(sizeof(CapHdrCheck) == 512);
+
+                    for (uint32_t fi = 0; fi < 10; ++fi) {
+                        char fname[64];
+                        std::snprintf(fname, sizeof fname, "frame_%04u.onrcap", fi);
+                        const fs::path fp = cdir / fname;
+                        std::ifstream in(fp, std::ios::binary | std::ios::ate);
+                        if (!in) {
+                            cleanup_cap_bufs();
+                            dev->Release();
+                            std::fprintf(stderr, "FAIL: missing captured file %s\n", fp.string().c_str());
+                            return 1;
+                        }
+                        const uint64_t fsz = uint64_t(in.tellg());
+                        in.seekg(0);
+                        CapHdrCheck h{};
+                        in.read(reinterpret_cast<char*>(&h), sizeof(h));
+                        uint64_t expect_off = sizeof(CapHdrCheck);
+                        bool blobs_ok = in.good() && std::memcmp(h.magic, "ONRCAP01", 8) == 0 &&
+                                        h.version == 1u && h.clip_id == 0u && h.clip_frame == fi &&
+                                        h.render_w == cr.x && h.render_h == cr.y &&
+                                        h.output_w == co.x && h.output_h == co.y &&
+                                        h.blob_count >= 6u && h.blob_count <= 12u;
+                        for (uint32_t bi = 0; bi < h.blob_count && blobs_ok; ++bi) {
+                            if (h.blobs[bi].offset != expect_off || h.blobs[bi].bytes == 0) blobs_ok = false;
+                            expect_off += h.blobs[bi].bytes;
+                        }
+                        const bool want_ref = (fi == 0 || fi == 9);
+                        if (want_ref && ((h.flags & 64u) == 0 || h.blob_count < 11u)) blobs_ok = false;
+                        if (fi == 0 && ((h.flags & 128u) == 0 || h.blob_count != 12u)) blobs_ok = false;
+                        if (!want_ref && ((h.flags & 64u) != 0 || h.blob_count != 6u)) blobs_ok = false;
+                        if (!blobs_ok || fsz != expect_off) {
+                            cleanup_cap_bufs();
+                            dev->Release();
+                            std::fprintf(stderr, "FAIL: corrupt .onrcap frame %u (fsz=%llu expect=%llu blobs=%u flags=0x%X)\n",
+                                         fi, static_cast<unsigned long long>(fsz), static_cast<unsigned long long>(expect_off),
+                                         h.blob_count, h.flags);
+                            return 1;
+                        }
+                    }
+                }
+
+                // 3. Atomic non-replacing rename & safe abort on collision
+                {
+                    const fs::path col_base = cap_root / "collision_clip";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(col_base);
+                    cc.frames = 3;
+                    cc.ref_mode = 0;
+                    cc.start_frame = 0;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    onr::Engine eng_col;
+                    eng_col.init(d3d, k_fast, w);
+                    eng_col.set_fast(true);
+                    eng_col.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_col.resize(cr, co);
+
+                    cef.reset = true;
+                    d3d.begin_own();
+                    eng_col.record(cef, cg, c_out.addr);
+                    d3d.submit_own();
+
+                    const fs::path cdir = col_base / "clip_0000";
+                    const fs::path collide = cdir / "frame_0001.onrcap";
+                    {
+                        std::ofstream cf(collide, std::ios::binary | std::ios::trunc);
+                        cf << "KEEP_EXISTING_ONRCAP";
+                    }
+                    for (int f = 1; f <= 4; ++f) {
+                        cef.reset = false;
+                        d3d.begin_own();
+                        eng_col.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                    }
+                    eng_col.destroy();
+
+                    std::string kept;
+                    {
+                        std::ifstream rf(collide, std::ios::binary);
+                        kept.assign((std::istreambuf_iterator<char>(rf)), {});
+                    }
+                    bool any_tmp = false;
+                    for (const auto& entry : fs::directory_iterator(cdir)) {
+                        if (entry.path().extension() == ".tmp") any_tmp = true;
+                    }
+                    if (kept != "KEEP_EXISTING_ONRCAP" || any_tmp || !fs::exists(cdir / "frame_0000.onrcap")) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: non-replacing rename or error abort failed (kept='%s' tmp=%d f0=%d)\n",
+                                     kept.c_str(), int(any_tmp), int(fs::exists(cdir / "frame_0000.onrcap")));
+                        return 1;
+                    }
+                }
+
+                // 4. resize() (need_alloc == true) waits for IoQueued slots before returning
+                {
+                    const fs::path res_base = cap_root / "resize_clip";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(res_base);
+                    cc.frames = 4;
+                    cc.ref_mode = 0;
+                    cc.start_frame = 0;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    onr::Engine eng_res;
+                    eng_res.init(d3d, k_fast, w);
+                    eng_res.set_fast(true);
+                    eng_res.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_res.resize(cr, co);
+
+                    for (int f = 0; f < 3; ++f) {
+                        cef.reset = (f == 0);
+                        d3d.begin_own();
+                        eng_res.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                    }
+                    eng_res.resize(cr, {640, 360});   // output changed -> need_alloc == true, must drain IoQueued and abort
+                    eng_res.destroy();
+                    bool any_tmp = false;
+                    const fs::path cdir = res_base / "clip_0000";
+                    if (fs::is_directory(cdir)) {
+                        for (const auto& entry : fs::directory_iterator(cdir)) {
+                            if (entry.path().extension() == ".tmp") any_tmp = true;
+                        }
+                    }
+                    if (any_tmp) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: leftover .tmp after resize() drain\n");
+                        return 1;
+                    }
+                }
+
+                // 5. Live C ABI OnrRrIsCaptureBusy + HistoryResetTracker integration
+                OnrRrApi4 api4_cap{};
+                if (OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api4_cap.v3.v2.v1) == ONR_RR_OK) {
+                    const fs::path rt_base = cap_root / "runtime_cap";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(rt_base);
+                    cc.frames = 3;
+                    cc.ref_mode = 0;
+                    cc.start_frame = 1;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    const std::wstring w_dlssd = fs::path(dlssd).wstring();
+                    const std::wstring w_data = (bdir / "stage" / "openrr-amd").wstring();
+                    const std::wstring w_log = (cap_root / "runtime_cap.log").wstring();
+                    OnrRrCreateInfo ci_cap{};
+                    ci_cap.size = sizeof(ci_cap);
+                    ci_cap.mode = ONR_RR_MODE_FAST;
+                    ci_cap.d3d12_device = dev;
+                    ci_cap.max_render_width = uint32_t(cr.x);
+                    ci_cap.max_render_height = uint32_t(cr.y);
+                    ci_cap.output_width = uint32_t(co.x);
+                    ci_cap.output_height = uint32_t(co.y);
+                    ci_cap.dlssd_path = w_dlssd.c_str();
+                    ci_cap.data_dir = w_data.c_str();
+                    ci_cap.log_path = w_log.c_str();
+                    ci_cap.backend = ONR_RR_BACKEND_CHOICE_D3D12;
+
+                    void* rt_cap = nullptr;
+                    if (api4_cap.v3.v2.v1.Create(&ci_cap, &rt_cap) == ONR_RR_OK && rt_cap) {
+                        for (int wait_i = 0; wait_i < 200; ++wait_i) {
+                            OnrRrInfo info{sizeof(OnrRrInfo)};
+                            api4_cap.v3.v2.v1.GetInfo(rt_cap, &info);
+                            if (info.state == ONR_RR_STATE_READY || info.state == ONR_RR_STATE_FAILED) break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        }
+                        auto make_tex = [&](UINT tw, UINT th, DXGI_FORMAT fmt, bool uav) {
+                            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                            D3D12_RESOURCE_DESC rd{};
+                            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                            rd.Width = tw; rd.Height = th;
+                            rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                            rd.Format = fmt; rd.SampleDesc = {1, 0};
+                            if (uav) rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                            ID3D12Resource* r = nullptr;
+                            dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                nullptr, IID_PPV_ARGS(&r));
+                            return r;
+                        };
+                        ID3D12Resource* rt_col = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+                        ID3D12Resource* rt_alb = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R8G8B8A8_UNORM, false);
+                        ID3D12Resource* rt_spc = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R8G8B8A8_UNORM, false);
+                        ID3D12Resource* rt_nrm = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+                        ID3D12Resource* rt_rgh = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R16_FLOAT, false);
+                        ID3D12Resource* rt_dep = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R32_FLOAT, false);
+                        ID3D12Resource* rt_mv  = make_tex(UINT(cr.x), UINT(cr.y), DXGI_FORMAT_R16G16_FLOAT, false);
+                        ID3D12Resource* rt_out = make_tex(UINT(co.x), UINT(co.y), DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+
+                        OnrRrFrame rfr{};
+                        rfr.size = sizeof(rfr);
+                        rfr.render_width = uint32_t(cr.x);
+                        rfr.render_height = uint32_t(cr.y);
+                        rfr.mv_scale_x = 1.0f;
+                        rfr.mv_scale_y = 1.0f;
+                        for (int i = 0; i < 16; ++i) {
+                            rfr.world_to_view[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+                            rfr.view_to_clip[i]  = (i % 5 == 0) ? 1.0f : 0.0f;
+                        }
+                        const uint32_t srv_st = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        rfr.color = {rt_col, srv_st, 0, 0};
+                        rfr.diffuse_albedo = {rt_alb, srv_st, 0, 0};
+                        rfr.specular_albedo = {rt_spc, srv_st, 0, 0};
+                        rfr.normals = {rt_nrm, srv_st, 0, 0};
+                        rfr.roughness = {rt_rgh, srv_st, 0, 0};
+                        rfr.depth = {rt_dep, srv_st, 0, 0};
+                        rfr.motion = {rt_mv, srv_st, 0, 0};
+                        rfr.output = {rt_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, 0};
+
+                        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+                        ID3D12CommandQueue* cq = nullptr;
+                        ID3D12CommandAllocator* ca[2]{};
+                        ID3D12GraphicsCommandList* cl[2]{};
+                        ID3D12Fence* fen = nullptr;
+                        HANDLE fev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+                        dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq));
+                        for (int i = 0; i < 2; ++i) {
+                            dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca[i]));
+                            dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca[i], nullptr, IID_PPV_ARGS(&cl[i]));
+                            cl[i]->Close();
+                        }
+                        dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fen));
+
+                        UINT64 fv = 0;
+                        auto submit_rt_frame = [&](int idx, bool reset_flag) -> int32_t {
+                            const int slot = idx & 1;
+                            ca[slot]->Reset();
+                            OnrRrNotifyD3d12AllocatorReset(ca[slot]);
+                            cl[slot]->Reset(ca[slot], nullptr);
+                            OnrRrNotifyD3d12ListReset(cl[slot], ca[slot]);
+                            rfr.flags = ONR_RR_FRAME_HW_DEPTH | (reset_flag ? ONR_RR_FRAME_RESET : 0u);
+                            void* job = nullptr;
+                            const int32_t rc = api4_cap.Record(rt_cap, &rfr, cl[slot], ONR_RR_EDIT_OFF, nullptr, &job);
+                            cl[slot]->Close();
+                            ID3D12CommandList* l = cl[slot];
+                            cq->ExecuteCommandLists(1, &l);
+                            cq->Signal(fen, ++fv);
+                            if (fen->GetCompletedValue() < fv) {
+                                fen->SetEventOnCompletion(fv, fev);
+                                WaitForSingleObject(fev, 5000);
+                            }
+                            return rc;
+                        };
+
+                        openrr::pe::HistoryResetTracker tracker{};
+                        uint64_t tick = 1000;
+                        // Prime tracker on frame 0 (before start_frame == 1)
+                        const bool busy_before = OnrRrIsCaptureBusy(rt_cap) != 0;
+                        const bool stale_0 = tracker.eval_stale_history(tick, busy_before);
+                        const int32_t rc0 = submit_rt_frame(0, true);
+                        tracker.note_eval_end(tick);
+                        const bool busy_after_0 = OnrRrIsCaptureBusy(rt_cap) != 0;
+
+                        // Frame 1 triggers capture -> OnrRrIsCaptureBusy becomes 1
+                        tick += 400;
+                        const int32_t rc1 = submit_rt_frame(1, false);
+                        const bool busy_after_1 = OnrRrIsCaptureBusy(rt_cap) != 0;
+                        const bool stale_during_cap = tracker.eval_stale_history(tick, busy_after_1);
+                        tick += 400;   // simulate slow capture work inside Evaluate
+                        tracker.note_eval_end(tick);
+
+                        // Frames 2..N until OnrRrIsCaptureBusy returns 0
+                        bool saw_busy_drain = false;
+                        bool post_cap_fast_ok = false;
+                        bool post_grace_fires = false;
+                        int32_t rc_rest = ONR_RR_OK;
+                        for (int fi = 2; fi < 64; ++fi) {
+                            tick += 16;
+                            rc_rest = submit_rt_frame(fi, false);
+                            if (rc_rest != ONR_RR_OK) break;
+                            const bool b = OnrRrIsCaptureBusy(rt_cap) != 0;
+                            if (b) {
+                                saw_busy_drain = true;
+                                if (tracker.eval_stale_history(tick, true)) break;
+                                tick += 350;   // simulate drain stall during capture
+                                tracker.note_eval_end(tick);
+                            } else {
+                                // Immediate next frame (~16 ms after note_eval_end) stays false despite prior stall;
+                                // a genuine pause (> 250 ms) immediately afterward fires stale_history cleanly.
+                                post_cap_fast_ok = !tracker.eval_stale_history(tick, false);
+                                tick += 10;
+                                tracker.note_eval_end(tick);
+                                tick += 400;
+                                post_grace_fires = tracker.eval_stale_history(tick, false);
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+
+                        for (int i = 0; i < 2; ++i) {
+                            ca[i]->Reset();
+                            OnrRrNotifyD3d12AllocatorReset(ca[i]);
+                            OnrRrNotifyD3d12ListReleased(cl[i]);
+                            OnrRrNotifyD3d12AllocatorReleased(ca[i]);
+                            cl[i]->Release();
+                            ca[i]->Release();
+                        }
+                        CloseHandle(fev);
+                        fen->Release();
+                        cq->Release();
+                        for (ID3D12Resource* r : {rt_col, rt_alb, rt_spc, rt_nrm, rt_rgh, rt_dep, rt_mv, rt_out})
+                            if (r) r->Release();
+                        api4_cap.v3.v2.v1.Destroy(rt_cap);
+
+                        if (rc0 != ONR_RR_OK || rc1 != ONR_RR_OK || rc_rest != ONR_RR_OK ||
+                            busy_before || stale_0 || busy_after_0 || !busy_after_1 ||
+                            stale_during_cap || !saw_busy_drain || !post_cap_fast_ok || !post_grace_fires ||
+                            !fs::exists(rt_base / "clip_0000" / "frame_0002.onrcap")) {
+                            cleanup_cap_bufs();
+                            dev->Release();
+                            std::fprintf(stderr,
+                                         "FAIL: OnrRrIsCaptureBusy + HistoryResetTracker integration failed "
+                                         "(rc=%d/%d/%d b0=%d/%d b1=%d stale_cap=%d drain=%d fast_ok=%d post_pause=%d f2=%d)\n",
+                                         rc0, rc1, rc_rest, int(busy_before), int(busy_after_0), int(busy_after_1),
+                                         int(stale_during_cap), int(saw_busy_drain), int(post_cap_fast_ok), int(post_grace_fires),
+                                         int(fs::exists(rt_base / "clip_0000" / "frame_0002.onrcap")));
+                            return 1;
+                        }
+                    }
+                }
+
+                // 6. Immediate next clip preserves previous clip's completion report (P3 fix)
+                {
+                    const fs::path seq_base = cap_root / "sequential_clips";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(seq_base);
+                    cc.frames = 2;
+                    cc.ref_mode = 0;
+                    cc.start_frame = 0;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    onr::Engine eng_seq;
+                    eng_seq.init(d3d, k_fast, w);
+                    eng_seq.set_fast(true);
+                    eng_seq.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_seq.resize(cr, co);
+
+                    // Frames 0..1 capture clip_0000; frame 2 drains GPU slots to writer thread.
+                    for (int f = 0; f < 3; ++f) {
+                        cef.reset = (f == 0);
+                        d3d.begin_own();
+                        eng_seq.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                    }
+                    // Wait for background writer to complete clip_0000 BEFORE calling another cap_begin_frame(),
+                    // reproducing the exact P3 race window where clip_report_pending is still true with io_pending == 0.
+                    for (int wi = 0; wi < 200 && eng_seq.cap_busy(); ++wi) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    uint32_t rep_n = 0, rep_id = 999, rep_w = 0;
+                    bool rep_pend = false, io_err = false, rec_now = false, dir_empty = false;
+                    onr::EngineTestAccess::cap_report_stats(eng_seq, rep_n, rep_id, rep_w, rep_pend, io_err, rec_now, dir_empty);
+                    if (rep_n != 0 || !rep_pend) {
+                        eng_seq.destroy();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: clip_0000 unexpectedly reported early or missed pending flag (%u, pend=%d)\n",
+                                     rep_n, int(rep_pend));
+                        return 1;
+                    }
+
+                    // Immediately trigger clip_0001 on frame 3: clip_0000 completion report must flush first.
+                    onr::EngineTestAccess::set_cap_start_frame_now(eng_seq);
+                    cef.reset = true;
+                    d3d.begin_own();
+                    eng_seq.record(cef, cg, c_out.addr);
+                    d3d.submit_own();
+
+                    onr::EngineTestAccess::cap_report_stats(eng_seq, rep_n, rep_id, rep_w, rep_pend, io_err, rec_now, dir_empty);
+                    if (rep_n != 1 || rep_id != 0 || rep_w != 2 || !rep_pend || !rec_now) {
+                        eng_seq.destroy();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr,
+                                     "FAIL: immediate next clip lost clip_0000 completion report (n=%u id=%u w=%u pend=%d rec=%d)\n",
+                                     rep_n, rep_id, rep_w, int(rep_pend), int(rec_now));
+                        return 1;
+                    }
+
+                    for (int f = 0; f < 2; ++f) {
+                        cef.reset = false;
+                        d3d.begin_own();
+                        eng_seq.record(cef, cg, c_out.addr);
+                        d3d.submit_own();
+                    }
+                    eng_seq.destroy();
+                    onr::EngineTestAccess::cap_report_stats(eng_seq, rep_n, rep_id, rep_w, rep_pend, io_err, rec_now, dir_empty);
+                    if (rep_n != 2 || rep_id != 1 || rep_w != 2 ||
+                        !fs::exists(seq_base / "clip_0000" / "frame_0001.onrcap") ||
+                        !fs::exists(seq_base / "clip_0001" / "frame_0001.onrcap")) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: sequential clip_0001 completion check failed (n=%u id=%u w=%u)\n",
+                                     rep_n, rep_id, rep_w);
+                        return 1;
+                    }
+                }
+
+                // 7. Bounded cv.wait_for on wedged full write queue & resize() without render-thread hang (P2 fix)
+                {
+                    const fs::path to_base = cap_root / "timeout_clip";
+                    onr::CaptureConfig cc{};
+                    cc.enabled = true;
+                    cc.dir = onr::path_to_u8(to_base);
+                    cc.frames = 8;
+                    cc.ref_mode = 0;
+                    cc.start_frame = 0;
+                    cc.min_free_bytes = 0;
+                    onr::set_capture_config(cc);
+
+                    onr::Engine eng_to;
+                    eng_to.init(d3d, k_fast, w);
+                    eng_to.set_fast(true);
+                    eng_to.set_fp8_ok(vk.info().fp8_coopmat);
+                    eng_to.resize(cr, co);
+                    onr::EngineTestAccess::set_cap_wait_timeout_ms(eng_to, 50);
+
+                    const uint32_t ring_n = onr::EngineTestAccess::cap_ring_size();
+                    for (uint32_t i = 0; i < ring_n; ++i) {
+                        onr::EngineTestAccess::set_cap_slot_io_queued(eng_to, i, 1);
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    cef.reset = true;
+                    d3d.begin_own();
+                    eng_to.record(cef, cg, c_out.addr);
+                    d3d.submit_own();
+                    const auto elapsed_begin_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+                    uint32_t rn = 0, rid = 0, rw = 0;
+                    bool rp = false, io_err = false, rec_now = true, dir_empty = false;
+                    onr::EngineTestAccess::cap_report_stats(eng_to, rn, rid, rw, rp, io_err, rec_now, dir_empty);
+                    for (uint32_t i = 0; i < ring_n; ++i) {
+                        onr::EngineTestAccess::clear_cap_slot_gpu_guard(eng_to, i);
+                    }
+                    if (!io_err || rec_now || !dir_empty || elapsed_begin_ms >= 1500) {
+                        eng_to.destroy();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr,
+                                     "FAIL: bounded cap_begin_frame timeout failed (io_err=%d rec=%d empty=%d ms=%lld)\n",
+                                     int(io_err), int(rec_now), int(dir_empty), static_cast<long long>(elapsed_begin_ms));
+                        return 1;
+                    }
+
+                    // Also verify resize() waits boundedly and marks io_error when an IoQueued slot is wedged
+                    onr::EngineTestAccess::set_cap_slot_io_queued(eng_to, 0, 1);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    eng_to.resize(cr, {640, 360});
+                    const auto elapsed_resize_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+                    onr::EngineTestAccess::cap_report_stats(eng_to, rn, rid, rw, rp, io_err, rec_now, dir_empty);
+                    onr::EngineTestAccess::clear_cap_slot_gpu_guard(eng_to, 0);
+                    eng_to.destroy();
+                    if (!io_err || rec_now || elapsed_resize_ms >= 1500) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr,
+                                     "FAIL: bounded resize() timeout failed (io_err=%d rec=%d ms=%lld)\n",
+                                     int(io_err), int(rec_now), static_cast<long long>(elapsed_resize_ms));
+                        return 1;
+                    }
+                }
+
+                // 8. Vulkan !hosted_ external fence capture retirement + guard-page untracked/dev_lost s.map safety
+                if (onr::VkTestAccess::run_vulkan_bridge_capture_tests(vk, w, spv_dir, names, flow_names, cap_root) != 0) {
+                    cleanup_cap_bufs();
+                    dev->Release();
+                    return 1;
+                }
+
+                // 9. Mixed native & ReShade proxy command list canonicalization + DirectListState lookup/restore (P1 fix)
+                {
+                    static constexpr GUID kReShadeUnwrapped = {
+                        0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+                    struct MixedProxy {
+                        void** vt;
+                        IUnknown* real_obj;
+                        REFIID target_iid;
+                        int create_ca_calls = 0;
+                        int create_cl_calls = 0;
+                        int refs = 0;
+                    };
+                    static auto mp_qi = +[](MixedProxy* self, REFIID riid, void** out) -> HRESULT {
+                        if (!out) return E_POINTER;
+                        *out = nullptr;
+                        if (!self || !self->real_obj) return E_NOINTERFACE;
+                        if (IsEqualGUID(riid, kReShadeUnwrapped) || IsEqualGUID(riid, self->target_iid) ||
+                            IsEqualGUID(riid, __uuidof(IUnknown))) {
+                            return self->real_obj->QueryInterface(IsEqualGUID(riid, kReShadeUnwrapped) ? self->target_iid : riid, out);
+                        }
+                        return E_NOINTERFACE;
+                    };
+                    static auto mp_addref = +[](MixedProxy* s) -> ULONG { return ULONG(++s->refs); };
+                    static auto mp_release = +[](MixedProxy* s) -> ULONG { return ULONG(--s->refs); };
+                    static auto mp_create_ca = +[](MixedProxy* s, D3D12_COMMAND_LIST_TYPE, REFIID, void** out) -> HRESULT {
+                        if (s) ++s->create_ca_calls;
+                        if (out) *out = nullptr;
+                        return E_FAIL;
+                    };
+                    static auto mp_create_cl = +[](MixedProxy* s, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+                                                   ID3D12PipelineState*, REFIID, void** out) -> HRESULT {
+                        if (s) ++s->create_cl_calls;
+                        if (out) *out = nullptr;
+                        return E_FAIL;
+                    };
+                    static auto mp_noop = +[]() -> HRESULT { return S_OK; };
+
+                    void* pdev_vt[45]{};
+                    for (auto& slot : pdev_vt) slot = reinterpret_cast<void*>(mp_noop);
+                    pdev_vt[0] = reinterpret_cast<void*>(mp_qi);
+                    pdev_vt[1] = reinterpret_cast<void*>(mp_addref);
+                    pdev_vt[2] = reinterpret_cast<void*>(mp_release);
+                    pdev_vt[9] = reinterpret_cast<void*>(mp_create_ca);
+                    pdev_vt[12] = reinterpret_cast<void*>(mp_create_cl);
+
+                    void* pcl_vt[64]{};
+                    for (auto& slot : pcl_vt) slot = reinterpret_cast<void*>(mp_noop);
+                    pcl_vt[0] = reinterpret_cast<void*>(mp_qi);
+                    pcl_vt[1] = reinterpret_cast<void*>(mp_addref);
+                    pcl_vt[2] = reinterpret_cast<void*>(mp_release);
+
+                    ID3D12CommandAllocator* nat_ca = nullptr;
+                    ID3D12GraphicsCommandList* nat_cl = nullptr;
+                    dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&nat_ca));
+                    dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, nat_ca, nullptr, IID_PPV_ARGS(&nat_cl));
+                    ID3D12RootSignature* carrier_rs = nullptr;
+                    if (!onr::create_carrier_root_signature(dev, 4, &carrier_rs, nullptr) || !carrier_rs) {
+                        nat_cl->Close();
+                        nat_cl->Release();
+                        nat_ca->Release();
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr, "FAIL: create_carrier_root_signature failed in mixed proxy test\n");
+                        return 1;
+                    }
+
+                    MixedProxy proxy_dev{pdev_vt, dev, __uuidof(ID3D12Device)};
+                    MixedProxy proxy_cl{pcl_vt, nat_cl, __uuidof(ID3D12GraphicsCommandList)};
+                    auto* p_dev = reinterpret_cast<ID3D12Device*>(&proxy_dev);
+                    auto* p_cl = reinterpret_cast<ID3D12GraphicsCommandList*>(&proxy_cl);
+
+                    bool hook_targets_ok = false;
+                    {
+                        const auto ht1 = openrr::pe::resolve_direct_hook_targets(p_dev, p_cl);
+                        const auto ht2 = openrr::pe::resolve_direct_hook_targets(p_dev, nullptr);
+                        hook_targets_ok = (ht1.target_dev == dev && ht1.target_cl == nat_cl &&
+                                           ht2.target_dev == dev && ht2.target_cl != nullptr &&
+                                           proxy_dev.create_ca_calls == 0 && proxy_dev.create_cl_calls == 0);
+                    }
+                    const bool refs_clean_targets = (proxy_dev.refs == 0 && proxy_cl.refs == 0);
+
+                    openrr::pe::DirectStateTable tbl;
+                    openrr::pe::DirectListState* nat_st = tbl.of(nat_cl);
+                    nat_st->reset(nullptr);
+                    nat_st->compute_root.set_rs(carrier_rs);
+                    auto* barrier_res = reinterpret_cast<ID3D12Resource*>(uintptr_t(0xFEEDBEEFul));
+                    nat_st->note_barrier({barrier_res, false, D3D12_RESOURCE_STATE_COMMON,
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, 0, {0}});
+
+                    bool state_restore_ok = false;
+                    {
+                        const openrr::pe::DirectListState* wrong_st = tbl.of(p_cl);
+                        const auto resolved = openrr::pe::resolve_direct_state_cmd(p_cl);
+                        const openrr::pe::DirectListState* right_st = tbl.of(resolved.state_cl);
+                        int depth = 0;
+                        const bool restored = openrr::pe::restore_direct_list_state(right_st, resolved.state_cl, depth);
+                        state_restore_ok = (!wrong_st->valid && resolved.state_cl == nat_cl &&
+                                            right_st == nat_st && right_st->valid && !right_st->unknown &&
+                                            right_st->last_barrier(barrier_res) != nullptr &&
+                                            restored && depth == 0);
+                    }
+                    tbl.forget(nat_cl);
+                    if (carrier_rs) carrier_rs->Release();
+                    nat_cl->Close();
+                    nat_cl->Release();
+                    nat_ca->Release();
+
+                    if (!hook_targets_ok || !refs_clean_targets || !state_restore_ok || tbl.of(nat_cl)->valid || proxy_cl.refs != 0) {
+                        cleanup_cap_bufs();
+                        dev->Release();
+                        std::fprintf(stderr,
+                                     "FAIL: mixed native/ReShade proxy direct state test failed (targets=%d refs=%d restore=%d)\n",
+                                     int(hook_targets_ok), int(refs_clean_targets), int(state_restore_ok));
+                        return 1;
+                    }
+                }
+
+                cleanup_cap_bufs();
+                std::printf("[PASS] Async capture writer thread lifecycle (.onrcap integrity, non-replacing rename, cap_destroy/resize drain, zero thread when off, OnrRrIsCaptureBusy, bounded timeout, sequential clips, Vulkan external fence, guard-page s.map, mixed D3D12 proxy direct hooks)\n");
             }
 
             // ---- Runtime API test: ONR_RR_BUSY slot saturation (127 slots) + allocator reset recovery ----
@@ -6086,8 +6882,213 @@ int test_cross_plugin_coexist_helpers() {
 }
 
 namespace onr {
-struct VkTestAccess {
-    static int run_retirement_and_gate_tests() {
+int VkTestAccess::run_vulkan_bridge_capture_tests(Device& vk, const Weights& w, const std::string& spv_dir,
+                                                  const std::vector<std::string>& names,
+                                                  const std::vector<std::string>& flow_names,
+                                                  const std::filesystem::path& cap_root) {
+    namespace fs = std::filesystem;
+    if (vk.hosted_) {
+        std::fprintf(stderr, "FAIL: expected standalone (!hosted_) VkTestAccess device\n");
+        return 1;
+    }
+
+    onr::Kernels k_vk;
+    k_vk.load(vk, spv_dir, names);
+    k_vk.load(vk, spv_dir, flow_names);
+
+    const I2 cr{160, 96}, co{320, 192};
+    const size_t px = size_t(cr.x) * cr.y;
+    Buffer v_col = vk.create(px * 8);
+    Buffer v_alb = vk.create(px * 4);
+    Buffer v_spc = vk.create(px * 4);
+    Buffer v_nrm = vk.create(px * 8);
+    Buffer v_rgh = vk.create(px * 2);
+    Buffer v_dep = vk.create(px * 4);
+    Buffer v_mv  = vk.create(px * 4);
+    Buffer v_hit = vk.create(px * 2);
+    Buffer v_out = vk.create(size_t(co.x) * co.y * 8);
+    vk.begin();
+    vk.fill(v_col, 0, v_col.size, 0x38003800u);
+    vk.fill(v_alb, 0, v_alb.size, 0x80808080u);
+    vk.fill(v_spc, 0, v_spc.size, 0x20202020u);
+    vk.fill(v_nrm, 0, v_nrm.size, 0x00003C00u);
+    vk.fill(v_rgh, 0, v_rgh.size, 0x38003800u);
+    vk.fill(v_dep, 0, v_dep.size, 0x3F800000u);
+    vk.fill(v_mv, 0, v_mv.size, 0u);
+    vk.fill(v_hit, 0, v_hit.size, 0x38003800u);
+    vk.fill(v_out, 0, v_out.size, 0u);
+    vk.submit();
+
+    Guides vg{v_col.addr, v_alb.addr, v_spc.addr, v_nrm.addr, v_rgh.addr, v_dep.addr, v_mv.addr, v_hit.addr};
+    EngineFrame vef{};
+    vef.render = cr;
+    vef.output = co;
+    for (int i = 0; i < 16; ++i) {
+        vef.world_to_view[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+        vef.view_to_clip[i]  = (i % 5 == 0) ? 1.0f : 0.0f;
+    }
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pi.queueFamilyIndex = vk.qfam_;
+    vkCreateCommandPool(vk.vk(), &pi, nullptr, &pool);
+
+    VkCommandBuffer cbs[2]{};
+    VkCommandBufferAllocateInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbi.commandPool = pool;
+    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbi.commandBufferCount = 2;
+    vkAllocateCommandBuffers(vk.vk(), &cbi, cbs);
+
+    VkQueryPool qps[2]{};
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = 64;
+    vkCreateQueryPool(vk.vk(), &qpi, nullptr, &qps[0]);
+    vkCreateQueryPool(vk.vk(), &qpi, nullptr, &qps[1]);
+
+    VkFence fences[2]{};
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(vk.vk(), &fi, nullptr, &fences[0]);
+    vkCreateFence(vk.vk(), &fi, nullptr, &fences[1]);
+
+    auto cleanup_vk_objs = [&] {
+        vkDeviceWaitIdle(vk.vk());
+        vk.clear_external_fences();
+        for (VkFence f : fences) if (f) vkDestroyFence(vk.vk(), f, nullptr);
+        for (VkQueryPool qp : qps) if (qp) vkDestroyQueryPool(vk.vk(), qp, nullptr);
+        if (pool) vkDestroyCommandPool(vk.vk(), pool, nullptr);
+        for (Buffer* b : {&v_col, &v_alb, &v_spc, &v_nrm, &v_rgh, &v_dep, &v_mv, &v_hit, &v_out}) vk.destroy(*b);
+        k_vk.unload(vk);
+    };
+
+    // Part A: !hosted_ external fence tracking prevents premature slot reclamation while VK_NOT_READY
+    const fs::path vk_cap_dir = cap_root / "vk_bridge_ext_fence";
+    CaptureConfig cc{};
+    cc.enabled = true;
+    cc.dir = path_to_u8(vk_cap_dir);
+    cc.frames = 2;
+    cc.ref_mode = 0;
+    cc.start_frame = 0;
+    cc.min_free_bytes = 0;
+    set_capture_config(cc);
+
+    {
+        Engine eng_vk;
+        eng_vk.init(vk, k_vk, w);
+        eng_vk.set_fast(true);
+        eng_vk.set_fp8_ok(vk.info().fp8_coopmat);
+        eng_vk.resize(cr, co);
+
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cbs[0], &bi);
+        vk.bind(cbs[0], qps[0]);
+        vef.reset = true;
+        eng_vk.record(vef, vg, v_out.addr);
+        const uint64_t ser0 = vk.recording_serial();
+        const bool busy_while_bound = vk.recording_retired(ser0);
+        vk.unbind();
+        vkEndCommandBuffer(cbs[0]);
+
+        vk.note_external_submit(ser0, fences[0]);
+        const bool busy_before_signal = vk.recording_retired(ser0);
+        EngineTestAccess::cap_drain_ready(eng_vk, false);
+        const bool kept_pending = eng_vk.cap_busy() && !EngineTestAccess::cap_has_writer_thread(eng_vk) &&
+                                  !fs::exists(vk_cap_dir / "clip_0000" / "frame_0000.onrcap");
+
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cbs[0];
+        vkQueueSubmit(vk.queue(), 1, &si, fences[0]);
+        vkWaitForFences(vk.vk(), 1, &fences[0], VK_TRUE, 5000000000ull);
+
+        EngineTestAccess::cap_drain_ready(eng_vk, false);
+        const bool retired_after_signal = vk.recording_retired(ser0);
+
+        // Part A2: retire_slot() contract — note_external_retired BEFORE vkResetFences avoids reset-before-poll false busy
+        vkBeginCommandBuffer(cbs[1], &bi);
+        vk.bind(cbs[1], qps[1]);
+        vef.reset = false;
+        eng_vk.record(vef, vg, v_out.addr);
+        const uint64_t ser1 = vk.recording_serial();
+        vk.unbind();
+        vkEndCommandBuffer(cbs[1]);
+        si.pCommandBuffers = &cbs[1];
+        vkQueueSubmit(vk.queue(), 1, &si, fences[1]);
+        vk.note_external_submit(ser1, fences[1]);
+        vkWaitForFences(vk.vk(), 1, &fences[1], VK_TRUE, 5000000000ull);
+        vk.note_external_retired(ser1);
+        vkResetFences(vk.vk(), 1, &fences[1]);
+        const bool retired_after_reset = vk.recording_retired(ser1);
+
+        eng_vk.destroy();
+        if (busy_while_bound || busy_before_signal || !kept_pending || !retired_after_signal || !retired_after_reset ||
+            !fs::exists(vk_cap_dir / "clip_0000" / "frame_0000.onrcap") ||
+            !fs::exists(vk_cap_dir / "clip_0000" / "frame_0001.onrcap")) {
+            cleanup_vk_objs();
+            std::fprintf(stderr,
+                         "FAIL: Vulkan !hosted_ external fence test failed (bound=%d pre=%d kept=%d sig=%d rst=%d f0=%d f1=%d)\n",
+                         int(busy_while_bound), int(busy_before_signal), int(kept_pending),
+                         int(retired_after_signal), int(retired_after_reset),
+                         int(fs::exists(vk_cap_dir / "clip_0000" / "frame_0000.onrcap")),
+                         int(fs::exists(vk_cap_dir / "clip_0000" / "frame_0001.onrcap")));
+            return 1;
+        }
+    }
+
+    // Part B: Untracked & dev_lost slots must NEVER dereference s.map (verified with PAGE_NOACCESS guard page)
+    {
+        Engine eng_guard;
+        eng_guard.init(vk, k_vk, w);
+        eng_guard.set_fast(true);
+        eng_guard.set_fp8_ok(vk.info().fp8_coopmat);
+        eng_guard.resize(cr, co);
+
+        void* guard_page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        if (!guard_page) {
+            eng_guard.destroy();
+            cleanup_vk_objs();
+            std::fprintf(stderr, "FAIL: VirtualAlloc PAGE_NOACCESS failed\n");
+            return 1;
+        }
+
+        // 1. !s.tracked && !at_destroy -> skipped without touching guard_page
+        EngineTestAccess::set_cap_slot_untracked_guard(eng_guard, 0, guard_page, 99999ull);
+        EngineTestAccess::cap_drain_ready(eng_guard, false);
+        const bool untracked_kept = eng_guard.cap_busy() && !EngineTestAccess::cap_has_writer_thread(eng_guard);
+
+        // 2. dev_lost == true on !s.tracked slot -> retired safely without reading/writing guard_page
+        vk.lost_ = true;
+        EngineTestAccess::cap_drain_ready(eng_guard, false);
+        vk.lost_ = false;
+        const bool devlost_untracked_cleared = !eng_guard.cap_busy();
+
+        // 3. dev_lost == true on s.tracked slot -> retired safely without reading/writing guard_page
+        EngineTestAccess::set_cap_slot_tracked_guard(eng_guard, 0, guard_page, 88888ull);
+        vk.lost_ = true;
+        EngineTestAccess::cap_drain_ready(eng_guard, false);
+        vk.lost_ = false;
+        const bool devlost_tracked_cleared = !eng_guard.cap_busy();
+
+        EngineTestAccess::clear_cap_slot_gpu_guard(eng_guard, 0);
+        eng_guard.destroy();
+        VirtualFree(guard_page, 0, MEM_RELEASE);
+
+        if (!untracked_kept || !devlost_untracked_cleared || !devlost_tracked_cleared) {
+            cleanup_vk_objs();
+            std::fprintf(stderr, "FAIL: guard-page capture s.map safety check failed (%d/%d/%d)\n",
+                         int(untracked_kept), int(devlost_untracked_cleared), int(devlost_tracked_cleared));
+            return 1;
+        }
+    }
+
+    cleanup_vk_objs();
+    return 0;
+}
+
+int VkTestAccess::run_retirement_and_gate_tests() {
         // 1. P0 self-compaction regression: grave_[keep] = std::move(g) when &grave_[keep] == &g
         //    must strictly preserve wait_serials across repeated sweep(false) calls.
         {
@@ -6197,8 +7198,7 @@ struct VkTestAccess {
             }
         }
         return 0;
-    }
-};
+}
 }  // namespace onr
 
 static int test_wave_f_redteam_fixes() {
@@ -7048,6 +8048,55 @@ static int test_debug_capture_config() {
     return 0;
 }
 
+static int test_capture_stale_history_suppression() {
+    if (OnrRrIsCaptureBusy(nullptr) != 0) {
+        std::fprintf(stderr, "FAIL: OnrRrIsCaptureBusy(nullptr) must return 0\n");
+        return 1;
+    }
+
+    openrr::pe::HistoryResetTracker tr{};
+    // 1. Normal non-capture behavior: first frame false, <= 250 ms false, > 250 ms true
+    if (tr.eval_stale_history(1000, false) ||
+        tr.eval_stale_history(1200, false) ||
+        tr.eval_stale_history(1450, false) ||
+        !tr.eval_stale_history(1701, false)) {
+        std::fprintf(stderr, "FAIL: idle stale_history threshold (<=250ms false, >250ms true) mismatch\n");
+        return 1;
+    }
+
+    // 2. During active capture (cap_busy == true): > 250 ms gaps must be suppressed
+    if (tr.eval_stale_history(2201, true) ||
+        tr.eval_stale_history(3501, true)) {
+        std::fprintf(stderr, "FAIL: stale_history must be suppressed while capture is busy\n");
+        return 1;
+    }
+
+    // 3. note_eval_end suppresses internal OpenRR capture/drain stall on the immediate next frame (~16 ms)
+    tr.note_eval_end(3900);
+    if (tr.eval_stale_history(3916, false)) {
+        std::fprintf(stderr, "FAIL: immediate frame (~16ms after note_eval_end) falsely triggered stale_history\n");
+        return 1;
+    }
+
+    // 4. Genuine pause (> 250 ms) immediately after capture finishes MUST trigger stale_history = true (P2 fix)
+    tr.note_eval_end(4100);
+    if (!tr.eval_stale_history(4351, false)) {
+        std::fprintf(stderr, "FAIL: genuine >250ms pause immediately after capture missed stale_history reset\n");
+        return 1;
+    }
+
+    // 5. Real game-supplied NVSDK_NGX_Parameter_Reset != 0 must ALWAYS pass through even during capture
+    if (!tr.should_reset_frame(/*game_reset=*/true, 4400, /*cap_busy=*/true) ||
+        tr.should_reset_frame(/*game_reset=*/false, 4900, /*cap_busy=*/true) ||
+        !tr.should_reset_frame(/*game_reset=*/true, 5400, /*cap_busy=*/false)) {
+        std::fprintf(stderr, "FAIL: game Reset=1 pass-through mismatch during/after capture\n");
+        return 1;
+    }
+
+    std::printf("[PASS] Capture stale_history suppression, note_eval_end post-capture pause detection, idle >250ms reset, and game Reset=1 pass-through\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -7081,6 +8130,7 @@ int main() {
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
     if (test_wave_f_redteam_fixes() != 0) return 1;
     if (test_debug_capture_config() != 0) return 1;
+    if (test_capture_stale_history_suppression() != 0) return 1;
     if (test_luid_fallback_and_sampler_status() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;

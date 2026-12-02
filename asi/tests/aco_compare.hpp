@@ -40,6 +40,61 @@ struct EngineTestAccess {
     static size_t attr_wide_size(const Engine& e) { return e.attr_wide_.size; }
     static bool last_ds2_ran(const Engine& e) { return e.last_ds2_ran_; }
     static void set_no_ds2(Kernels& k, const std::string& name, bool v) { k.k_.at(name).no_ds2 = v; }
+    static bool cap_has_io(const Engine& e) { return e.cap_.io != nullptr; }
+    static bool cap_has_writer_thread(const Engine& e) { return e.cap_has_writer_thread(); }
+    static uint32_t cap_ring_size() { return Engine::kCapRing; }
+    static void set_cap_wait_timeout_ms(Engine& e, uint32_t ms) { e.cap_.wait_timeout_ms = ms; }
+    static void cap_drain_ready(Engine& e, bool at_destroy) { e.cap_drain_ready(at_destroy); }
+    static void set_cap_slot_untracked_guard(Engine& e, uint32_t idx, void* guard_map, uint64_t serial) {
+        auto& s = e.cap_.ring[idx];
+        s.map = guard_map;
+        s.serial = serial;
+        s.tracked = false;
+        s.post_recorded = true;
+        s.sentinel_written = true;
+        s.state = Engine::CapSlotState::GpuPending;
+        e.cap_test_access_io(1, 0, -1, nullptr, nullptr);
+    }
+    static void set_cap_slot_tracked_guard(Engine& e, uint32_t idx, void* guard_map, uint64_t serial) {
+        auto& s = e.cap_.ring[idx];
+        s.map = guard_map;
+        s.serial = serial;
+        s.tracked = true;
+        s.post_recorded = true;
+        s.sentinel_written = true;
+        s.state = Engine::CapSlotState::GpuPending;
+        e.cap_test_access_io(1, 0, -1, nullptr, nullptr);
+    }
+    static void clear_cap_slot_gpu_guard(Engine& e, uint32_t idx) {
+        auto& s = e.cap_.ring[idx];
+        const bool was_gpu = (s.state == Engine::CapSlotState::GpuPending);
+        const bool was_io = (s.state == Engine::CapSlotState::IoQueued);
+        s.map = nullptr;
+        s.serial = 0;
+        s.tracked = false;
+        s.post_recorded = false;
+        s.sentinel_written = false;
+        s.state = Engine::CapSlotState::Free;
+        e.cap_test_access_io(was_gpu ? -1 : 0, was_io ? -1 : 0, -1, nullptr, nullptr);
+    }
+    static void set_cap_slot_io_queued(Engine& e, uint32_t idx, int set_recording) {
+        auto& s = e.cap_.ring[idx];
+        s.state = Engine::CapSlotState::IoQueued;
+        e.cap_test_access_io(0, 1, set_recording, nullptr, nullptr);
+    }
+    static void set_cap_start_frame_now(Engine& e) {
+        e.cap_.auto_triggered = false;
+        e.cap_.start_frame = int64_t(e.frame_);
+    }
+    static void cap_report_stats(Engine& e, uint32_t& reported_clips, uint32_t& last_clip_id, uint32_t& last_written,
+                                 bool& report_pending, bool& io_error, bool& recording, bool& active_dir_empty) {
+        reported_clips = e.cap_.reported_clips;
+        last_clip_id = e.cap_.last_reported_clip_id;
+        last_written = e.cap_.last_reported_written;
+        report_pending = e.cap_.clip_report_pending;
+        active_dir_empty = e.cap_.active_clip_dir.empty();
+        e.cap_test_access_io(0, 0, -1, &recording, &io_error);
+    }
 };
 }
 
