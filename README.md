@@ -11,11 +11,11 @@
 
 ---
 
-当前发行版本 **v0.1.7.1plus5** 基于 **v0.1.7.1plus4**（默认 Vulkan Host `both-direct` 零拷贝直通与 Wave F Sprint 5 / 5.1 RDNA4 内核优化）构建，重点增强 **D3D12 / Vulkan Direct 格式支持**、**ReShade Add-on 兼容**与**模型版本适配**：
-- **ReShade Full Add-on 硬件历史采样器恢复与 `dlssnr-amd` 共存修复**：在 D3D12 初始化及状态追踪阶段解包 ReShade 代理 `ID3D12Device`（`IID_UnwrappedObject` + `ID3D12Heap::GetDevice` 回退），使描述符堆写入恢复生效，在启用 ReShade Full Add-on（如 RenoDX / Luma 等）时找回硬件历史采样器（`sampler=1`），同时保留调用方命令列表代理与 `dlssnr-amd` split 重定向 Hook，避免三方同开时画面定格。
-- **Direct 直通扩展与 `nvngx_dlssd.dll 310.9.16.0` 支持**：新增 D3D12 Direct `R9G9B9E5` 输出及 `B8G8R8X8_TYPELESS` / `B8G8R8X8_UNORM_SRGB` 引导图直接读取，拆分 `vk_check_direct` 输入/输出探测；`nvngx_dlssd.dll` 同时接受 **310.9.16.0** 与 **310.9.1.0**。
-- **隐藏按需离线抓帧诊断（`Ctrl+Shift+F9`）**：内置默认关闭的 `[Debug]` 离线帧捕获工具，带 GPU 退休栅栏同步与磁盘可用空间守卫，便于定位疑难渲染问题。
-- **沿用 `v0.1.7.1plus4` 核心性能与平台基础**：RX 9070 XT（`gfx1201`）原生 Vulkan（`both-direct`）与 Wave F Sprint 5 / 5.1 RDNA4 优化（`Legacy`/`New` 保持 **100% 0-ULP 逐位一致**；详见 [wave-f-sprint5-1-ledger.md](docs/test-evidence/wave-f-sprint5-1-ledger.md) 与 [wave-f-sprint5-f2-live-game-regression.md](docs/test-evidence/wave-f-sprint5-f2-live-game-regression.md)），原生适配 **OptiScaler v0.10 nightly**（`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` 标签页 + 零 Hook CJK 字体）、跨 Vulkan 游戏 `.nrb` ABI 隔离及 D3D12 `±1.75 GiB` MinHook 加固。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
+当前发行版本 **v0.1.7.1plus6** 基于 **v0.1.7.1plus5**（ReShade Full Add-on 硬件历史采样器恢复、`R9G9B9E5`/`B8G8R8X8` Direct 扩展与 `310.9.16.0` 支持）构建，重点强化 **HDR 与长距离注意力画质**、**`d3d_enc0_attr` Wave64 调度优化** 及 **抓帧与回读可靠性**：
+- **线性 HDR `pooled_history2_lt` 与非对称 `enc0` `LT_FAR1=3`**：将 `pooled_history2_lt` 改为代数化简的纯 FP32 线性空间均值（`LT_PH2_FASTLIN` + `--precision-native-only`，消去 FP64 除法与冗余偏移，几乎零耗时成本），并在 `New` 模式下将 `enc0_stage_32_64` 的 Head 1 视野放开至 `LT_FAR=2, LT_FAR1=3`（`Fast` 模式保持 `LT_FAR=2, LT_FAR1=2` 不变）。RX 9070 XT 对比 RTX 5090 `310.9.1.0` Preset F 实测：**HDR 场景（`Q_S2`）在 `New` 上稳态提升 `+1.50 dB`（末帧 `f063` 提升 `+2.35 dB`），`Fast` 同步提升 `+1.01 dB`**，同时 `New` 在常规与运动场景再获 `+0.32 dB` / `+0.25 dB` 增益。
+- **`d3d_enc0_attr` 启用 Wave64（`0-ULP`）**：离线 ACO 打包为 `d3d_enc0_attr_f_{lt,lx,w_lt,w_lx}` 启用 Wave64（`VGPR 96 -> 72`、`0` spill、`100% 0-ULP` 逐位一致，4K Quality `New=1` 实测 `-30.8 ± 14.6 µs`）。
+- **离线抓帧异步写盘与 D3D12/Vulkan 回读加固**：将 `[Debug]` 离线帧捕获写盘卸载到后台线程并抑制抓帧卡顿触发的误判 `stale_history` 重置，同步加固 D3D12/Vulkan 直通状态生命周期与 GPU 回读同步。
+- **沿用 `v0.1.7.1plus5` 核心性能与平台基础**：保留 `ReShade Full Add-on` 设备解包与共存兼容、默认 Vulkan Host `both-direct` 零拷贝直通、Wave F Sprint 5 / 5.1 RDNA4 提速、原生适配 **OptiScaler v0.10 nightly**（`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` 标签页 + 零 Hook CJK 字体）、跨游戏 `.nrb` ABI 隔离与 `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` 支持。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
 
 同时继续完整整合上游 **v0.1.7**（含 RDNA4 固定 ACO 路线、RX 7000 / RDNA3 `shaders-gfx11` 路径，以及通用 Windows + Linux Wine / Proton 系统 Mesa RADV >= 26.3 原生支持），并保留本分支的 GPU 资源生命周期保护与性能/显存优化。v0.1.7plus 完整速度、画质与显存实测对比见 **[v017plus-speed-quality-eval.md](docs/test-evidence/v017plus-speed-quality-eval.md)**（[English](docs/test-evidence/v017plus-speed-quality-eval.en.md)），Stage 10 审计与复测证据见 [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md)，旧版本历史验证记录保留于文末表格。
 
@@ -84,7 +84,7 @@
 
 > 从旧版本（`<= v0.1.7plus6`）升级前，请先删除游戏目录下旧版遗留的 `openrr-ngx-host.dll`（如曾安装），并清理 `OptiScaler.ini` 中手动设置的 `[Libraries] NvngxPath` 覆盖项；建议使用新版 `openrr-amd.ini`。
 
-将构建产物（共 `440` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.7.1plus5-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
+将构建产物（共 `440` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.7.1plus6-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
 
 | 文件 / 目录 | 放置位置（相对于 `OptiScaler.ini` 所在目录） |
 |---|---|
