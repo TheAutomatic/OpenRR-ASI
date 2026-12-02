@@ -12,6 +12,19 @@ layout(push_constant, scalar) uniform P {
     ivec2 out_size;
 } pc;
 
+// Algebraic simplification of decode -> mean -> encode:
+// y_k = (e_k - 1) / 100 and encode(m) = log2(m * 100 + 1) * K_ENC = log2(mean(e_k)) * K_ENC.
+// Eliminates 12x FP64 unorm10_value divisions, redundant -1 / /100 / *100 / +1 / >=3.0 clamps,
+// and interior 2x2 bounds checks / rcp_rn (using log2(sum) - 2.0 for 4-tap interior blocks).
+const float K_DEC = 0.0220992826f;  // (2.45 / 1023.0) / 0.36 * log2(10.0)
+const float K_MIN = 0.0009227578f;  // 1e-4 / 0.36 * log2(10.0)
+const float K_ENC = 0.0442329790f;  // log10(2.0) * 0.36 / 2.45
+
+vec3 dec_e_fast(uint w) {
+    vec3 c = vec3(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u));
+    return exp2(max(c * K_DEC, vec3(K_MIN)));
+}
+
 vec3 decode(uvec3 c) {
     vec3 r;
     for (int i = 0; i < 3; ++i) {
@@ -55,6 +68,32 @@ void main() {
         }
     uvec3 r = (acc + n / 2u) / max(n, 1u);
     pc.dst.v[o.y * pc.out_size.x + o.x] = r.x | r.y << 10 | r.z << 20 | 3u << 30;
+#elif defined(LT_PH2_FASTLIN)
+    ivec2 base = 2 * o;
+    if (base.x + 1 < pc.in_size.x && base.y + 1 < pc.in_size.y) {
+        int idx0 = base.y * pc.in_size.x + base.x;
+        int idx1 = idx0 + pc.in_size.x;
+        uint w00 = pc.src.v[idx0];
+        uint w01 = pc.src.v[idx0 + 1];
+        uint w10 = pc.src.v[idx1];
+        uint w11 = pc.src.v[idx1 + 1];
+        vec3 acc = dec_e_fast(w00) + dec_e_fast(w01) + dec_e_fast(w10) + dec_e_fast(w11);
+        vec3 v = (log2(acc) - 2.0f) * K_ENC;
+        pc.dst.v[o.y * pc.out_size.x + o.x] = pack1010102(v);
+    } else {
+        vec3 acc = vec3(0.0f);
+        float n = 0.0f;
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec2 s = base + ivec2(dx, dy);
+                if (s.x >= pc.in_size.x || s.y >= pc.in_size.y) continue;
+                uint w = pc.src.v[s.y * pc.in_size.x + s.x];
+                acc += dec_e_fast(w);
+                n += 1.0f;
+            }
+        vec3 v = log2(acc / n) * K_ENC;
+        pc.dst.v[o.y * pc.out_size.x + o.x] = pack1010102(v);
+    }
 #else
     precise vec3 acc = vec3(0.0);
     float n = 0.0;

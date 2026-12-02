@@ -1547,6 +1547,7 @@ static int test_d3d12_gpu_and_engine() {
                             }
                         }
                         const char* native_stems[] = {
+                            "pooled_history2_lt",
                             "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx",
                             "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx",
                             "enc0_attr_f_w_lt", "enc0_attr_f_w_lx", "post_dlt_f_lt", "post_dlt_f_lx",
@@ -1813,6 +1814,45 @@ static int test_d3d12_gpu_and_engine() {
                             }
                         }
                     }
+                    auto check_ph_cb = [&](int in_w, int in_h) {
+                        const int out_w = (in_w + 1) / 2, out_h = (in_h + 1) / 2;
+                        std::vector<uint32_t> cb(size_t(in_w) * in_h);
+                        for (int y = 0; y < in_h; ++y)
+                            for (int x = 0; x < in_w; ++x)
+                                cb[size_t(y) * in_w + x] = ((x ^ y) & 1) ? 0xFFFFFFFFu : 0xC0000000u;
+                        d3d.upload(ph_in, cb.data(), cb.size() * 4);
+                        d3d.begin_own();
+                        k_ph_g.pooled_history2(d3d, {ph_in.addr, ph_og.addr, {in_w, in_h}, {out_w, out_h}});
+                        k_ph_n.pooled_history2(d3d, {ph_in.addr, ph_on.addr, {in_w, in_h}, {out_w, out_h}});
+                        d3d.submit_own();
+                        std::vector<uint32_t> wg(size_t(out_w) * out_h), wn(size_t(out_w) * out_h);
+                        d3d.download(ph_og, wg.data(), wg.size() * 4);
+                        d3d.download(ph_on, wn.data(), wn.size() * 4);
+                        for (int y = 0; y < out_h && !k2_failed; ++y) {
+                            for (int x = 0; x < out_w; ++x) {
+                                const size_t idx = size_t(y) * out_w + x;
+                                const uint32_t ag = wg[idx], an = wn[idx];
+                                if ((an >> 30) != 3u) {
+                                    std::fprintf(stderr, "FAIL: NFMA pooled_history2_lt alpha bits %u != 3 at (%d,%d)\n", an >> 30, x, y);
+                                    k2_failed = true;
+                                    break;
+                                }
+                                const bool interior = (2 * x + 1 < in_w) && (2 * y + 1 < in_h);
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    const int cg = int((ag >> (ch * 10)) & 1023u);
+                                    const int cn = int((an >> (ch * 10)) & 1023u);
+                                    if (std::abs(cg - cn) > 1 || (interior && cn < 850)) {
+                                        std::fprintf(stderr, "FAIL: NFMA pooled_history2_lt %dx%d mismatch at (%d,%d) ch%d got=%d ref=%d\n",
+                                                     in_w, in_h, x, y, ch, cn, cg);
+                                        k2_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    check_ph_cb(32, 32);
+                    check_ph_cb(31, 31);
                     for (onr::Buffer* b : {&ph_in, &ph_og, &ph_on}) d3d.destroy(*b);
                     k_ph_n.unload(d3d);
                     k_ph_g.unload(d3d);
@@ -1942,7 +1982,7 @@ static int test_d3d12_gpu_and_engine() {
                 eng.set_lite(&k_lite);
                 k_lx.unload(d3d);
                 if (!k2_failed) {
-                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 43 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt, WP-C1 capability skip, 22-kernel New+Fast -0.0/subnorm/+-65504/65600 finite & deterministic)\n",
+                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 47 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt linear HDR, WP-C1 capability skip, 22-kernel New+Fast -0.0/subnorm/+-65504/65600 finite & deterministic)\n",
                                 size_t(4 * 14 + 4));
                 }
             }
