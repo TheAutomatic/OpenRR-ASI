@@ -12,6 +12,7 @@
 #include "opennr_rr/engine.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -114,7 +115,11 @@ I2 half_up(I2 s) { return {(s.x + 1) / 2, (s.y + 1) / 2}; }
 I2 shr(I2 s, int l) { return {s.x >> l, s.y >> l}; }
 uint32_t windows(const EncBlockPC& b) { return uint32_t(b.nwx * ((b.size.y + b.shift.y + 7) / 8)); }
 
+std::atomic<void (*)(const char*)> g_cap_log_cb{nullptr};
+
 void cap_debug_log(const char* msg) {
+    if (!msg) return;
+    if (auto cb = g_cap_log_cb.load(std::memory_order_acquire)) cb(msg);
 #ifdef _WIN32
     OutputDebugStringA(msg);
 #else
@@ -1226,6 +1231,144 @@ CaptureConfig get_capture_config() {
     return g_cap_cfg;
 }
 
+void set_capture_log_cb(void (*cb)(const char*)) {
+    g_cap_log_cb.store(cb, std::memory_order_release);
+}
+
+namespace {
+
+bool parse_single_vk_token(const std::string& raw_tok, uint8_t& out_vk, std::string& out_name) {
+    const std::string t = cap_lower(raw_tok);
+    if (t.empty()) return false;
+    if (t.size() == 1) {
+        const unsigned char c = static_cast<unsigned char>(t[0]);
+        if (c >= 'a' && c <= 'z') {
+            out_vk = static_cast<uint8_t>('A' + (c - 'a'));
+            out_name.assign(1, static_cast<char>(out_vk));
+            return true;
+        }
+        if (c >= '0' && c <= '9') {
+            out_vk = static_cast<uint8_t>(c);
+            out_name.assign(1, static_cast<char>(c));
+            return true;
+        }
+    }
+    if (t.size() >= 2 && t[0] == 'f') {
+        bool all_digits = true;
+        for (size_t i = 1; i < t.size(); ++i)
+            if (t[i] < '0' || t[i] > '9') all_digits = false;
+        if (all_digits) {
+            const long fn = std::strtol(t.c_str() + 1, nullptr, 10);
+            if (fn >= 1 && fn <= 24) {
+                out_vk = static_cast<uint8_t>(0x6F + fn);
+                out_name = "F" + std::to_string(fn);
+                return true;
+            }
+        }
+    }
+    if ((t.rfind("numpad", 0) == 0 && t.size() == 7 && t[6] >= '0' && t[6] <= '9') ||
+        (t.rfind("num", 0) == 0 && t.size() == 4 && t[3] >= '0' && t[3] <= '9')) {
+        const char d = t.back();
+        out_vk = static_cast<uint8_t>(0x60 + (d - '0'));
+        out_name = std::string("Numpad") + d;
+        return true;
+    }
+    if (t.size() >= 3 && t[0] == '0' && t[1] == 'x') {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(t.c_str() + 2, &end, 16);
+        if (end && *end == '\0' && v >= 0x01 && v <= 0xFE) {
+            out_vk = static_cast<uint8_t>(v);
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "0x%02X", unsigned(out_vk));
+            out_name = buf;
+            return true;
+        }
+        return false;
+    }
+    struct KeyEntry { const char* alias; uint8_t vk; const char* canon; };
+    static constexpr KeyEntry kTable[] = {
+        {"ctrl", 0x11, "Ctrl"}, {"control", 0x11, "Ctrl"},
+        {"lctrl", 0xA2, "LCtrl"}, {"lcontrol", 0xA2, "LCtrl"},
+        {"rctrl", 0xA3, "RCtrl"}, {"rcontrol", 0xA3, "RCtrl"},
+        {"shift", 0x10, "Shift"}, {"lshift", 0xA0, "LShift"}, {"rshift", 0xA1, "RShift"},
+        {"alt", 0x12, "Alt"}, {"menu", 0x12, "Alt"},
+        {"lalt", 0xA4, "LAlt"}, {"lmenu", 0xA4, "LAlt"},
+        {"ralt", 0xA5, "RAlt"}, {"rmenu", 0xA5, "RAlt"},
+        {"pause", 0x13, "Pause"},
+        {"scrolllock", 0x91, "ScrollLock"}, {"scroll", 0x91, "ScrollLock"}, {"scrlk", 0x91, "ScrollLock"},
+        {"printscreen", 0x2C, "PrintScreen"}, {"prtsc", 0x2C, "PrintScreen"}, {"prtscn", 0x2C, "PrintScreen"}, {"snapshot", 0x2C, "PrintScreen"},
+        {"insert", 0x2D, "Insert"}, {"ins", 0x2D, "Insert"},
+        {"delete", 0x2E, "Delete"}, {"del", 0x2E, "Delete"},
+        {"home", 0x24, "Home"}, {"end", 0x23, "End"},
+        {"pageup", 0x21, "PageUp"}, {"pgup", 0x21, "PageUp"},
+        {"pagedown", 0x22, "PageDown"}, {"pgdn", 0x22, "PageDown"},
+        {"up", 0x26, "Up"}, {"down", 0x28, "Down"}, {"left", 0x25, "Left"}, {"right", 0x27, "Right"},
+        {"space", 0x20, "Space"}, {"tab", 0x09, "Tab"},
+        {"enter", 0x0D, "Enter"}, {"return", 0x0D, "Enter"},
+        {"backspace", 0x08, "Backspace"}, {"bksp", 0x08, "Backspace"},
+        {"esc", 0x1B, "Esc"}, {"escape", 0x1B, "Esc"},
+        {"capslock", 0x14, "CapsLock"}, {"caps", 0x14, "CapsLock"},
+        {"numpad*", 0x6A, "Numpad*"}, {"num*", 0x6A, "Numpad*"}, {"multiply", 0x6A, "Numpad*"},
+        {"add", 0x6B, "NumpadAdd"}, {"numadd", 0x6B, "NumpadAdd"}, {"numpadadd", 0x6B, "NumpadAdd"},
+        {"numpad-", 0x6D, "Numpad-"}, {"num-", 0x6D, "Numpad-"}, {"subtract", 0x6D, "Numpad-"}, {"numsub", 0x6D, "Numpad-"}, {"numpadsub", 0x6D, "Numpad-"},
+        {"numpad.", 0x6E, "Numpad."}, {"num.", 0x6E, "Numpad."}, {"decimal", 0x6E, "Numpad."},
+        {"numpad/", 0x6F, "Numpad/"}, {"num/", 0x6F, "Numpad/"}, {"divide", 0x6F, "Numpad/"},
+        {"`", 0xC0, "Grave"}, {"tilde", 0xC0, "Grave"}, {"grave", 0xC0, "Grave"},
+        {"-", 0xBD, "Minus"}, {"minus", 0xBD, "Minus"},
+        {"=", 0xBB, "Equals"}, {"equals", 0xBB, "Equals"}, {"plus", 0xBB, "Equals"},
+        {"[", 0xDB, "["}, {"lbracket", 0xDB, "["},
+        {"]", 0xDD, "]"}, {"rbracket", 0xDD, "]"},
+        {"\\", 0xDC, "\\"}, {"backslash", 0xDC, "\\"},
+        {";", 0xBA, "Semicolon"}, {"semicolon", 0xBA, "Semicolon"},
+        {"'", 0xDE, "'"}, {"quote", 0xDE, "'"},
+        {",", 0xBC, ","}, {"comma", 0xBC, ","},
+        {".", 0xBE, "."}, {"period", 0xBE, "."},
+        {"/", 0xBF, "/"}, {"slash", 0xBF, "/"},
+    };
+    for (const auto& e : kTable) {
+        if (t == e.alias) {
+            out_vk = e.vk;
+            out_name = e.canon;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+ParsedCaptureHotkey parse_capture_hotkey(const std::string& spec) {
+    auto make_default = [](bool fallback) {
+        ParsedCaptureHotkey r;
+        r.vks = {0x11, 0x10, 0x78};  // VK_CONTROL + VK_SHIFT + VK_F9
+        r.canonical = kCaptureDefaultHotkey;
+        r.used_fallback = fallback;
+        return r;
+    };
+    const std::string trimmed = cap_trim_quotes(spec);
+    if (trimmed.empty()) return make_default(false);
+
+    ParsedCaptureHotkey out;
+    size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        const size_t plus = trimmed.find('+', pos);
+        const std::string part = cap_trim_quotes(trimmed.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos));
+        uint8_t vk = 0;
+        std::string canon;
+        if (part.empty() || !parse_single_vk_token(part, vk, canon)) return make_default(true);
+        if (std::find(out.vks.begin(), out.vks.end(), vk) == out.vks.end()) {
+            if (out.vks.size() >= kCaptureMaxHotkeyKeys) return make_default(true);
+            out.vks.push_back(vk);
+            if (!out.canonical.empty()) out.canonical += '+';
+            out.canonical += canon;
+        }
+        if (plus == std::string::npos) break;
+        pos = plus + 1;
+    }
+    if (out.vks.empty()) return make_default(true);
+    return out;
+}
+
 std::string resolve_capture_dir(const std::string& configured_dir) {
     const std::string cleaned = cap_trim_quotes(configured_dir);
     if (!cleaned.empty() && cap_lower(cleaned) != "auto") return cleaned;
@@ -1305,6 +1448,7 @@ void Engine::cap_init() {
     if (cap_.enabled) cap_destroy();
     cap_ = CaptureState{};
     const std::string env_dir = cap_env_u8("ONR_RR_CAPTURE_DIR", L"ONR_RR_CAPTURE_DIR");
+    std::string hotkey_spec;
     if (!env_dir.empty()) {
         const std::string resolved = resolve_capture_dir(env_dir);
         if (resolved.empty()) return;
@@ -1340,6 +1484,19 @@ void Engine::cap_init() {
         cap_.start_frame = cfg.start_frame;
         cap_.ref_mode = std::clamp(cfg.ref_mode, 0, 2);
         cap_.min_free_bytes = cfg.min_free_bytes;
+        hotkey_spec = cfg.hotkey;
+    }
+    if (const char* s = std::getenv("ONR_RR_CAPTURE_HOTKEY"); s && *s) {
+        hotkey_spec = s;
+    }
+    const ParsedCaptureHotkey parsed_hk = parse_capture_hotkey(hotkey_spec);
+    cap_.hotkey_vks = parsed_hk.vks;
+    cap_.hotkey_label = parsed_hk.canonical;
+    if (parsed_hk.used_fallback) {
+        char wmsg[256];
+        std::snprintf(wmsg, sizeof wmsg, "[openrr capture] invalid hotkey '%s', falling back to %s\n",
+                      hotkey_spec.c_str(), cap_.hotkey_label.c_str());
+        cap_debug_log(wmsg);
     }
 
     try {
@@ -1347,7 +1504,17 @@ void Engine::cap_init() {
         cap_.done_buf = dev_->create(sizeof(sentinel_words));
         dev_->upload(cap_.done_buf, sentinel_words, sizeof(sentinel_words));
         cap_.io = std::make_unique<CapIo>();
+    } catch (const std::exception& e) {
+        char emsg[512];
+        std::snprintf(emsg, sizeof emsg, "[openrr capture] init failed: %s\n", e.what());
+        cap_debug_log(emsg);
+        if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) dev_->destroy(cap_.done_buf);
+        cap_.done_buf = Buffer{};
+        cap_.io.reset();
+        cap_.enabled = false;
+        return;
     } catch (...) {
+        cap_debug_log("[openrr capture] init failed: unknown exception\n");
         if (dev_ && (cap_.done_buf.res || cap_.done_buf.buf)) dev_->destroy(cap_.done_buf);
         cap_.done_buf = Buffer{};
         cap_.io.reset();
@@ -1356,9 +1523,9 @@ void Engine::cap_init() {
     }
 
     char msg[512];
-    std::snprintf(msg, sizeof msg, "[openrr capture] armed dir=%s frames=%u start=%lld ref=%d min_free_gb=%.1f\n",
+    std::snprintf(msg, sizeof msg, "[openrr capture] armed dir=%s frames=%u start=%lld ref=%d hotkey=%s min_free_gb=%.1f\n",
                   cap_.dir.c_str(), cap_.clip_frames, static_cast<long long>(cap_.start_frame), cap_.ref_mode,
-                  double(cap_.min_free_bytes) / double(1024ull * 1024ull * 1024ull));
+                  cap_.hotkey_label.c_str(), double(cap_.min_free_bytes) / double(1024ull * 1024ull * 1024ull));
     cap_debug_log(msg);
 }
 
@@ -1730,9 +1897,13 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
             }
         } else {
 #ifdef _WIN32
-            const bool combo_down = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
-                                    ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
-                                    ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
+            bool combo_down = !cap_.hotkey_vks.empty();
+            for (uint8_t vk : cap_.hotkey_vks) {
+                if ((GetAsyncKeyState(int(vk)) & 0x8000) == 0) {
+                    combo_down = false;
+                    break;
+                }
+            }
             start_now = combo_down && !cap_.hotkey_prev;
             cap_.hotkey_prev = combo_down;
 #endif
@@ -1874,7 +2045,20 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
             s.map = nullptr;
             s.buf = dev_->create_readback(need, &s.map);
         }
+    } catch (const std::exception& e) {
+        char emsg[512];
+        std::snprintf(emsg, sizeof emsg, "[openrr capture] readback alloc failed (need=%llu B): %s\n",
+                      static_cast<unsigned long long>(need), e.what());
+        cap_debug_log(emsg);
+        s.map = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(cap_.io->mutex);
+            cap_.io->recording = false;
+        }
+        cap_.active_clip_dir.clear();
+        return;
     } catch (...) {
+        cap_debug_log("[openrr capture] readback alloc failed: unknown exception\n");
         s.map = nullptr;
         {
             std::lock_guard<std::mutex> lock(cap_.io->mutex);

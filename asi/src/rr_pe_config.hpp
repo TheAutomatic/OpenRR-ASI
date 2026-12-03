@@ -31,6 +31,7 @@ struct Config {
     std::string capture_dir;     // empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeName>
     int capture_frames = 16;     // clamped to [1, 60] (16 for bug reports, 36 for training clips)
     int capture_ref = 1;         // clamped to [0, 2] (0=inputs only, 1=first+last ref, 2=all ref)
+    std::string capture_hotkey = "Ctrl+Shift+F9"; // single key (e.g. Pause, F11, ScrollLock) or chord (e.g. Alt+F10)
 };
 
 int network_mode_level(const std::string& value);

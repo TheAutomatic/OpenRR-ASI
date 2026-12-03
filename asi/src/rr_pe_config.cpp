@@ -111,9 +111,10 @@ const char kDefaultIni[] =
     ";   2. Resolution / 分辨率：强烈建议将游戏设为 1080p 输出 + DLSS Quality（720p 渲染），\n"
     ";      除非明确要求复现 4K 问题，否则不要选 4K（4K 单段体积大 4 倍）。\n"
     ";      Set game to 1080p output + DLSS Quality (720p render); avoid 4K unless specifically requested.\n"
-    ";   3. Hotkey / 组合热键：进目标场景后同时按下 Ctrl + Shift + F9（仅开启下方开关时生效）：\n"
+    ";   3. Hotkey / 热键：默认 Ctrl + Shift + F9（仅开启下方开关时生效），可用 CaptureHotkey 自定义单键或组合键\n"
+    ";      （如 Pause、ScrollLock、F11、Numpad0、Alt+F10、Ctrl+Alt+F12 或 0x7A，最多 4 键；若游戏冲突请改单键）：\n"
     ";      - 低音短嘀 (880 Hz)：开始录制 -> 请立刻匀速转视角/移动，不要原地静止！\n"
-    ";      - 高音短嘀 (1320 Hz)：本段已落盘完成；可切到下个场景再按 Ctrl + Shift + F9 录 clip_0001...\n"
+    ";      - 高音短嘀 (1320 Hz)：本段已落盘完成；可切到下个场景再按热键录 clip_0001...\n"
     ";      - 连续两声低沉嘀 (440 Hz)：目标磁盘剩余空间不足 5 GB，已自动安全拒绝。\n"
     ";   4. Frames / 帧数：报 bug/花屏/鬼影推荐 CaptureFrames = 16；训练采集推荐 36（硬上限 60）。\n"
     ";      Use 16 for bug reports, 36 for training clips (hard cap: 60).\n"
@@ -125,7 +126,8 @@ const char kDefaultIni[] =
     ";CaptureEnabled = true\n"
     ";CaptureDir = D:\\openrr-captures\n"
     ";CaptureFrames = 16\n"
-    ";CaptureRef = 1\n";
+    ";CaptureRef = 1\n"
+    ";CaptureHotkey = Ctrl+Shift+F9\n";
 
 Config load_file(const std::string& path) {
     Config c{};
@@ -197,6 +199,8 @@ Config load_file(const std::string& path) {
             } else if (key == "captureref") {
                 const int parsed = static_cast<int>(std::lround(clamp_float(val, 0.0f, 2.0f, 1.0f)));
                 c.capture_ref = std::clamp(parsed, 0, 2);
+            } else if (key == "capturehotkey") {
+                c.capture_hotkey = val;
             }
         }
     }

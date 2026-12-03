@@ -7990,12 +7990,12 @@ static int test_debug_capture_config() {
     {
         std::ofstream f(custom_ini, std::ios::binary | std::ios::trunc);
         f << "[OpenRR]\nMode = new\n[Debug]\nCaptureEnabled = true\nCaptureDir = D:\\openrr-captures\n"
-             "CaptureFrames = 36\nCaptureRef = 2\n";
+             "CaptureFrames = 36\nCaptureRef = 2\nCaptureHotkey = Pause\n";
     }
     const openrr::pe::Config c1 = openrr::pe::load_config_file(custom_ini);
-    if (!c1.capture_enabled || c1.capture_dir != "D:\\openrr-captures" || c1.capture_frames != 36 || c1.capture_ref != 2) {
-        std::fprintf(stderr, "FAIL: [Debug] custom parse mismatch (en=%d dir=%s frames=%d ref=%d)\n",
-                     int(c1.capture_enabled), c1.capture_dir.c_str(), c1.capture_frames, c1.capture_ref);
+    if (!c1.capture_enabled || c1.capture_dir != "D:\\openrr-captures" || c1.capture_frames != 36 || c1.capture_ref != 2 || c1.capture_hotkey != "Pause") {
+        std::fprintf(stderr, "FAIL: [Debug] custom parse mismatch (en=%d dir=%s frames=%d ref=%d hk=%s)\n",
+                     int(c1.capture_enabled), c1.capture_dir.c_str(), c1.capture_frames, c1.capture_ref, c1.capture_hotkey.c_str());
         std::filesystem::remove_all(dir, ec);
         return 1;
     }
@@ -8041,13 +8041,58 @@ static int test_debug_capture_config() {
     cc.dir = "D:\\openrr-captures";
     cc.frames = 36;
     cc.ref_mode = 1;
+    cc.hotkey = "Alt+F10";
     onr::set_capture_config(cc);
     const onr::CaptureConfig got = onr::get_capture_config();
     onr::set_capture_config(onr::CaptureConfig{});
-    if (!got.enabled || got.dir != cc.dir || got.frames != 36 || got.ref_mode != 1) {
+    if (!got.enabled || got.dir != cc.dir || got.frames != 36 || got.ref_mode != 1 || got.hotkey != "Alt+F10") {
         std::fprintf(stderr, "FAIL: set/get_capture_config round-trip mismatch\n");
         std::filesystem::remove_all(dir, ec);
         return 1;
+    }
+
+    // 4b. parse_capture_hotkey: single keys, chords, aliases, hex VK, dedup, and invalid fallback
+    {
+        const auto hk_def = onr::parse_capture_hotkey("");
+        if (hk_def.used_fallback || hk_def.canonical != "Ctrl+Shift+F9" || hk_def.vks != std::vector<uint8_t>{0x11, 0x10, 0x78}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey default mismatch (%s)\n", hk_def.canonical.c_str());
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        const auto hk_single = onr::parse_capture_hotkey("  pause ");
+        if (hk_single.used_fallback || hk_single.canonical != "Pause" || hk_single.vks != std::vector<uint8_t>{0x13}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey single key Pause mismatch (%s)\n", hk_single.canonical.c_str());
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        const auto hk_f11 = onr::parse_capture_hotkey("f11");
+        if (hk_f11.used_fallback || hk_f11.canonical != "F11" || hk_f11.vks != std::vector<uint8_t>{0x7A}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey single key F11 mismatch (%s)\n", hk_f11.canonical.c_str());
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        const auto hk_chord = onr::parse_capture_hotkey("Alt + ScrollLock + Num0");
+        if (hk_chord.used_fallback || hk_chord.canonical != "Alt+ScrollLock+Numpad0" || hk_chord.vks != std::vector<uint8_t>{0x12, 0x91, 0x60}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey chord mismatch (%s)\n", hk_chord.canonical.c_str());
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        const auto hk_hex = onr::parse_capture_hotkey("0x7a + ctrl + Ctrl");
+        if (hk_hex.used_fallback || hk_hex.canonical != "0x7A+Ctrl" || hk_hex.vks != std::vector<uint8_t>{0x7A, 0x11}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey hex/dedup mismatch (%s)\n", hk_hex.canonical.c_str());
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        const auto hk_bad1 = onr::parse_capture_hotkey("Ctrl+UnknownKey");
+        const auto hk_bad2 = onr::parse_capture_hotkey("Ctrl+Shift+Alt+F9+F10");
+        const auto hk_bad3 = onr::parse_capture_hotkey("Ctrl++F9");
+        const auto hk_bad4 = onr::parse_capture_hotkey("0x00");
+        if (!hk_bad1.used_fallback || !hk_bad2.used_fallback || !hk_bad3.used_fallback || !hk_bad4.used_fallback ||
+            hk_bad1.vks != std::vector<uint8_t>{0x11, 0x10, 0x78}) {
+            std::fprintf(stderr, "FAIL: parse_capture_hotkey fallback check failed\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
     }
 
     // 5. P2: Atomic exclusive clip directory reservation (two callers starting from 0 must get distinct dirs)

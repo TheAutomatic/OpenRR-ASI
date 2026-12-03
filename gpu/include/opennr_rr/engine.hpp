@@ -101,6 +101,8 @@ uint8_t e4m3_rne(uint16_t h);
 constexpr int kCaptureMinFrames = 1;
 constexpr int kCaptureDefaultFrames = 16;
 constexpr int kCaptureMaxFrames = 60;
+constexpr size_t kCaptureMaxHotkeyKeys = 4;
+constexpr const char* kCaptureDefaultHotkey = "Ctrl+Shift+F9";
 constexpr uint64_t kCaptureDefaultMinFreeBytes = 5ull * 1024ull * 1024ull * 1024ull;
 
 struct CaptureConfig {
@@ -108,12 +110,22 @@ struct CaptureConfig {
     std::string dir;          // UTF-8 path; empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeStem>
     int frames = kCaptureDefaultFrames;
     int ref_mode = 1;         // 0 = inputs only, 1 = first+last ref, 2 = all frames ref
-    int start_frame = -1;     // -1 = interactive Ctrl+Shift+F9, >=0 = auto-trigger once at frame N
+    int start_frame = -1;     // -1 = interactive hotkey (default Ctrl+Shift+F9), >=0 = auto-trigger once at frame N
+    std::string hotkey;       // empty = default "Ctrl+Shift+F9"; single key (e.g. "Pause", "F11") or chord ("Alt+F10")
     uint64_t min_free_bytes = kCaptureDefaultMinFreeBytes;
+};
+
+struct ParsedCaptureHotkey {
+    std::vector<uint8_t> vks;
+    std::string canonical;
+    bool used_fallback = false;
 };
 
 void set_capture_config(const CaptureConfig& cfg);
 CaptureConfig get_capture_config();
+void set_capture_log_cb(void (*cb)(const char*));
+// Parses a single key or '+'-separated key chord (up to 4 Win32 VK codes). Empty -> default Ctrl+Shift+F9; invalid -> default with used_fallback=true.
+ParsedCaptureHotkey parse_capture_hotkey(const std::string& spec);
 // Resolves "" or "auto" (case-insensitive) to %LOCALAPPDATA%\OpenRR\captures\<ExeStem> (UTF-8).
 std::string resolve_capture_dir(const std::string& configured_dir);
 // Estimates total disk bytes required for one capture clip (used for pre-flight free-space guard).
@@ -328,6 +340,8 @@ private:
         bool clip_report_pending = false;
         bool auto_triggered = false;
         bool hotkey_prev = false;
+        std::vector<uint8_t> hotkey_vks;
+        std::string hotkey_label;
         uint32_t next_clip_id = 0;
         uint32_t clip_id = 0;
         uint32_t clip_frame = 0;

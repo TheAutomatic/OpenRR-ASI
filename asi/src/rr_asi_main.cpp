@@ -2521,11 +2521,23 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         cap_cfg.dir = cfg.capture_dir;
         cap_cfg.frames = cfg.capture_frames;
         cap_cfg.ref_mode = cfg.capture_ref;
+        cap_cfg.hotkey = cfg.capture_hotkey;
+        onr::set_capture_log_cb([](const char* msg) {
+            if (!msg || !*msg) return;
+            std::string s(msg);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (!s.empty()) log("%s", s.c_str());
+        });
         onr::set_capture_config(cap_cfg);
         if (cap_cfg.enabled) {
             const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
-            log("[openrr] [Debug] diagnostic capture armed (hotkey=Ctrl+Shift+F9, dir=%s, frames=%d, ref=%d)",
-                resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
+            const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
+            if (hk.used_fallback) {
+                log("[openrr] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                    cap_cfg.hotkey.c_str(), hk.canonical.c_str());
+            }
+            log("[openrr] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+                hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
         }
     }
     int32_t rc = ONR_RR_FAILED;
@@ -3173,11 +3185,23 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         cap_cfg.dir = cfg_pre.capture_dir;
         cap_cfg.frames = cfg_pre.capture_frames;
         cap_cfg.ref_mode = cfg_pre.capture_ref;
+        cap_cfg.hotkey = cfg_pre.capture_hotkey;
+        onr::set_capture_log_cb([](const char* msg) {
+            if (!msg || !*msg) return;
+            std::string s(msg);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (!s.empty()) log("%s", s.c_str());
+        });
         onr::set_capture_config(cap_cfg);
         if (cap_cfg.enabled) {
             const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
-            log("[openrr] [Debug] diagnostic capture armed (hotkey=Ctrl+Shift+F9, dir=%s, frames=%d, ref=%d)",
-                resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
+            const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
+            if (hk.used_fallback) {
+                log("[openrr] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                    cap_cfg.hotkey.c_str(), hk.canonical.c_str());
+            }
+            log("[openrr] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+                hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
         }
     }
     int32_t rc = ONR_RR_FAILED;
