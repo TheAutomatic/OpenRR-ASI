@@ -301,7 +301,7 @@
 #define E_OWN(p, T) MH p = MH(0.0); E_DIR(p, T, T)
 #ifdef LT_W1_ELO_LDS
 #define E_LO(p, T, K) MH p = MH(0.0); if (KEPT(uint(T), uint(K))) { \
-            coopMatStore(e##K##T, lds, 0u, 16u, COL); SG_SYNC(); coopMatLoad(p, lds, 0u, 16u, ROW); }
+            coopMatStore(e##K##T, lds, 0u, 16u, COL); SG_SYNC(); coopMatLoad(p, lds, 0u, 16u, ROW); SG_SYNC(); }
 #else
 #define E_LO(p, T, K) MH p = MH(0.0); if (KEPT(uint(T), uint(K))) { MA a_; CPA(a_, e##K##T) MMA(p, a_, idb) }
 #endif
