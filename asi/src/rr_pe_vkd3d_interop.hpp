@@ -210,8 +210,10 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
     }
 
     ID3D12DXVKInteropDevice1* interop1 = nullptr;
-    if (FAILED(interop->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&interop1)))) {
-        interop1 = nullptr;
+    if (FAILED(interop->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&interop1))) || !interop1) {
+        interop->Release();
+        why = "vkd3d-proton lacks ID3D12DXVKInteropDevice1 command-buffer interop";
+        return false;
     }
 
     uint32_t api_ver = has_prepared ? prepared.api_version : VK_API_VERSION_1_3;
@@ -226,7 +228,7 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
         if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&own_q))) || !own_q ||
             FAILED(interop->GetVulkanQueueInfo(own_q, &vk_q, &qfam)) || !vk_q) {
             if (own_q) own_q->Release();
-            if (interop1) interop1->Release();
+            interop1->Release();
             interop->Release();
             why = "vkd3d-proton GetVulkanQueueInfo failed";
             return false;
@@ -246,7 +248,7 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
         }
         if (qidx == UINT32_MAX) {
             own_q->Release();
-            if (interop1) interop1->Release();
+            interop1->Release();
             interop->Release();
             why = "vkd3d-proton queue has no matching Vulkan family/index";
             return false;
