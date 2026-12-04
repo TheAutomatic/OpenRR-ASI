@@ -447,6 +447,13 @@ struct Ctx {
     bool lite_logged = false;
     std::atomic<bool> f8_host_req{false};
     bool lite_has_fp8 = false;
+    uint32_t requested_preset = ONR_RR_PRESET_FULL;
+    uint32_t active_preset = ONR_RR_PRESET_FULL;
+    bool hfa4_ok = false;
+    bool headfa_want = false;
+    bool patch_applied = false;
+    std::string preset_note;
+    int preset_logged = -1;
     std::atomic<bool> built{false};
     std::atomic<bool> building{false};
     std::atomic<bool> quit{false};    // Destroy: the builders stop at the next kernel
@@ -648,14 +655,128 @@ const char* active_compiler_label(const Ctx* c) {
     return (c->aco || (!c->use_d3d && c->dev.info().is_radv)) ? "ACO" : "LLPC";
 }
 
+const char* preset_name(uint32_t p) {
+    switch (p) {
+    case ONR_RR_PRESET_FULL: return "full";
+    case ONR_RR_PRESET_QUALITY: return "quality";
+    case ONR_RR_PRESET_BALANCED: return "balanced";
+    case ONR_RR_PRESET_PERFORMANCE: return "performance";
+    case ONR_RR_PRESET_ULTRA_PERFORMANCE: return "ultra_performance";
+    default: return "full";
+    }
+}
+
+static const std::vector<std::string>& declared_hfa4_lt_stems() {
+    static const std::vector<std::string> v = {
+        "dec_up_32_64_64_f_hfa", "dec_head_32_64_f_hfa",
+        "dec_up_64_64_96_f_hfa", "dec_dfn_64_64_f_hfa",
+    };
+    return v;
+}
+
+bool hfa4_spvs_present(const std::wstring& shader_dir) {
+    std::error_code ec;
+    const std::filesystem::path dir(shader_dir);
+    for (const auto& stem : declared_hfa4_lt_stems()) {
+        if (!std::filesystem::is_regular_file(dir / (stem + "_lt.spv"), ec)) return false;
+    }
+    return true;
+}
+
 void build_network(Ctx* c) {
     try {
         if (!c->weights_ok) {
             auto t0 = std::chrono::steady_clock::now();
             std::string err;
-            if (!build_weights(c->dlssd_path, c->w, err)) throw std::runtime_error("nvngx_dlssd.dll: " + err);
+            const char* env_onrw = std::getenv("ONR_WEIGHTS_PATH");
+            const bool dev_onrw_override = (env_onrw && *env_onrw);
+            const uint32_t req_p = c->requested_preset;
+            uint32_t resolved_preset = req_p;
+            bool resolved_patch = false;
+            bool resolved_hfa = false;
+            std::string resolved_note;
+
+            auto load_stock = [&]() {
+                std::string serr;
+                if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+            };
+
+            if (dev_onrw_override || req_p == ONR_RR_PRESET_FULL) {
+                load_stock();
+            } else {
+                const wchar_t* patch_file = nullptr;
+                bool needs_hfa4 = false;
+                bool fail_closed_to_full = false;
+                switch (req_p) {
+                case ONR_RR_PRESET_QUALITY:
+                    patch_file = L"q3c.onrwdiff";
+                    needs_hfa4 = false;
+                    fail_closed_to_full = false;
+                    break;
+                case ONR_RR_PRESET_BALANCED:
+                    patch_file = L"p3_1.onrwdiff";
+                    needs_hfa4 = true;
+                    fail_closed_to_full = true;
+                    break;
+                case ONR_RR_PRESET_PERFORMANCE:
+                    patch_file = L"q4a_v2.onrwdiff";
+                    needs_hfa4 = true;
+                    fail_closed_to_full = true;
+                    break;
+                case ONR_RR_PRESET_ULTRA_PERFORMANCE:
+                    patch_file = L"q6b.onrwdiff";
+                    needs_hfa4 = true;
+                    fail_closed_to_full = false;
+                    break;
+                default:
+                    break;
+                }
+
+                const bool hfa_spvs_ok = !needs_hfa4 || hfa4_spvs_present(c->shader_dir);
+                std::string fallback_reason;
+                if (!hfa_spvs_ok) {
+                    fallback_reason = "HeadFA kernels unavailable on this GPU";
+                } else if (patch_file) {
+                    const std::wstring diff_path = (std::filesystem::path(c->data_dir) / L"patches" / patch_file).wstring();
+                    std::string derr;
+                    if (build_weights_with_diff(c->dlssd_path, diff_path, c->w, derr)) {
+                        resolved_patch = true;
+                        resolved_hfa = needs_hfa4;
+                        resolved_note = c->w.diff_profile_tag;
+                    } else {
+                        fallback_reason = derr;
+                    }
+                }
+
+                if (!resolved_patch) {
+                    load_stock();
+                    resolved_hfa = false;
+                    if (fail_closed_to_full) {
+                        resolved_preset = ONR_RR_PRESET_FULL;
+                        resolved_note = "fallback to Full: " + fallback_reason;
+                        g_log("preset %s failed closed to Full (%s)", preset_name(req_p), fallback_reason.c_str());
+                    } else {
+                        resolved_preset = req_p;
+                        resolved_note = (req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE)
+                                             ? ("0-step Mode 5 L2 (" + fallback_reason + ")")
+                                             : ("0-step Mode 5 L4+L5 (" + fallback_reason + ")");
+                        g_log("preset %s using 0-step fallback (%s)", preset_name(req_p), fallback_reason.c_str());
+                    }
+                }
+            }
+            {
+                std::lock_guard l(c->m);
+                c->active_preset = resolved_preset;
+                c->patch_applied = resolved_patch;
+                c->headfa_want = resolved_hfa;
+                c->preset_note = resolved_note;
+            }
             c->weights_ok = true;
-            g_log("weights rebuilt from %s (version %s) in %.0f ms", c->weights_source.c_str(), c->w.version.c_str(),
+            g_log("weights rebuilt from %s (version %s, preset=%s, patch=%s%s%s) in %.0f ms",
+                  c->weights_source.c_str(), c->w.version.c_str(), preset_name(resolved_preset),
+                  resolved_patch ? "on" : "off",
+                  resolved_note.empty() ? "" : ", ",
+                  resolved_note.c_str(),
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         auto t0 = std::chrono::steady_clock::now();
@@ -710,6 +831,31 @@ void build_network(Ctx* c) {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
         if (c->lite_want && !c->lite_started.exchange(true)) build_lite(c);
+        // Atomic post-build HeadFA fail-closed check: never upload HeadFA weights without loaded _f_hfa_lt kernels.
+        bool need_hfa_rollback = false;
+        {
+            std::lock_guard l(c->m);
+            need_hfa_rollback = c->headfa_want && !c->hfa4_ok;
+        }
+        if (need_hfa_rollback) {
+            std::string serr;
+            if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+            std::string rollback_note;
+            {
+                std::lock_guard l(c->m);
+                c->patch_applied = false;
+                c->headfa_want = false;
+                if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
+                    c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
+                    c->preset_note = "0-step Mode 5 L2 (HeadFA build failed)";
+                } else {
+                    c->active_preset = ONR_RR_PRESET_FULL;
+                    c->preset_note = "fallback to Full (HeadFA build failed)";
+                }
+                rollback_note = c->preset_note;
+            }
+            g_log("HeadFA kernels unavailable after build_lite; reloaded stock DLL weights (%s)", rollback_note.c_str());
+        }
         c->built = true;
     } catch (const std::exception& e) {
         std::lock_guard l(c->m);
@@ -794,13 +940,32 @@ void build_lite(Ctx* c) {
                 if (!c->net_lx.has(s)) backfill.push_back(s);
             }
             load_named(c, c->net_lx, d, be, "fast_lx", backfill, "_lt");
-            if (c->net_lx.names().size() != c->net_lite.names().size())
+            if (c->net_lx.names().size() != lt_req.size())
                 throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
-                    "fast_lx combined kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(c->net_lite.names().size()) + ")"));
+                    "fast_lx combined kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lt_req.size()) + ")"));
             lx_ok = true;
         } catch (const std::exception& e) {
             c->net_lx.unload(d);
             lx_err = e.what();
+        }
+        // Optional RDNA4 4-Dec HeadFA kernels (*_f_hfa_lt) inside net_lite; never fatal on gfx11.
+        bool hfa4_loaded = false;
+        if (hfa4_spvs_present(c->shader_dir)) {
+            try {
+                load_named(c, c->net_lite, d, be, "fast_hfa4", declared_hfa4_lt_stems(), "_lt");
+                hfa4_loaded = true;
+                for (const auto& s : declared_hfa4_lt_stems()) {
+                    if (!c->net_lite.has(s)) { hfa4_loaded = false; break; }
+                }
+                if (hfa4_loaded) g_log("4-Dec HeadFA kernels ready (%zu pipelines)", declared_hfa4_lt_stems().size());
+            } catch (const std::exception& e) {
+                hfa4_loaded = false;
+                g_log("4-Dec HeadFA kernels unavailable: %s", e.what());
+            }
+        }
+        {
+            std::lock_guard l(c->m);
+            c->hfa4_ok = hfa4_loaded;
         }
         std::string fail_msg;
         {
@@ -1414,9 +1579,38 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     if (network && c->lite_built) {
         const bool lx = c->lx_want && c->lx_built && !c->net_lx.names().empty();
         const bool use_lite = c->lite_want && (!c->lx_want || lx);
+        const bool use_hfa4 = use_lite && !lx && c->headfa_want && c->hfa4_ok;
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
-        c->engine.set_deep_on(lx);
         c->engine.set_lite_on(use_lite);
+        c->engine.set_headfa_4dec(use_hfa4);
+        const bool env_deep_override = (getenv("ONR_RR_DEEP") != nullptr);
+        if (!env_deep_override) {
+            if (lx) {
+                c->engine.set_deep_on(true);
+            } else if (use_lite && (c->active_preset == ONR_RR_PRESET_QUALITY || c->active_preset == ONR_RR_PRESET_BALANCED)) {
+                c->engine.set_deep(5, 4, 2, 4);
+                c->engine.set_deep_on(true);
+            } else if (use_lite && c->active_preset == ONR_RR_PRESET_PERFORMANCE) {
+                c->engine.set_deep(5, 3, 2, 4);
+                c->engine.set_deep_on(true);
+            } else if (use_lite && c->active_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
+                c->engine.set_deep(5, 2, 2, 4);
+                c->engine.set_deep_on(true);
+            } else {
+                c->engine.set_deep_on(false);
+            }
+        } else {
+            c->engine.set_deep_on(use_lite);
+        }
+        if (use_lite && !lx && c->preset_logged != int(c->active_preset)) {
+            c->preset_logged = int(c->active_preset);
+            g_log("standard preset active: %s (patch=%s, headfa4=%s%s%s) at frame %llu",
+                  preset_name(c->active_preset), c->patch_applied ? "on" : "off",
+                  use_hfa4 ? "on" : "off",
+                  c->preset_note.empty() ? "" : ", ",
+                  c->preset_note.c_str(),
+                  (unsigned long long)c->frames);
+        }
         if (c->lite_want && c->lx_logged != int(lx)) {
             c->lx_logged = lx;
             g_log("experimental level %s at frame %llu", lx ? "on" : "off", (unsigned long long)c->frames);
@@ -1915,6 +2109,10 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         const uint32_t compiler = in->size >= offsetof(OnrRrCreateInfo, compiler) + sizeof(in->compiler) ? in->compiler : 0;
         if (compiler != 0) throw std::runtime_error("Create: release compiler override is disabled (pass compiler=0)");
         c->compiler_choice = 0;
+        const uint32_t preset_in = in->size >= offsetof(OnrRrCreateInfo, preset) + sizeof(in->preset) ? in->preset : uint32_t(ONR_RR_PRESET_FULL);
+        c->requested_preset = preset_in <= ONR_RR_PRESET_ULTRA_PERFORMANCE ? preset_in : uint32_t(ONR_RR_PRESET_FULL);
+        c->active_preset = c->requested_preset;
+        if (c->requested_preset != ONR_RR_PRESET_FULL) c->lite_want = true;
         uint32_t choice = in->size >= offsetof(OnrRrCreateInfo, backend) + sizeof(in->backend) ? in->backend : uint32_t(ONR_RR_BACKEND_CHOICE_VULKAN);
         if (choice > ONR_RR_BACKEND_CHOICE_VULKAN && !vkd) throw std::runtime_error("Create: unsupported backend choice");
         if (choice == ONR_RR_BACKEND_CHOICE_AUTO) {
@@ -4243,6 +4441,18 @@ extern "C" int32_t OnrRrGetFp8(void* context) {
     if (c->lite_failed || (c->lx_want && c->lx_failed)) return 3;
     if (!c->lite_built || (c->lx_want && !c->lx_built)) return 2;
     return 1;
+}
+
+extern "C" int32_t OnrRrGetActivePreset(void* context, uint32_t* active_preset, uint32_t* patch_applied,
+                                        uint32_t* headfa_active, char* note, uint32_t note_chars) {
+    if (!context) return ONR_RR_INVALID_ARGUMENT;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    if (active_preset) *active_preset = c->active_preset;
+    if (patch_applied) *patch_applied = c->patch_applied ? 1u : 0u;
+    if (headfa_active) *headfa_active = (c->headfa_want && c->hfa4_ok) ? 1u : 0u;
+    if (note && note_chars) copy_str(note, note_chars, c->preset_note);
+    return ONR_RR_OK;
 }
 
 extern "C" int32_t OnrRrGetGpuTiming(void* context, float* raw_last, float* raw_p50, float* raw_p95, float* clean_last, float* clean_avg) {

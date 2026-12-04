@@ -83,6 +83,16 @@ enum OnrRrMode {
     ONR_RR_MODE_FAITHFUL = 1,  // accepted from older hosts and run as fast (the k8 kernels are harness-only)
 };
 
+// Standard-mode performance presets (OnrRrCreateInfo.preset).
+// Legacy mode ignores preset and always runs unmodified stock DLL weights with _f kernels.
+enum OnrRrPreset {
+    ONR_RR_PRESET_FULL = 0,              // Full: stock DLL weights, Mode 5 off, non-HeadFA
+    ONR_RR_PRESET_QUALITY = 1,           // Quality: Q3c patch + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
+    ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): P3-1 patch + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
+    ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: Q4a_v2 patch + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
+    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance (Exp): Q6b patch + 4-Dec HeadFA + Mode 5 L2 (falls back to 0-step L2)
+};
+
 enum OnrRrState {
     ONR_RR_STATE_BUILDING = 0, // weights / kernels being built: frames get the scaled colour
     ONR_RR_STATE_READY = 1,
@@ -142,11 +152,15 @@ typedef struct OnrRrCreateInfo {
     // Reserved ABI slot (keep zero). Release builds select strict ACO on gfx1200/gfx1201
     // and shaders-gfx11 FP16/LLPC on gfx11 by hardware identity without runtime compiler overrides.
     uint32_t compiler;
+    // Optional tail (size may be ONR_RR_CREATE_INFO_SIZE_V4 without it): Standard-mode performance preset (OnrRrPreset).
+    // Pass ONR_RR_PRESET_FULL (0) for Legacy mode or unmodified stock DLL weights.
+    uint32_t preset;
 } OnrRrCreateInfo;
 
 #define ONR_RR_CREATE_INFO_SIZE_V1 ((uint32_t)offsetof(OnrRrCreateInfo, backend))
 #define ONR_RR_CREATE_INFO_SIZE_V2 ((uint32_t)offsetof(OnrRrCreateInfo, vk_device))
 #define ONR_RR_CREATE_INFO_SIZE_V3 ((uint32_t)offsetof(OnrRrCreateInfo, compiler))
+#define ONR_RR_CREATE_INFO_SIZE_V4 ((uint32_t)offsetof(OnrRrCreateInfo, preset))
 
 // The game's Vulkan device (ABI 5). Its instance must be Vulkan 1.3 or later and the device created with the create
 // info PrepareVkDevice gave; queue_family / queue_index: the queue FinishVkDevice named, which the host never uses.
@@ -378,6 +392,13 @@ int32_t OnrRrSetFp8(void* context, int32_t on);
 __declspec(dllexport)
 #endif
 int32_t OnrRrGetFp8(void* context);
+// Query active Standard-mode preset state (OnrRrPreset), whether an ONRWDIFF1 patch is applied,
+// whether 4-Dec HeadFA kernels are active, and an optional diagnostic note (profile tag or fallback reason).
+#if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
+__declspec(dllexport)
+#endif
+int32_t OnrRrGetActivePreset(void* context, uint32_t* active_preset, uint32_t* patch_applied,
+                             uint32_t* headfa_active, char* note, uint32_t note_chars);
 #if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
 __declspec(dllexport)
 #endif

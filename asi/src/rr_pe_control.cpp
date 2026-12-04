@@ -24,6 +24,9 @@ void report(const Status& st) {
     g_state.state = st.state;
     g_state.backend = st.backend;
     g_state.fast_mode = st.fast_mode;
+    g_state.active_preset = st.active_preset;
+    g_state.patch_applied = st.patch_applied ? 1u : 0u;
+    g_state.headfa_active = st.headfa_active ? 1u : 0u;
     g_state.frames = st.frames;
     g_state.gpu_ms_last = st.gpu_ms_last;
     g_state.gpu_ms_average = st.gpu_ms_average;
@@ -41,6 +44,7 @@ void report(const Status& st) {
     std::snprintf(g_state.backend_message, sizeof(g_state.backend_message), "%s", st.backend_message.c_str());
     std::snprintf(g_state.sampler_fallback_reason, sizeof(g_state.sampler_fallback_reason), "%s",
                   st.sampler_fallback_reason.c_str());
+    std::snprintf(g_state.preset_note, sizeof(g_state.preset_note), "%s", st.preset_note.c_str());
 }
 
 openrr::control::Shared snapshot() {

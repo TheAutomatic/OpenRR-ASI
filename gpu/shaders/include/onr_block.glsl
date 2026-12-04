@@ -365,16 +365,23 @@ layout(push_constant, scalar) uniform P {
 #define SCR2 0u
 #endif
 #if W1
-#ifdef LT_W1_ELO_LDS
+#if defined(LT_W1_ELO_LDS) && !(defined(LT_FIXED_ATTN) && LT_FIXED_ATTN == 2)
 #define LDS_BASE_N (DEC_UP != 0 ? 64u * ENC_C : 256u)   // DEC_UP: U [4][16][C]; E_LO LDS transpose: 16x16 halves (ds_write_b128)
 #else
 #define LDS_BASE_N (DEC_UP != 0 ? 64u * ENC_C : 8u)   // DEC_UP: U [4][16][C]
 #endif
 #elif W2
 #if defined(LT_W2_QK8) && defined(LT_PV8) && FP8QV
-// Compact FP8 Q_h (2 KB) + FP8 V_h^T (2 KB) = 4 KB (2048 halves); DEC_UP / ENC_MERGE still need 64 * C halves (8 KB at C=64, 12 KB at C=96).
-// LT_W2_SYM=2 adds 6 x 16x16 fp16 intra+cross-wave transpose tiles (1536 halves = 3 KB -> 3584 halves = 7 KB).
+// Compact FP8 Q_h + FP8 V_h^T + optional W2S transpose tiles (per-head LT_FIXED_ATTN_HEAD keeps the dynamic head's W2Q+W2S).
+#if defined(LT_FIXED_ATTN) && LT_FIXED_ATTN == 2
+#define W2_QV_LDS 1024u
+#elif defined(LT_W2_Q16)
 #if defined(LT_W2_SYM) && LT_W2_SYM == 2 && !ONR_GFX11
+#define W2_QV_LDS 3072u
+#else
+#define W2_QV_LDS 1536u
+#endif
+#elif defined(LT_W2_SYM) && LT_W2_SYM == 2 && !ONR_GFX11
 #define W2_QV_LDS 3584u
 #else
 #define W2_QV_LDS 2048u

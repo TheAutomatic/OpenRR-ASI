@@ -26,7 +26,7 @@ def _resolve_jobs(cli_jobs):
 def parse_fastmode(cmake_path):
     lt_defs = {}
     text = open(cmake_path, "r", encoding="utf-8").read()
-    for m in re.finditer(r"set\(\s*((?:LT|LX)_DEFS_[A-Za-z0-9_]+)\s+([^)]+)\)", text):
+    for m in re.finditer(r"set\(\s*((?:LT|LX|HFA)_DEFS_[A-Za-z0-9_]+)\s+([^)]+)\)", text):
         key = m.group(1)
         defs = m.group(2).split()
         lt_defs[key] = defs
@@ -91,6 +91,7 @@ def main():
     fm_defs = parse_fastmode(os.path.join(gpu_dir, "fastmode.cmake"))
     lt_defs = {k[len("LT_DEFS_"):]: list(v) for k, v in fm_defs.items() if k.startswith("LT_DEFS_")}
     lx_defs = {k[len("LX_DEFS_"):]: list(v) for k, v in fm_defs.items() if k.startswith("LX_DEFS_")}
+    hfa_defs = {k[len("HFA_DEFS_"):]: list(v) for k, v in fm_defs.items() if k.startswith("HFA_DEFS_")}
     glsl_extra = []
     if gfx11:
         glsl_extra = ["-DONR_GFX11=1", "-DFP8QV=0", "-DSPLIT_C=128"]
@@ -141,6 +142,10 @@ def main():
                     slot = flow_kernels.index(name)
                     fw = 1 if slot > 0 else 0
                     lite_spv(f"{name}_fl", src, ["-DENC_F32=1", "-DFLOW=1", f"-DFLOW_SLOT={slot}", f"-DFLOW_WAIT={fw}"] + ltd)
+
+        if not gfx11 and name in hfa_defs:
+            hfad = [f"-D{x}" for x in hfa_defs[name]]
+            lite_spv(f"{name}_f_hfa", src, ["-DENC_F32=1"] + hfad)
 
         if name in lx_defs:  # the experimental level: the same kernels again as _lx (as gpu/CMakeLists.txt)
             lxd = [f"-D{x}" for x in lx_defs[name]]

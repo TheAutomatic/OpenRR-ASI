@@ -81,10 +81,16 @@ const char kDefaultIni[] =
     ";   off  = never install command-list split hooks\n"
     "CoexistSplit = auto\n\n"
     "; Network execution mode:\n"
-    ";   new    = Fast mode level 1 (_lt kernels, recommended)\n"
-    ";   fast   = Fast mode level 2 (experimental _lx kernels; falls back to level 1 if absent)\n"
-    ";   legacy = Full-precision fast kernels\n"
-    "Mode = new\n\n"
+    ";   standard = Recommended fast pipeline (unlocks Performance Preset below; alias: new)\n"
+    ";   legacy   = Unmodified FP16 reference kernels (Not Recommended; disables Performance Preset)\n"
+    "Mode = standard\n\n"
+    "; Standard-mode performance preset (ignored in Legacy mode):\n"
+    ";   full              = Stock DLL weights, full spatial execution (~9.48 ms @ 4KQ, +0 MB)\n"
+    ";   quality           = Distilled Q3c + Mode 5 L4+L5 (~9.36 ms, +0 MB; 0-step fallback if patch missing)\n"
+    ";   balanced          = Distilled P3-1 + 4-Dec HeadFA + Mode 5 L4+L5 (~9.06 ms, +0 MB, default)\n"
+    ";   performance       = Distilled Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (~8.80 ms, +22 MB)\n"
+    ";   ultra_performance = Distilled Q6b + 4-Dec HeadFA + Mode 5 L2 (~8.24 ms, +100 MB, experimental)\n"
+    "Preset = balanced\n\n"
     "; Vulkan host input layout (shader_read or general)\n"
     "VkInputLayout = shader_read\n\n"
     "; Optional override for depth buffer type: auto, true (hardware depth), or false (linear depth)\n"
@@ -139,6 +145,8 @@ Config load_file(const std::string& path) {
     std::fclose(f);
     openrr::u8::decode_ini_text(raw);
     std::string section;
+    bool legacy_fast_mode_seen = false;
+    bool preset_explicit = false;
     for (size_t at = 0; at < raw.size();) {
         const size_t eol = raw.find('\n', at);
         std::string t = raw.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
@@ -168,7 +176,14 @@ Config load_file(const std::string& path) {
                     c.coexist_split = (lval == "auto") ? "auto" : "off";
             }
             else if (key == "mode") {
+                if (lval == "fast" || lval == "experimental" || lval == "2") {
+                    legacy_fast_mode_seen = true;
+                }
                 c.mode = network_mode_level(lval);
+            }
+            else if (key == "preset") {
+                c.preset = performance_preset_level(lval);
+                preset_explicit = true;
             }
             else if (key == "vkinputlayout") {
                 if (lval == "general" || lval == "shader_read" || lval == "read")
@@ -204,6 +219,9 @@ Config load_file(const std::string& path) {
             }
         }
     }
+    if (legacy_fast_mode_seen && !preset_explicit) {
+        c.preset = 3; // Seamless migration: legacy Mode=fast -> Standard + Performance
+    }
     return c;
 }
 
@@ -212,8 +230,29 @@ Config load_file(const std::string& path) {
 int network_mode_level(const std::string& value) {
     const auto mode = lower(trim(value));
     if (mode == "legacy" || mode == "0") return 0;
-    if (mode == "fast" || mode == "experimental" || mode == "2") return 2;
+    // standard, new, 1, and legacy fast/experimental/2 all map to Standard (1).
     return 1;
+}
+
+int performance_preset_level(const std::string& value) {
+    const auto p = lower(trim(value));
+    if (p == "full" || p == "off" || p == "0") return 0;
+    if (p == "quality" || p == "quality+" || p == "1") return 1;
+    if (p == "balanced" || p == "default" || p == "2") return 2;
+    if (p == "performance" || p == "perf" || p == "3") return 3;
+    if (p == "ultra_performance" || p == "ultra-performance" || p == "ultra" || p == "4") return 4;
+    return 2; // default: balanced
+}
+
+const char* performance_preset_key(int level) {
+    switch (level) {
+    case 0: return "full";
+    case 1: return "quality";
+    case 2: return "balanced";
+    case 3: return "performance";
+    case 4: return "ultra_performance";
+    default: return "balanced";
+    }
 }
 
 Config load_config_file(const std::string& path) {

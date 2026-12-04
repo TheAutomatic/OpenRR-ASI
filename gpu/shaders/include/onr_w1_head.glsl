@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // One attention head of the W1 body (onr_block_w1.glsl), hd in scope: once in its loop, or once per head with hd a
 // constant (LT_FAR1), so each head keeps only its own key tiles.
+#ifndef W1_HD_FA2
+#define W1_HD_FA2 0
+#endif
         uint wq = hd * 32u * ENC_C;
 #ifdef LT_W1A8
         // WP-D5 (r2): one head fully on exact-e4m3 weights, f32 accumulators, 8-cycle FP8 WMMA
@@ -183,6 +186,16 @@
         QK(1u, x01, x11, x21, x31)
 #undef QK_TOK
 #undef QK
+#elif W1_HD_FA2
+        ACC v00 = ACC(0.0), v01 = ACC(0.0), v10 = ACC(0.0), v11 = ACC(0.0), v20 = ACC(0.0), v21 = ACC(0.0), v30 = ACC(0.0), v31 = ACC(0.0);
+#define VONLY_TOK(xt, va, vb) { MA a_; XPA(a_, xt) MMA(va, a_, wb0) MMA(vb, a_, wb1) }
+#define VONLY_K(n, xa, xb, xc, xd) { MB wb0, wb1; \
+            coopMatLoad(wb0, pc.in_b.v, VB_LR(wq + (n) * 16u), ENC_C, COL); coopMatLoad(wb1, pc.in_b.v, VB_LR(wq + 16u * ENC_C + (n) * 16u), ENC_C, COL); \
+            VONLY_TOK(xa, v00, v01) VONLY_TOK(xb, v10, v11) VONLY_TOK(xc, v20, v21) VONLY_TOK(xd, v30, v31) }
+        VONLY_K(0u, x00, x10, x20, x30)
+        VONLY_K(1u, x01, x11, x21, x31)
+#undef VONLY_TOK
+#undef VONLY_K
 #else
         ACC q00 = ACC(0.0), q01 = ACC(0.0), q10 = ACC(0.0), q11 = ACC(0.0), q20 = ACC(0.0), q21 = ACC(0.0), q30 = ACC(0.0), q31 = ACC(0.0);
         ACC v00 = ACC(0.0), v01 = ACC(0.0), v10 = ACC(0.0), v11 = ACC(0.0), v20 = ACC(0.0), v21 = ACC(0.0), v30 = ACC(0.0), v31 = ACC(0.0);
@@ -194,6 +207,8 @@
             QV_TOK(xa, q00, q01, v00, v01) QV_TOK(xb, q10, q11, v10, v11) QV_TOK(xc, q20, q21, v20, v21) QV_TOK(xd, q30, q31, v30, v31) }
         QV_K(0u, x00, x10, x20, x30)
         QV_K(1u, x01, x11, x21, x31)
+#undef QV_TOK
+#undef QV_K
 #endif
 #ifndef LT_VO
         // out projection fragments of the head: [channel tile][dim tile], K = 32 hd + dims
@@ -256,17 +271,35 @@
               MH oh = MH(o0); CPB(b_, oh) MMA(ca0, wo00, b_) MMA(ca1, wo10, b_) \
               oh = MH(o1); CPB(b_, oh) MMA(ca0, wo01, b_) MMA(ca1, wo11, b_) }
 #endif
-#ifdef LT_SYM
-        // LT_SYM: the weights before the normalisation are symmetric (S = Q Q^T + a symmetric bias), so a pair of token tiles
-        // goes through the bias, S and the exponential once. The upper tile's [keys][own] is the lower one's transposed, and an
-        // accumulator copied is the A operand of its transpose: one product with the identity gives it back as an accumulator
+#if W1_HD_FA2
+        // Per-head pre-normalized static attention P[q, k] (FP16) loaded as MB with COL -> b_[k, q] = P^T
+#ifdef LT_VO
+#define FA2_ATT(r0_, ca0, ca1) { MB b_; MA a_; \
+            IFK((r0_) >> 4, 0u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u, 64u, COL); CPA(a_, v00) MMA(ca0, a_, b_) CPA(a_, v01) MMA(ca1, a_, b_) } \
+            IFK((r0_) >> 4, 1u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 16u, 64u, COL); CPA(a_, v10) MMA(ca0, a_, b_) CPA(a_, v11) MMA(ca1, a_, b_) } \
+            IFK((r0_) >> 4, 2u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 32u, 64u, COL); CPA(a_, v20) MMA(ca0, a_, b_) CPA(a_, v21) MMA(ca1, a_, b_) } \
+            IFK((r0_) >> 4, 3u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 48u, 64u, COL); CPA(a_, v30) MMA(ca0, a_, b_) CPA(a_, v31) MMA(ca1, a_, b_) } }
+#else
+#define FA2_ATT(r0_, ca0, ca1) { ACC o0 = ACC(0.0), o1 = ACC(0.0); MB b_; MA a_; \
+            IFK((r0_) >> 4, 0u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u, 64u, COL); CPA(a_, v00) MMA(o0, a_, b_) CPA(a_, v01) MMA(o1, a_, b_) } \
+            IFK((r0_) >> 4, 1u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 16u, 64u, COL); CPA(a_, v10) MMA(o0, a_, b_) CPA(a_, v11) MMA(o1, a_, b_) } \
+            IFK((r0_) >> 4, 2u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 32u, 64u, COL); CPA(a_, v20) MMA(o0, a_, b_) CPA(a_, v21) MMA(o1, a_, b_) } \
+            IFK((r0_) >> 4, 3u) { coopMatLoad(b_, pc.bias.v, hd * 4096u + (r0_) * 64u + 48u, 64u, COL); CPA(a_, v30) MMA(o0, a_, b_) CPA(a_, v31) MMA(o1, a_, b_) } \
+            MH oh = MH(o0); CPB(b_, oh) MMA(ca0, wo00, b_) MMA(ca1, wo10, b_) \
+            oh = MH(o1); CPB(b_, oh) MMA(ca0, wo01, b_) MMA(ca1, wo11, b_) }
+#endif
+        if (lv0) FA2_ATT(0u, c00, c01)
+        if (lv1) FA2_ATT(16u, c10, c11)
+        if (lv2) FA2_ATT(32u, c20, c21)
+        if (lv3) FA2_ATT(48u, c30, c31)
+#undef FA2_ATT
+#elif defined(LT_SYM)
 #define E_DIR(p, T, K) { coopMatLoad(p, pc.bias.v, hd * 4096u + uint(T) * 1024u + uint(K) * 16u, 64u, COL); \
             { MB b_; MA a_; CPB(b_, q##T##0) CPA(a_, q##K##0) MMA(p, a_, b_) Q2_IF { CPB(b_, q##T##1) CPA(a_, q##K##1) MMA(p, a_, b_) } } \
             [[unroll]] for (int e = 0; e < 8; e += 2) { f16vec2 t_ = unpackFloat2x16(exp_bits2(f16vec2(p[e], p[e + 1]))); p[e] = t_.x, p[e + 1] = t_.y; } }
 #define E_UP(T, K) MH e##T##K = MH(0.0); if (KEPT(uint(T), uint(K)) && (lv##T || lv##K)) E_DIR(e##T##K, T, K)
 #define E_OWN(p, T) MH p = MH(0.0); E_DIR(p, T, T)
 #ifdef LT_W1_ELO_LDS
-// Bit-exact 0-ULP LDS transpose of upper exp(S) tile (stride=16 -> single ds_write_b128; frees idb)
 #define E_LO(p, T, K) MH p = MH(0.0); if (KEPT(uint(T), uint(K))) { \
             coopMatStore(e##K##T, lds, 0u, 16u, COL); SG_SYNC(); coopMatLoad(p, lds, 0u, 16u, ROW); }
 #else
@@ -288,10 +321,17 @@
         if (lv1) { E_LO(p0, 1, 0) E_OWN(p1, 1) MH p2 = e12, p3 = e13; ATT_N(16u, c10, c11) }
         if (lv2) { E_LO(p0, 2, 0) E_LO(p1, 2, 1) E_OWN(p2, 2) MH p3 = e23; ATT_N(32u, c20, c21) }
         if (lv3) { E_LO(p0, 3, 0) E_LO(p1, 3, 1) E_LO(p2, 3, 2) E_OWN(p3, 3) ATT_N(48u, c30, c31) }
+#undef E_DIR
+#undef E_UP
+#undef E_OWN
+#undef E_LO
+#undef ATT_N
 #else
         if (lv0) ATT(0u, q00, q01, c00, c01)
         if (lv1) ATT(16u, q10, q11, c10, c11)
         if (lv2) ATT(32u, q20, q21, c20, c21)
         if (lv3) ATT(48u, q30, q31, c30, c31)
 #endif
+#undef ATT
+#undef ATT_OUT
 #endif  // LT_W1A8

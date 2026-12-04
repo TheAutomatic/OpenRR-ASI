@@ -36,11 +36,44 @@ struct Weights {
     float head_k_scale = 8.0f, head_k_tanh = 0;   // dec0_1 offsets 208, 212
     float post_gate = 0;     // post offset 128
     std::string version;     // DLL file version
+    bool from_onrw = false;
+    uint32_t onrw_flags = 0;
+    std::string onrw_path;
+    std::string onrw_sha256_hex;
+    std::string diff_profile_tag;
+};
+
+struct OnrwDiffProbe {
+    bool valid = false;
+    uint32_t codec = 0;
+    uint32_t changed_tensors = 0;
+    std::string profile_tag;
+    std::string base_onrw_sha256;
+    std::string base_payload_sha256;
+    std::string target_onrw_sha256;
+    std::string error;
 };
 
 // Reads the DLL (never loads it) and rebuilds every tensor. False with err when the file is not a build whose
 // layout is known or its bytes there do not match.
 bool build_weights(const std::wstring& dll_path, Weights& w, std::string& err);
+bool build_weights_onrw(const std::wstring& onrw_path, Weights& w, std::string& err);
+
+// Fast (<0.2 ms) header-only probe for UI grey-out checks (no decompression, no DLL weight rebuild).
+OnrwDiffProbe probe_onrwdiff_header(const std::wstring& diff_path);
+
+// Fast cached DLL base fingerprint probe (layout blob SHA-256 -> canonical base_payload_sha256).
+bool probe_dll_base_fingerprint(const std::wstring& dll_path,
+                                std::string& out_base_payload_sha256,
+                                std::string& out_pe_version,
+                                std::string& err);
+
+// Full fail-closed in-memory reconstruction: DLL -> canonical ONRW01 -> apply ONRWDIFF1 -> SHA-256 verify -> Weights.
+// Never writes reconstructed weights to disk. On failure, leaves `w` untouched and populates `err`.
+bool build_weights_with_diff(const std::wstring& dll_path,
+                             const std::wstring& diff_path,
+                             Weights& w,
+                             std::string& err);
 
 // fp16 helpers (round to nearest even)
 float h2f(uint16_t h);

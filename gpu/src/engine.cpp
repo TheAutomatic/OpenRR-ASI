@@ -478,7 +478,8 @@ void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
     if (e && *e) {
         int m = 0, l = 4, p = 2, g = 0;
         sscanf(e, "%d,%d,%d,%d", &m, &l, &p, &g);
-        if (m >= 0 && m <= 3 && l >= 3 && l <= 5 && p >= 1) set_deep(m, l, p, g);
+        if ((m >= 0 && m <= 3 && l >= 3 && l <= 5 && p >= 1) ||
+            (m == 5 && l >= 2 && l <= 5 && p >= 1)) set_deep(m, l, p, g);
         deep_pair_ = !getenv("ONR_RR_DEEP_SERIAL");
         if (const char* q = getenv("ONR_RR_DEEP_PART")) deep_part_ = atoi(q), deep_pair_ = false;
     }
@@ -628,6 +629,8 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         nr_frame_ = ~0ull;
         tl_last_ = to_last_ = false;
     }
+    const bool render_changed = (render.x != render_.x || render.y != render_.y);
+    if (render_changed || need_alloc) deep_since_ = 0;
     render_ = render, output_ = output;
     deep_wrote_ = deep_wb_[0] = deep_wb_[1] = ~0ull;
     internal_ = {output.x * 3 / 2, output.y * 3 / 2};
@@ -689,6 +692,8 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         prm_ = S(kBlockBytes + 64);
         attr_wide_ = {};
         for (int i = 0; i < 2; ++i) deep_t_[i] = deep_d_[i] = {};
+        for (int i = 0; i < 6; ++i) p_enc_[i] = {};
+        for (int i = 0; i < 5; ++i) p_dec0_[i] = p_dec1_[i] = {};
         if (need_hist) {
             for (int i = 0; i < 2; ++i) hist_[i] = make(ip * 8);
         }
@@ -801,15 +806,40 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     for (const auto& n : flow_kernel_names()) flow = flow && K.has(n);
     // the deep levels from an earlier frame (set_deep): reuse skips them this frame, late reads the previous frame's
     const int DL = deep_level_;
-    bool reuse = false, late = false;
+    bool reuse = false, late = false, half_active = false;
     int dw = 0, dr = 0;
     if (frame_lite_ && deep_on_ && deep_mode_) {
-        if (!deep_t_[0].addr) {
-            const I2 z = shr({(alloc_render_.x + 31) & ~31, (alloc_render_.y + 31) & ~31}, DL);
-            const size_t px = size_t(z.x) * z.y;
-            for (int i = 0; i < (deep_mode_ >= 2 ? 2 : 1); ++i)
-                deep_t_[i] = dev_->create(px * (DL == 5 ? W.enc[5].b.C : W.dec1[DL].b.C) + 64), deep_d_[i] = dev_->create(px * 8 + 64), sized_.push_back(deep_t_[i]), sized_.push_back(deep_d_[i]);
-            deep_wrote_ = deep_wb_[0] = deep_wb_[1] = ~0ull;
+        const I2 apad = {(alloc_render_.x + 31) & ~31, (alloc_render_.y + 31) & ~31};
+        if (deep_mode_ <= 3) {
+            if (!deep_t_[0].addr) {
+                const I2 z = shr(apad, DL);
+                const size_t px = size_t(z.x) * z.y;
+                for (int i = 0; i < (deep_mode_ >= 2 ? 2 : 1); ++i)
+                    deep_t_[i] = dev_->create(px * (DL == 5 ? W.enc[5].b.C : W.dec1[DL].b.C) + 64), deep_d_[i] = dev_->create(px * 8 + 64), sized_.push_back(deep_t_[i]), sized_.push_back(deep_d_[i]);
+                deep_wrote_ = deep_wb_[0] = deep_wb_[1] = ~0ull;
+            }
+        } else if (deep_mode_ == 5) {
+            if (!p_enc_[DL].tensor.addr) {
+                auto add_b = [&](size_t bytes) { Buffer b = dev_->create(bytes); sized_.push_back(b); return b; };
+                for (int s = DL; s <= 5; ++s) {
+                    const I2 z = shr(apad, s);
+                    const size_t px = size_t(z.x) * z.y;
+                    p_enc_[s].tensor = add_b(px * W.enc[s].b.C + 64);
+                    p_enc_[s].dfn = add_b(px * 8 + 64);
+                    if (s < 5) {
+                        p_enc_[s].pooled = add_b((px / 4) * std::max(W.enc[s].Co, 32) + 64);
+                        p_enc_[s].dfn_pool = add_b((px / 4) * 8 + 64);
+                    }
+                }
+                for (int l = DL; l <= 4; ++l) {
+                    const I2 z = shr(apad, l);
+                    const size_t px = size_t(z.x) * z.y;
+                    p_dec0_[l].tensor = add_b(px * W.dec0[l].b.C + 64);
+                    p_dec1_[l].tensor = add_b(px * W.dec1[l].b.C + 64);
+                    p_dec1_[l].dfn = add_b(px * 8 + 64);
+                }
+                deep_wrote_ = ~0ull;
+            }
         }
         if (reset) deep_since_ = 0;
         const bool can = deep_wrote_ != ~0ull && !reset && deep_since_ >= uint64_t(deep_guard_);
@@ -817,11 +847,15 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             reuse = can && frame_ - deep_wrote_ < uint64_t(deep_period_);
         } else if (deep_mode_ == 2) {
             late = can && frame_ - deep_wrote_ == 1, dw = cur, dr = late ? old : cur;
-        } else {
+        } else if (deep_mode_ == 3) {
             // two frames run, then each of the next two reads the one two frames before it (same window shifts)
             dw = dr = cur;
             reuse = !reset && deep_since_ >= uint64_t(deep_guard_) && ((frame_ >> 1) & 1) && deep_wb_[cur] == frame_ - 2;
             if (!reuse) deep_wb_[cur] = frame_;
+        } else if (deep_mode_ == 5) {
+            // Half-Band alternating top/bottom refresh on levels DL..5 (0-ULP neutral when !half_active)
+            half_active = can;
+            flow = false;
         }
         ++deep_since_;
         if (!reuse) deep_wrote_ = frame_;
@@ -923,23 +957,45 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     }
     // enc1..enc5
     const bool deep = frame_lite_ && deep_on_ && deep_mode_;
+    const bool deep_half = deep && (deep_mode_ == 5);
+    const bool use_hfa = frame_lite_ && headfa_4dec_ && lk_;
+    auto half_patch = [&](EncBlockPC& b, int* out_rows = nullptr) -> uint32_t {
+        const int nwx_base = b.nwx;
+        const int nwy = (b.size.y + b.shift.y + 7) / 8;
+        if (!half_active) {
+            if (out_rows) *out_rows = nwy;
+            return windows(b);
+        }
+        const bool top = (frame_ & 1) == 0;
+        const int mid_y = b.size.y / 2;
+        const int wy0 = top ? 0 : std::max(0, (mid_y + b.shift.y) / 8);
+        const int wy1 = top ? std::min(nwy, (mid_y + b.shift.y + 7) / 8) : nwy;
+        const int rows = std::max(0, wy1 - wy0);
+        b.nwx = nwx_base | (wy0 << 16);
+        if (out_rows) *out_rows = rows;
+        return uint32_t(nwx_base * rows);
+    };
     auto enc_k = [&](int s, bool fl) {
         const StageWeights& sw = W.enc[s];
         const StageBufs& b = enc_[s];
-        const Level& lo = enc_l_[s - 1];
+        const Level& lo = (deep_half && (s - 1) >= DL) ? p_enc_[s - 1] : enc_l_[s - 1];
+        const Level& dst = (deep_half && s >= DL) ? p_enc_[s] : enc_l_[s];
         uint64_t x = s == 1 ? lo.tensor.addr : lo.pooled.addr;
-        EncStagePC p{block_pc(sw, b, x, enc_l_[s].tensor.addr, shr(pad_, s), s == 5 ? sh_a : sh_enc), b.dfn_w.addr, b.dfn_b.addr,
-                     b.mrg_w.addr, b.mrg_b.addr, lo.dfn_pool.addr, enc_l_[s].dfn.addr, enc_l_[s].dfn_pool.addr, enc_l_[s].pooled.addr,
+        EncStagePC p{block_pc(sw, b, x, dst.tensor.addr, shr(pad_, s), s == 5 ? sh_a : sh_enc), b.dfn_w.addr, b.dfn_b.addr,
+                     b.mrg_w.addr, b.mrg_b.addr, lo.dfn_pool.addr, dst.dfn.addr, dst.dfn_pool.addr, dst.pooled.addr,
                      sw.s_dfn, s == 1 ? pad_ : I2{}};
         if (fl) p.b.mask = flow_.addr;
-        if (deep && DL == 5 && s == 5) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
-        run(d, "enc_stage_" + dims(sw.b) + "_" + std::to_string(sw.Co) + (fl ? "_fl" : fx), &p, sizeof p, windows(p.b));
+        if (deep && deep_mode_ <= 3 && DL == 5 && s == 5) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
+        const uint32_t groups = (deep_half && s >= DL) ? half_patch(p.b) : windows(p.b);
+        run(d, "enc_stage_" + dims(sw.b) + "_" + std::to_string(sw.Co) + (fl ? "_fl" : fx), &p, sizeof p, groups);
     };
     // decN_0 over the tensor bt of the level below, decN_1 over its DFN image bd
     auto up_k = [&](int l, bool fl, uint64_t bt) {
         I2 z = shr(pad_, l);
         const StageWeights& s0 = W.dec0[l];
-        DecUpPC u{block_pc(s0, dec0_[l], enc_l_[l].tensor.addr, dec0_l_[l].tensor.addr, z, sh_a), bt, dec0_[l].up_w.addr,
+        const uint64_t enc_t = (deep_half && l >= DL) ? p_enc_[l].tensor.addr : enc_l_[l].tensor.addr;
+        const uint64_t dst_t = (deep_half && l >= DL) ? p_dec0_[l].tensor.addr : dec0_l_[l].tensor.addr;
+        DecUpPC u{block_pc(s0, dec0_[l], enc_t, dst_t, z, sh_a), bt, dec0_[l].up_w.addr,
                   dec0_[l].up_b.addr, shr(z, 1), s0.s98, 0};
         // dec0_1 reads the rows and columns of its windows below (out_w, out_h); the dec0_0 windows past them are skipped
         // (live_h packs live_h in bits 0..15 and live_w in bits 16..31; 0 in either half means unclipped).
@@ -951,15 +1007,24 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             u.live_h = clh | (clw << 16);
         }
         if (fl) u.b.mask = flow_.addr;
-        run(d, "dec_up_" + dims(s0.b) + "_" + std::to_string(s0.Cp) + (fl ? "_fl" : fx), &u, sizeof u, windows(u.b));
+        int rows = 0;
+        const uint32_t groups = (deep_half && l >= DL) ? half_patch(u.b, &rows) : windows(u.b);
+        if (deep_half && l >= DL && half_active && l >= 1) u.live_h = rows;
+        std::string kn = "dec_up_" + dims(s0.b) + "_" + std::to_string(s0.Cp) + (fl ? "_fl" : fx);
+        if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
+        run(d, kn, &u, sizeof u, groups);
     };
     auto dfn_k = [&](int l, bool fl, uint64_t bd) {
         I2 z = shr(pad_, l);
         const StageWeights& s1 = W.dec1[l];
         DecDfnPC p{};
-        p.b = block_pc(s1, dec1_[l], dec0_l_[l].tensor.addr, l ? dec1_l_[l].tensor.addr : 0, z, sh_b);
+        const uint64_t src_t = (deep_half && l >= DL) ? p_dec0_[l].tensor.addr : dec0_l_[l].tensor.addr;
+        const uint64_t dst_t = l ? ((deep_half && l >= DL) ? p_dec1_[l].tensor.addr : dec1_l_[l].tensor.addr) : 0;
+        const uint64_t skip_d = (deep_half && l >= DL) ? p_enc_[l].dfn.addr : enc_l_[l].dfn.addr;
+        const uint64_t dst_d = (deep_half && l >= DL) ? p_dec1_[l].dfn.addr : dec1_l_[l].dfn.addr;
+        p.b = block_pc(s1, dec1_[l], src_t, dst_t, z, sh_b);
         p.dfn_w = dec1_[l].dfn_w.addr, p.dfn_b = dec1_[l].dfn_b.addr;
-        p.below = bd, p.skip = enc_l_[l].dfn.addr, p.dfn_out = dec1_l_[l].dfn.addr;
+        p.below = bd, p.skip = skip_d, p.dfn_out = dst_d;
         p.lo_size = shr(z, 1), p.s_dfn = s1.s_dfn, p.out_h = l ? z.y : f.render.y;
         if (!l) {
             p.ajab = ajab_.addr, p.mvf = mvf_.addr, p.hidden = hidden_[cur].addr, p.aniso = aniso_.addr;
@@ -972,11 +1037,15 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             if (fast_ && p.tile && !dfn_out) p.dfn_out = 0;
         }
         if (fl) p.b.mask = flow_.addr;
-        if (deep && l == DL) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
-        run(d, (l ? "dec_dfn_" : "dec_head_") + dims(s1.b) + (fl ? "_fl" : fx), &p, sizeof p, windows(p.b));
+        if (deep && deep_mode_ <= 3 && l == DL) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
+        const uint32_t groups = (deep_half && l >= DL) ? half_patch(p.b) : windows(p.b);
+        std::string kn = (l ? "dec_dfn_" : "dec_head_") + dims(s1.b) + (fl ? "_fl" : fx);
+        if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
+        run(d, kn, &p, sizeof p, groups);
     };
     int l_next = 4;
-    uint64_t bt = enc_l_[5].tensor.addr, bd = enc_l_[5].dfn.addr;
+    uint64_t bt = (deep_half && 5 >= DL) ? p_enc_[5].tensor.addr : enc_l_[5].tensor.addr;
+    uint64_t bd = (deep_half && 5 >= DL) ? p_enc_[5].dfn.addr : enc_l_[5].dfn.addr;
     if (late && DL == 4 && deep_pair_) {
         // the deep levels beside the two decoder levels above them, which read the previous frame's level 4: no kernel of
         // a pair reads what the other writes, so each pair runs without a barrier inside (the deep one launched first)
@@ -1003,7 +1072,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             // before a skipped level the decoder no longer waits for this one through the levels between: a barrier
             if (!fl || (reuse && s == DL - 1)) d.barrier();
         }
-        if (deep && DL == 5) bt = deep_t_[drt].addr, bd = deep_d_[drd].addr;
+        if (deep && deep_mode_ <= 3 && DL == 5) bt = deep_t_[drt].addr, bd = deep_d_[drd].addr;
     }
     // dec4..dec0
     for (int l = l_next; l >= 0; --l) {
@@ -1017,8 +1086,9 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         dfn_k(l, fl, bd);
         // dec2_1 ends the flow: everything after it reads behind a barrier
         if (!(fl && l >= 3)) d.barrier();
-        bt = dec1_l_[l].tensor.addr, bd = dec1_l_[l].dfn.addr;
-        if (deep && l == DL) bt = deep_t_[drt].addr, bd = deep_d_[drd].addr;
+        bt = (deep_half && l >= DL) ? p_dec1_[l].tensor.addr : dec1_l_[l].tensor.addr;
+        bd = (deep_half && l >= DL) ? p_dec1_[l].dfn.addr : dec1_l_[l].dfn.addr;
+        if (deep && deep_mode_ <= 3 && l == DL) bt = deep_t_[drt].addr, bd = deep_d_[drd].addr;
     }
     if (cap_.enabled) cap_after_head(cur);
     if (dfn_out) {

@@ -95,17 +95,53 @@ msgstr "D3D12 バックエンド"
 msgid "Legacy"
 msgstr "レガシー"
 
-msgid "New (recommended)"
-msgstr "標準（推奨）"
+msgid "Legacy (Not Recommended)"
+msgstr "レガシー（非推奨）"
 
-msgid "Fast (experimental)"
-msgstr "高速（実験的）"
+msgid "Standard"
+msgstr "標準"
 
 msgid "Network Mode"
 msgstr "ネットワークモード"
 
-msgid "New"
-msgstr "標準"
+msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
+msgstr "標準モードは最適化パイプラインを実行し、下のパフォーマンスプリセットを有効にします。レガシーモードは未変更の FP16 参照カーネルを実行します（低速、プリセット無効）。"
+
+msgid "Performance Preset"
+msgstr "パフォーマンスプリセット"
+
+msgid "N/A (Legacy mode)"
+msgstr "利用不可（レガシーモード）"
+
+msgid "Performance presets are only available in Standard mode."
+msgstr "パフォーマンスプリセットは標準モードでのみ利用可能です。"
+
+msgid "Full"
+msgstr "フル"
+
+msgid "Quality"
+msgstr "クオリティ"
+
+msgid "Balanced (Default)"
+msgstr "バランス（デフォルト）"
+
+msgid "Balanced"
+msgstr "バランス"
+
+msgid "Performance"
+msgstr "パフォーマンス"
+
+msgid "Ultra Performance (Exp)"
+msgstr "ウルトラパフォーマンス（実験的）"
+
+msgid "Ultra Performance"
+msgstr "ウルトラパフォーマンス"
+
+msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."
+msgstr "フル：標準 DLL 重み・最高忠実度。クオリティ：蒸留 L4+L5。バランス（デフォルト）：蒸留 4-Dec HeadFA + L4+L5（VRAM +0 MB）。パフォーマンス：蒸留 4-Dec HeadFA + L3-L5（+22 MB）。ウルトラパフォーマンス（実験的）：L2-L5（+100 MB、実験的）。"
+
+msgid "Some distilled presets unavailable: %s"
+msgstr "一部の蒸留プリセットが利用不可：%s"
 
 msgid "Building fast kernels"
 msgstr "高速カーネルを構築中"
@@ -115,6 +151,12 @@ msgstr "高速カーネル利用不可"
 
 msgid "Runtime: %s"
 msgstr "ランタイム：%s"
+
+msgid "Runtime: Standard - %s"
+msgstr "ランタイム：標準 - %s"
+
+msgid "Runtime: Standard - %s (%s)"
+msgstr "ランタイム：標準 - %s（%s）"
 
 msgid "Auto (disable split when dlssnr-amd is present)"
 msgstr "自動（dlssnr-amd 検出時は分割を無効化）"

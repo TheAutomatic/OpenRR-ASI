@@ -13,6 +13,9 @@ struct Status {
     uint32_t state = 0;
     uint32_t backend = 0;
     uint32_t fast_mode = 0;
+    uint32_t active_preset = 0;
+    bool patch_applied = false;
+    bool headfa_active = false;
     uint32_t frames = 0;
     float gpu_ms_last = 0.0f;
     float gpu_ms_average = 0.0f;
@@ -27,6 +30,7 @@ struct Status {
     std::string message;
     std::string backend_message;
     std::string sampler_fallback_reason;
+    std::string preset_note;
 };
 
 void report(const Status& s);

@@ -11,7 +11,8 @@ struct Config {
     bool enabled = true;
     std::string backend = "auto";                  // auto, d3d12, vulkan
     std::string coexist_split = "auto";            // auto, off
-    int mode = 1;                                  // OnrRrSetFastMode: 0 legacy, 1 new, 2 experimental
+    int mode = 1;                                  // 0 legacy, 1 standard (old fast/2 migrates to standard + performance)
+    int preset = 2;                                // OnrRrPreset: 0 full, 1 quality, 2 balanced (default), 3 performance, 4 ultra_performance
     std::string vk_input_layout = "shader_read";   // shader_read, general
     std::optional<bool> hardware_depth = std::nullopt; // nullopt = auto, true = HW, false = linear
 
@@ -35,6 +36,8 @@ struct Config {
 };
 
 int network_mode_level(const std::string& value);
+int performance_preset_level(const std::string& value);
+const char* performance_preset_key(int level);
 
 // Ensure openrr-amd.ini exists in folder (writes default template if missing).
 void restore_ini(const std::string& folder);

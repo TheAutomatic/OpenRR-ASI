@@ -365,16 +365,34 @@ void main() {
     MB idb; for (int i_ = 0; i_ < idb.length(); ++i_) idb[i_] = 8u * hh + uint(i_) == (ln & 15u) ? 1.0hf : 0.0hf;
 #endif
 #endif
-#ifdef LT_FAR1
+#if defined(LT_FAR1) || defined(LT_FIXED_ATTN_HEAD)
     { const uint hd = 0u;
+#if (defined(LT_FIXED_ATTN) && LT_FIXED_ATTN == 2) || (defined(LT_FIXED_ATTN_HEAD) && LT_FIXED_ATTN_HEAD == 0)
+#define W1_HD_FA2 1
+#else
+#define W1_HD_FA2 0
+#endif
 #include "onr_w1_head.glsl"
+#undef W1_HD_FA2
     }
     { const uint hd = 1u;
+#if (defined(LT_FIXED_ATTN) && LT_FIXED_ATTN == 2) || (defined(LT_FIXED_ATTN_HEAD) && LT_FIXED_ATTN_HEAD == 1)
+#define W1_HD_FA2 1
+#else
+#define W1_HD_FA2 0
+#endif
 #include "onr_w1_head.glsl"
+#undef W1_HD_FA2
     }
 #else
     for (uint hd = 0u; hd < LT_HEADS; ++hd) {
+#if defined(LT_FIXED_ATTN) && LT_FIXED_ATTN == 2
+#define W1_HD_FA2 1
+#else
+#define W1_HD_FA2 0
+#endif
 #include "onr_w1_head.glsl"
+#undef W1_HD_FA2
     }
 #endif
     // x1 = fma(O out^T + b, ls1, x)

@@ -18,10 +18,10 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
     static const std::unordered_set<std::string> kNativeOnly = {
         "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt",
         "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx", "enc0_attr_f_w_lt", "enc0_attr_f_w_lx",
-        "post_dlt_f_lt", "post_dlt_f_lx", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
+        "post_dlt_f_lt", "post_dlt_f_lx", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "dec_head_32_64_f_hfa_lt", "enc0_stage_32_64_f_lt",
         "enc0_stage_32_64_f_lx", "enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_k32_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx", "dec_up_32_64_64_f_lt",
-        "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt", "enc_stage_64_64_96_f_lx",
-        "dec_up_64_64_96_f_lt", "dec_up_64_64_96_f_lx", "dec_dfn_64_64_f_lt", "dec_dfn_64_64_f_lx",
+        "dec_up_32_64_64_f_lx", "dec_up_32_64_64_f_hfa_lt", "enc_stage_64_64_96_f_lt", "enc_stage_64_64_96_f_lx",
+        "dec_up_64_64_96_f_lt", "dec_up_64_64_96_f_lx", "dec_up_64_64_96_f_hfa_lt", "dec_dfn_64_64_f_lt", "dec_dfn_64_64_f_lx", "dec_dfn_64_64_f_hfa_lt",
         "enc_stage_96_128_128_f_lt", "enc_stage_96_128_128_f_lx", "enc_stage_96_128_128_fl_lt",
         "dec_up_96_128_128_f_lt", "dec_up_96_128_128_f_lx", "dec_up_96_128_128_fl_lt",
         "dec_dfn_96_128_f_lt", "dec_dfn_96_128_f_lx", "dec_dfn_96_128_fl_lt", "enc_stage_128_128_160_f_lt",

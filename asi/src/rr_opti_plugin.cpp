@@ -8,6 +8,7 @@
 #include "rr_pe_config.hpp"
 #include "rr_pe_control.hpp"
 #include "rr_pe_log.hpp"
+#include "opennr_rr/weights.hpp"
 #include "opennr_rr_api.h"
 
 #include <windows.h>
@@ -346,6 +347,90 @@ struct TabState {
     std::vector<std::pair<std::string, std::string>> cached_langs;
     ULONGLONG langs_checked_ms = 0;
 
+    struct PresetAvailability {
+        bool balanced_ok = true;
+        bool performance_ok = true;
+        std::string reason;
+        std::string probed_dlssd;
+        ULONGLONG checked_ms = 0;
+    } preset_probe;
+
+    void refresh_preset_availability(const openrr::control::Shared& st) {
+        const ULONGLONG now = GetTickCount64();
+        const std::string cur_dlssd = st.weights_source;
+        if (preset_probe.checked_ms != 0 && (now - preset_probe.checked_ms) < 2000 &&
+            preset_probe.probed_dlssd == cur_dlssd) {
+            return;
+        }
+        preset_probe.checked_ms = now;
+        preset_probe.probed_dlssd = cur_dlssd;
+        preset_probe.balanced_ok = true;
+        preset_probe.performance_ok = true;
+        preset_probe.reason.clear();
+
+        // Runtime already confirmed HeadFA kernels are unavailable on this GPU (e.g., RDNA3 / shaders-gfx11).
+        if (st.rr_active && st.preset_note[0] &&
+            (std::strstr(st.preset_note, "HeadFA kernels unavailable") ||
+             std::strstr(st.preset_note, "HeadFA build failed"))) {
+            preset_probe.balanced_ok = false;
+            preset_probe.performance_ok = false;
+            preset_probe.reason = st.preset_note;
+            return;
+        }
+
+        const std::filesystem::path base = openrr::u8::path(module_dir());
+        std::filesystem::path data_dir = openrr::pe::installed_data_dir(base, L"patches");
+        if (data_dir.empty()) data_dir = openrr::pe::installed_data_dir(base, L"shaders");
+        if (data_dir.empty()) data_dir = base / L"openrr-amd";
+
+        const std::filesystem::path shader_dir = data_dir / L"shaders";
+        const bool hfa_spvs =
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_up_32_64_64_f_hfa_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_head_32_64_f_hfa_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_up_64_64_96_f_hfa_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_dfn_64_64_f_hfa_lt.spv"));
+        if (!hfa_spvs) {
+            preset_probe.balanced_ok = false;
+            preset_probe.performance_ok = false;
+            preset_probe.reason = "4-Dec HeadFA shaders missing in openrr-amd\\shaders";
+            return;
+        }
+
+        std::string dll_base_sha, dll_pe_ver, dll_err;
+        bool dll_checked = false;
+        bool dll_supported = true;
+        if (!cur_dlssd.empty()) {
+            dll_checked = true;
+            dll_supported = onr::probe_dll_base_fingerprint(
+                openrr::u8::path(cur_dlssd).wstring(), dll_base_sha, dll_pe_ver, dll_err);
+        }
+
+        const auto check_patch = [&](const wchar_t* fname, std::string& out_why) -> bool {
+            const auto probe = onr::probe_onrwdiff_header((data_dir / L"patches" / fname).wstring());
+            if (!probe.valid) {
+                out_why = probe.error;
+                return false;
+            }
+            if (dll_checked) {
+                if (!dll_supported) {
+                    out_why = dll_err.empty() ? "unsupported nvngx_dlssd.dll" : dll_err;
+                    return false;
+                }
+                if (dll_base_sha != probe.base_payload_sha256) {
+                    out_why = "nvngx_dlssd.dll base version mismatch";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::string why_bal, why_perf;
+        preset_probe.balanced_ok = check_patch(L"p3_1.onrwdiff", why_bal);
+        preset_probe.performance_ok = check_patch(L"q4a_v2.onrwdiff", why_perf);
+        if (!preset_probe.balanced_ok) preset_probe.reason = why_bal;
+        else if (!preset_probe.performance_ok) preset_probe.reason = why_perf;
+    }
+
     void refresh_langs() {
         const ULONGLONG now = GetTickCount64();
         if (!cached_langs.empty() && langs_checked_ms != 0 && (now - langs_checked_ms) < 1500) return;
@@ -477,26 +562,87 @@ struct TabState {
             ini.set("OpenRR", "Backend", be_idx == 1 ? "d3d12" : be_idx == 2 ? "vulkan" : "auto");
         }
 
-        int32_t mode_idx = openrr::pe::network_mode_level(ini.get("OpenRR", "Mode", "new"));
-        const char* mode_values[] = {"legacy", "new", "fast"};
+        const std::string raw_mode = ini.get("OpenRR", "Mode", "standard");
+        int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 legacy, 1 standard
+        const char* mode_values[] = {"legacy", "standard"};
         const char* mode_items[] = {
-            tr("Legacy"),
-            tr("New (recommended)"),
-            tr("Fast (experimental)"),
+            tr("Legacy (Not Recommended)"),
+            tr("Standard"),
         };
-        if (g_api->Combo(tr_id(tr("Network Mode"), "##rr_mode"), &mode_idx, mode_items, 3, nullptr)) {
-            ini.set("OpenRR", "Mode", mode_values[std::clamp(mode_idx, int32_t(0), int32_t(2))]);
+        bool trigger_reinit = false;
+        if (g_api->Combo(tr_id(tr("Network Mode"), "##rr_mode"), &mode_idx, mode_items, 2, nullptr)) {
+            const int32_t clamped = std::clamp(mode_idx, int32_t(0), int32_t(1));
+            ini.set("OpenRR", "Mode", mode_values[clamped]);
+            trigger_reinit = true;
         }
-        if (st.rr_active) {
-            const char* active_modes[] = {
-                tr("Legacy"),
-                tr("New"),
-                tr("Building fast kernels"),
-                tr("Fast kernels unavailable"),
-                tr("Fast (experimental)"),
+        g_api->ItemTooltip(tr("Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."));
+
+        if (mode_idx == 0) {
+            int32_t na_idx = 0;
+            const char* na_items[] = {tr("N/A (Legacy mode)")};
+            const bool na_disabled[] = {true};
+            (void)g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &na_idx, na_items, 1, na_disabled);
+            g_api->ItemTooltip(tr("Performance presets are only available in Standard mode."));
+        } else {
+            refresh_preset_availability(st);
+            const std::string raw_preset = ini.get("OpenRR", "Preset", "");
+            int32_t preset_idx = raw_preset.empty()
+                                     ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : 2)
+                                     : openrr::pe::performance_preset_level(raw_preset);
+            const char* preset_items[] = {
+                tr("Full"),
+                tr("Quality"),
+                tr("Balanced (Default)"),
+                tr("Performance"),
+                tr("Ultra Performance (Exp)"),
             };
-            if (st.fast_mode < (sizeof(active_modes) / sizeof(active_modes[0]))) {
-                g_api->TextDisabled(fmt(tr("Runtime: %s"), active_modes[st.fast_mode]).c_str());
+            const bool preset_disabled[] = {
+                false,
+                false,
+                !preset_probe.balanced_ok,
+                !preset_probe.performance_ok,
+                false,
+            };
+            if (g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &preset_idx, preset_items, 5, preset_disabled)) {
+                const int32_t clamped = std::clamp(preset_idx, int32_t(0), int32_t(4));
+                ini.set("OpenRR", "Preset", openrr::pe::performance_preset_key(clamped));
+                trigger_reinit = true;
+            }
+            g_api->ItemTooltip(tr("Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."));
+            if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
+                g_api->TextDisabled(fmt(tr("Some distilled presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
+            }
+        }
+
+        if (trigger_reinit && st.rr_active && OPTI_API_HAS(g_api, ReInitUpscalers)) {
+            ini.save();
+            if (g_api->ReInitUpscalers(g_plugin)) {
+                reinit_requested_notice = true;
+                reinit_notice_until = GetTickCount64() + 3000;
+            }
+        }
+
+        if (st.rr_active) {
+            const char* active_presets[] = {
+                tr("Full"),
+                tr("Quality"),
+                tr("Balanced"),
+                tr("Performance"),
+                tr("Ultra Performance"),
+            };
+            if (st.fast_mode == 0) {
+                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Legacy")).c_str());
+            } else if (st.fast_mode == 2) {
+                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Building fast kernels")).c_str());
+            } else if (st.fast_mode == 3) {
+                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fast kernels unavailable")).c_str());
+            } else {
+                const uint32_t ap = st.active_preset < 5 ? st.active_preset : 0;
+                if (st.preset_note[0]) {
+                    g_api->TextDisabled(fmt(tr("Runtime: Standard - %s (%s)"), active_presets[ap], st.preset_note).c_str());
+                } else {
+                    g_api->TextDisabled(fmt(tr("Runtime: Standard - %s"), active_presets[ap]).c_str());
+                }
             }
         }
 

@@ -95,17 +95,53 @@ msgstr "D3D12 백엔드"
 msgid "Legacy"
 msgstr "레거시"
 
-msgid "New (recommended)"
-msgstr "표준 (권장)"
+msgid "Legacy (Not Recommended)"
+msgstr "레거시 (비권장)"
 
-msgid "Fast (experimental)"
-msgstr "고속 (실험적)"
+msgid "Standard"
+msgstr "표준"
 
 msgid "Network Mode"
 msgstr "네트워크 모드"
 
-msgid "New"
-msgstr "표준"
+msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
+msgstr "표준 모드는 최적화된 파이프라인을 실행하며 아래 성능 프리셋을 활성화합니다. 레거시 모드는 원본 FP16 참조 커널을 실행합니다(느림, 프리셋 비활성화)."
+
+msgid "Performance Preset"
+msgstr "성능 프리셋"
+
+msgid "N/A (Legacy mode)"
+msgstr "사용 불가 (레거시 모드)"
+
+msgid "Performance presets are only available in Standard mode."
+msgstr "성능 프리셋은 표준 모드에서만 사용할 수 있습니다."
+
+msgid "Full"
+msgstr "전체 (Full)"
+
+msgid "Quality"
+msgstr "품질 (Quality)"
+
+msgid "Balanced (Default)"
+msgstr "균형 (기본값)"
+
+msgid "Balanced"
+msgstr "균형"
+
+msgid "Performance"
+msgstr "성능 (Performance)"
+
+msgid "Ultra Performance (Exp)"
+msgstr "초고성능 (실험적)"
+
+msgid "Ultra Performance"
+msgstr "초고성능"
+
+msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."
+msgstr "전체: 원본 DLL 가중치, 최고 화질. 품질: 증류 L4+L5. 균형(기본값): 증류 4-Dec HeadFA + L4+L5(+0 MB VRAM). 성능: 증류 4-Dec HeadFA + L3-L5(+22 MB). 초고성능(실험적): L2-L5(+100 MB, 실험적)."
+
+msgid "Some distilled presets unavailable: %s"
+msgstr "일부 증류 프리셋을 사용할 수 없음: %s"
 
 msgid "Building fast kernels"
 msgstr "고속 커널 빌드 중"
@@ -115,6 +151,12 @@ msgstr "고속 커널 사용 불가"
 
 msgid "Runtime: %s"
 msgstr "런타임: %s"
+
+msgid "Runtime: Standard - %s"
+msgstr "런타임: 표준 - %s"
+
+msgid "Runtime: Standard - %s (%s)"
+msgstr "런타임: 표준 - %s (%s)"
 
 msgid "Auto (disable split when dlssnr-amd is present)"
 msgstr "자동 (dlssnr-amd 감지 시 분할 비활성화)"

@@ -2286,6 +2286,16 @@ void update_status_from_context(const RrContext& ctx) {
     st.state = info.state;
     st.backend = info.backend;
     st.fast_mode = uint32_t(OnrRrGetFastMode(ctx.runtime_ctx));
+    {
+        uint32_t ap = 0, pa = 0, ha = 0;
+        char pnote[128]{};
+        if (OnrRrGetActivePreset(ctx.runtime_ctx, &ap, &pa, &ha, pnote, sizeof(pnote)) == ONR_RR_OK) {
+            st.active_preset = ap;
+            st.patch_applied = (pa != 0);
+            st.headfa_active = (ha != 0);
+            st.preset_note = pnote;
+        }
+    }
     st.frames = info.frames;
     st.gpu_ms_last = info.gpu_ms_last;
     st.gpu_ms_average = info.gpu_ms_average;
@@ -2547,6 +2557,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ci.log_path = log_path.c_str();
     ci.backend = vkd3d_session ? uint32_t(ONR_RR_BACKEND_CHOICE_AUTO) : backend_choice;
     ci.vk_device = vkd3d_session ? &vkd_info : nullptr;
+    ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
 
     openrr::pe::vulkan_entry_points();
     {
@@ -3199,6 +3210,8 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     vkd.queue_family = di.queue_family;
     vkd.queue_index = di.queue_index;
 
+    const openrr::pe::Config cfg = openrr::pe::current_config();
+
     OnrRrCreateInfo ci{};
     ci.size = sizeof(ci);
     ci.mode = ONR_RR_MODE_FAST;
@@ -3210,16 +3223,16 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ci.data_dir = data_dir.c_str();
     ci.log_path = log_path.c_str();
     ci.vk_device = &vkd;
+    ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
 
     openrr::pe::vulkan_entry_points();
     {
-        const openrr::pe::Config cfg_pre = openrr::pe::current_config();
         onr::CaptureConfig cap_cfg{};
-        cap_cfg.enabled = cfg_pre.capture_enabled;
-        cap_cfg.dir = cfg_pre.capture_dir;
-        cap_cfg.frames = cfg_pre.capture_frames;
-        cap_cfg.ref_mode = cfg_pre.capture_ref;
-        cap_cfg.hotkey = cfg_pre.capture_hotkey;
+        cap_cfg.enabled = cfg.capture_enabled;
+        cap_cfg.dir = cfg.capture_dir;
+        cap_cfg.frames = cfg.capture_frames;
+        cap_cfg.ref_mode = cfg.capture_ref;
+        cap_cfg.hotkey = cfg.capture_hotkey;
         onr::set_capture_log_cb([](const char* msg) {
             if (!msg || !*msg) return;
             std::string s(msg);
@@ -3269,7 +3282,6 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         }
     } cleanup{ctx.get()};
 
-    const openrr::pe::Config cfg = openrr::pe::current_config();
     ctx->mode_applied = cfg.mode;
     OnrRrSetFastMode(ctx->runtime_ctx, cfg.mode);
 

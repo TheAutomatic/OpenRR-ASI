@@ -207,6 +207,14 @@ public:
     void set_deep(int mode, int level, int period, int guard) { deep_mode_ = mode, deep_level_ = level, deep_period_ = period, deep_guard_ = guard; }
     // LT_ENGINE_DEEP belongs to the experimental level: off until the runtime asks (ONR_RR_DEEP turns it on by itself)
     void set_deep_on(bool on) { deep_on_ = on; }
+    void set_headfa_4dec(bool on) { headfa_4dec_ = on; }
+    int deep_mode() const { return deep_mode_; }
+    int deep_level() const { return deep_level_; }
+    int deep_period() const { return deep_period_; }
+    int deep_guard() const { return deep_guard_; }
+    bool deep_on() const { return deep_on_; }
+    bool deep_pair() const { return deep_pair_; }
+    bool headfa_4dec() const { return headfa_4dec_; }
 
 private:
     friend struct EngineTestAccess;
@@ -266,7 +274,9 @@ private:
     bool deep_on_ = false;
     int deep_part_ = 0;
     bool deep_pair_ = true;          // mode 2: the deep kernels launched beside the decoder levels above (off: one after the other)
+    bool headfa_4dec_ = false;       // 4-Dec per-head Fixed Attention (_f_hfa_lt) on dec0.0/1.0/0.1/1.1
     Buffer deep_t_[2], deep_d_[2];   // the deep levels' last tensor and DFN image (set_deep), made on the first frame that needs them
+    Level p_enc_[6]{}, p_dec0_[5]{}, p_dec1_[5]{}; // Mode 5 Half-Band persistent buffers (lazily allocated on demand)
     uint64_t deep_wrote_ = ~0ull;    // frame_ of the last frame that wrote them
     uint64_t deep_wb_[2] = {~0ull, ~0ull};   // mode 3: per buffer
     uint64_t deep_since_ = 0;        // fast mode frames since the last reset

@@ -137,12 +137,24 @@ static int test_key_parsing() {
         const openrr::pe::Config cfg_after = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
         ini2.set("OpenRR", "Mode", "Fast");
         ini2.save();
-        const auto experimental = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
+        const auto migrated_fast = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
+        ini2.set("OpenRR", "Mode", "standard");
+        ini2.set("OpenRR", "Preset", "ultra_performance");
+        ini2.save();
+        const auto ultra_cfg = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
         std::error_code ec;
         std::filesystem::remove(tmp_ini, ec);
-        if (experimental.mode != 2 || openrr::pe::network_mode_level("2") != 2 ||
-            openrr::pe::network_mode_level("new") != 1) {
-            std::fprintf(stderr, "FAIL: OpenRR experimental mode was not preserved by the INI parser\n");
+        if (migrated_fast.mode != 1 || migrated_fast.preset != 3 ||
+            openrr::pe::network_mode_level("2") != 1 ||
+            openrr::pe::network_mode_level("standard") != 1 ||
+            openrr::pe::network_mode_level("new") != 1 ||
+            ultra_cfg.mode != 1 || ultra_cfg.preset != 4 ||
+            openrr::pe::performance_preset_level("full") != 0 ||
+            openrr::pe::performance_preset_level("quality") != 1 ||
+            openrr::pe::performance_preset_level("balanced") != 2 ||
+            openrr::pe::performance_preset_level("performance") != 3 ||
+            openrr::pe::performance_preset_level("ultra_performance") != 4) {
+            std::fprintf(stderr, "FAIL: OpenRR mode/preset migration or parsing failed\n");
             return 1;
         }
         if (std::string(prof_buf) != "false" || en_before != "false" || en_after != "false" || mode_after != "legacy" ||

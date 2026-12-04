@@ -21,12 +21,13 @@ FORBIDDEN_ENV_STRINGS = (
     b"ONR_TEST_SPOOF_LOADER",
     b"ONR_TEST_SIMULATE_RADV",
 )
-FORBIDDEN_SUFFIXES = {".log", ".pdb", ".debug", ".tmp", ".bak", ".pyc"}
+FORBIDDEN_SUFFIXES = {".log", ".pdb", ".debug", ".tmp", ".bak", ".pyc", ".onrw"}
 ACO_TARGETS = ("gfx1201", "gfx1200")
 LANG_FILES = ("English.txt", "zh-CN.txt", "ja.txt", "ko.txt")
 FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
 ROOT_FILES = ("openrr-amd.ini",)
 DATA_DOC_FILES = ("OpenRR_LICENSE.txt", "OpenRR_NOTICE.txt", "OpenRR_THIRD_PARTY.md")
+PATCH_FILES = ("q3c.onrwdiff", "p3_1.onrwdiff", "q4a_v2.onrwdiff", "q6b.onrwdiff")
 
 _FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 _ZIP_CD_STRUCT = struct.Struct("<4s4B4HL2L5H2L")
@@ -169,8 +170,9 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
     gfx11_spvs = sorted(gfx11_dir.glob("*.spv"))
     if len(spvs) < 94:
         raise RuntimeError(f"Expected >= 94 shaders in {shaders_dir}, found {len(spvs)}")
-    if {p.name for p in spvs} != {p.name for p in gfx11_spvs}:
-        raise RuntimeError("Shader filename set mismatch between shaders/ and shaders-gfx11/")
+    non_hfa_spv_names = {p.name for p in spvs if "_hfa_" not in p.name}
+    if non_hfa_spv_names != {p.name for p in gfx11_spvs}:
+        raise RuntimeError("Shader filename set mismatch between shaders/ (non-HFA) and shaders-gfx11/")
     for p in spvs:
         expected.add(p.relative_to(stage).as_posix())
     for p in gfx11_spvs:
@@ -274,6 +276,15 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         if ff.stat().st_size == 0:
             raise RuntimeError(f"Empty font asset: {ff}")
         expected.add(ff.relative_to(stage).as_posix())
+
+    patches_dir = _require_exact_child(data_dir, "patches", expect_dir=True, dir_cache=dir_cache)
+    for pname in PATCH_FILES:
+        pf = _require_exact_child(patches_dir, pname, expect_dir=False, dir_cache=dir_cache)
+        pbytes = pf.read_bytes()
+        if len(pbytes) < 256 or pbytes[:12] != b"ONRWDIFF1\x00\x00\x00":
+            raise RuntimeError(f"Invalid ONRWDIFF1 patch asset: {pf}")
+        prefetched[pf] = pbytes
+        expected.add(pf.relative_to(stage).as_posix())
 
     actual_set = set(actual_rel.keys())
     if actual_set != expected:
