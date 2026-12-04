@@ -1994,6 +1994,12 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     }
     HostDevice h{static_cast<VkInstance>(v.instance), static_cast<VkPhysicalDevice>(v.physical_device), static_cast<VkDevice>(v.device),
                  v.queue_family, v.queue_index};
+    if (v.size >= offsetof(OnrRrVkDevice, queue_unlock) + sizeof(v.queue_unlock) && v.queue_lock && v.queue_unlock) {
+        h.queue_lock = [lock = v.queue_lock, user = v.queue_user] {
+            if (lock(user) != ONR_RR_OK) throw std::runtime_error("could not lock the host Vulkan queue");
+        };
+        h.queue_unlock = [unlock = v.queue_unlock, user = v.queue_user] { unlock(user); };
+    }
     std::string err;
     if (!c->dev.adopt(h, err)) throw std::runtime_error("Vulkan host device: " + err);
     c->vk_host = true;
@@ -2085,7 +2091,7 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
 int32_t Create(const OnrRrCreateInfo* in, void** out) {
     const OnrRrVkDevice* vkd = in && in->size >= ONR_RR_CREATE_INFO_SIZE_V3 ? in->vk_device : nullptr;
     if (!in || !out || in->size < ONR_RR_CREATE_INFO_SIZE_V1 || (!in->d3d12_device && !vkd) || !in->output_width || !in->output_height ||
-        (vkd && (vkd->size < sizeof(OnrRrVkDevice) || !vkd->device || !vkd->physical_device)))
+        (vkd && (vkd->size < ONR_RR_VK_DEVICE_SIZE_V1 || !vkd->device || !vkd->physical_device)))
         return fail(ONR_RR_INVALID_ARGUMENT, "Create: missing arguments");
     auto* c = new Ctx;
     try {

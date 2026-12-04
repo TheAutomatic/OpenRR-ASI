@@ -2532,6 +2532,17 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         }
         vkd_info = {sizeof(vkd_info), sess->api_version, sess->instance, sess->physical, sess->device,
                     sess->queue_family, sess->queue_index};
+        if (sess->own_queue) {
+            vkd_info.queue_user = sess.get();
+            vkd_info.queue_lock = [](void* user) -> int32_t {
+                auto& session = *static_cast<openrr::pe::vkd3d::InteropSession*>(user);
+                return SUCCEEDED(session.interop->LockCommandQueue(session.own_queue)) ? ONR_RR_OK : ONR_RR_FAILED;
+            };
+            vkd_info.queue_unlock = [](void* user) {
+                auto& session = *static_cast<openrr::pe::vkd3d::InteropSession*>(user);
+                session.interop->UnlockCommandQueue(session.own_queue);
+            };
+        }
         vkd3d_session = std::move(sess);
     }
 

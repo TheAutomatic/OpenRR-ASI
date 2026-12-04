@@ -1007,15 +1007,17 @@ void Device::ensure_own_cmd_idle() {
 void Device::submit_own() {
     ensure_own_cmd_idle();
     std::lock_guard l(g_queue_m);
-    struct UnlockScope {
-        const std::function<void()>& u;
-        ~UnlockScope() { if (u) u(); }
-    } unlock{host_queue_unlock_};
-    if (host_queue_lock_) host_queue_lock_();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
-    check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    {
+        if (host_queue_lock_) host_queue_lock_();
+        struct UnlockScope {
+            const std::function<void()>& u;
+            ~UnlockScope() { if (u) u(); }
+        } unlock{host_queue_unlock_};
+        check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    }
     own_fence_pending_ = true;
     const VkResult r = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, 10ull * 1000 * 1000 * 1000);
     if (r == VK_SUCCESS) {
