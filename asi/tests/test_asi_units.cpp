@@ -24,10 +24,12 @@
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
 #include "opennr_rr/vk.hpp"
+#include "opennr_rr/weights.hpp"
 #include "rr_pal_binary.hpp"
 #include "vk_host.hpp"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <algorithm>
@@ -8194,6 +8196,95 @@ static int test_capture_stale_history_suppression() {
     return 0;
 }
 
+static int test_onrw_tensor_validation() {
+    constexpr size_t header = 144, meta = 16 * 24, entry = 64;
+    constexpr uint32_t tensor_count = 16 * 15 + 3;
+    constexpr uint32_t widths[] = {32, 64, 96, 128, 160, 160};
+    constexpr uint32_t attention[] = {64, 64, 128, 128, 256, 256};
+    std::vector<uint8_t> raw(header + meta + tensor_count * entry, 0);
+    auto put = [&](size_t off, auto value) { std::memcpy(raw.data() + off, &value, sizeof value); };
+    std::memcpy(raw.data(), "ONRW01", 6);
+    put(8, uint32_t(1));
+    put(16, tensor_count);
+    put(20, uint32_t(meta));
+    size_t dir = header + meta;
+    auto tensor = [&](const std::string& name, uint32_t count) {
+        std::memcpy(raw.data() + dir, name.data(), name.size());
+        put(dir + 36, count);
+        put(dir + 40, uint64_t(raw.size() - header));
+        put(dir + 48, uint64_t(count) * 2);
+        raw.resize(raw.size() + count * 2);
+        dir += entry;
+    };
+    for (uint32_t stage = 0; stage < 16; ++stage) {
+        const bool enc = stage < 6, up = stage >= 6 && stage < 11;
+        const uint32_t level = enc ? stage : (stage - 6) % 5;
+        const uint32_t c = widths[level], x = attention[level];
+        const uint32_t co = enc && level >= 1 && level <= 4 ? widths[level + 1] : 0;
+        const uint32_t cp = up ? widths[level + 1] : 0;
+        const uint32_t dfn = enc || (!up && level > 0) ? 16 : 0;
+        const size_t m = header + stage * 24;
+        put(m, c); put(m + 4, x); put(m + 8, co); put(m + 12, cp);
+        const std::string prefix = (enc ? "enc." : up ? "dec0." : "dec1.") + std::to_string(level);
+        tensor(prefix + ".b.in_a", c * x);
+        tensor(prefix + ".b.in_b", c * x);
+        tensor(prefix + ".b.out", c * x);
+        tensor(prefix + ".b.out_b", c);
+        tensor(prefix + ".b.fc1", 4 * c * c);
+        tensor(prefix + ".b.fc1_b", 4 * c);
+        tensor(prefix + ".b.fc2", 4 * c * c);
+        tensor(prefix + ".b.fc2_b", c);
+        tensor(prefix + ".b.bias", (x / 32) * 4096);
+        tensor(prefix + ".dfn_w", dfn * c);
+        tensor(prefix + ".dfn_b", dfn);
+        tensor(prefix + ".mrg_w", co ? co * 4 * c + (level == 1 ? 8192 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".mrg_b", co ? co + (level == 1 ? 64 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".up_w", 4 * c * cp);
+        tensor(prefix + ".up_b", cp ? 4 * c : 0);
+    }
+    const size_t embed_dir = dir;
+    tensor("embed_w", 6144);
+    tensor("embed_b", 96);
+    tensor("lut", 2048);
+    put(120, uint64_t(raw.size() - header));
+
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("openrr-weights-" + std::to_string(GetCurrentProcessId()) + ".onrw");
+    auto check = [&](size_t size, const char* expected_error) {
+        if (size && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data() + header,
+                               ULONG(size - header), raw.data() + 88, 32) != 0) return false;
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(raw.data()), size);
+        file.close();
+        onr::Weights weights;
+        std::string err;
+        const bool loaded = file && onr::build_weights_onrw(path.wstring(), weights, err);
+        fs::remove(path);
+        if (expected_error ? !loaded && err.find(expected_error) != std::string::npos
+                           : loaded && weights.embed_w.size() == 6144) return true;
+        std::fprintf(stderr, "FAIL: ONRW01 expected %s, got %s\n", expected_error ? expected_error : "valid weights",
+                     loaded ? "accepted weights" : err.c_str());
+        return false;
+    };
+    if (!check(raw.size(), nullptr) || !check(0, "ONRW01 buffer truncated")) return 1;
+    put(header + 4, uint32_t(96));
+    if (!check(raw.size(), "invalid ONRW01 stage dimensions")) return 1;
+    put(header + 4, uint32_t(64));
+    put(embed_dir + 40, uint64_t(raw.size() - header));
+    if (!check(raw.size(), "corrupt ONRW01 tensor bounds")) return 1;
+    put(embed_dir + 40, uint64_t(raw.size() - header - 2 * (6144 + 96 + 2048)));
+    put(header + meta + 36, uint32_t(32 * 64 - 1));
+    put(header + meta + 48, uint64_t(2 * (32 * 64 - 1)));
+    if (!check(raw.size(), "invalid ONRW01 tensor size: enc.0.b.in_a")) return 1;
+    put(header + meta + 36, uint32_t(32 * 64));
+    put(header + meta + 48, uint64_t(2 * 32 * 64));
+    put(embed_dir + 36, uint32_t(6143));
+    put(embed_dir + 48, uint64_t(6143 * 2));
+    if (!check(raw.size(), "invalid ONRW01 tensor size: embed_w")) return 1;
+    std::printf("[PASS] ONRW01 loads valid weights and rejects empty files, bad bounds, and wrong dimensions or tensor sizes\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -8215,6 +8306,7 @@ int main() {
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
     if (test_language_loader() != 0) return 1;
+    if (test_onrw_tensor_validation() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;
     if (test_split_hardening_and_eligibility() != 0) return 1;
