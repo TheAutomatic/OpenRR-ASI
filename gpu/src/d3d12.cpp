@@ -314,7 +314,7 @@ struct AllocTrack {
 };
 std::mutex g_alloc_track_m;
 std::atomic<uint64_t> g_d3d_next_epoch{1};
-std::atomic<int> g_live_d3d_devices{0};
+int g_live_d3d_devices = 0;
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12CommandAllocator*> g_list_to_alloc;
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12GraphicsCommandList*> g_list_alias;
 std::unordered_set<ID3D12GraphicsCommandList*> g_list_native_registered;
@@ -413,7 +413,11 @@ void d3d12_note_allocator_reset(ID3D12CommandAllocator* alloc) {
 void d3d12_note_allocator_released(ID3D12CommandAllocator* alloc) {
     if (!alloc) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
-    g_alloc_epoch[alloc] = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
+    auto track = g_alloc_epoch.find(alloc);
+    if (track != g_alloc_epoch.end()) {
+        if (g_live_d3d_devices == 0) g_alloc_epoch.erase(track);
+        else track->second = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
+    }
     for (auto it = g_list_to_alloc.begin(); it != g_list_to_alloc.end();) {
         if (it->second == alloc) it = g_list_to_alloc.erase(it);
         else ++it;
@@ -432,13 +436,9 @@ D3dDevice::~D3dDevice() {
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     if (dev_) {
         release(dev_);
-        if (--g_live_d3d_devices <= 0) {
-            std::lock_guard<std::mutex> lock(g_alloc_track_m);
-            g_list_to_alloc.clear();
-            g_list_alias.clear();
-            g_list_native_registered.clear();
-            g_alloc_epoch.clear();
-        }
+        std::lock_guard<std::mutex> lock(g_alloc_track_m);
+        if (--g_live_d3d_devices == 0)
+            std::erase_if(g_alloc_epoch, [](const auto& entry) { return entry.second.released; });
     }
 }
 
@@ -448,7 +448,10 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         aco_strict_ = true;
         dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
         if (!dev_) throw std::runtime_error("D3dDevice::init: null ID3D12Device");
-        ++g_live_d3d_devices;
+        {
+            std::lock_guard<std::mutex> lock(g_alloc_track_m);
+            ++g_live_d3d_devices;
+        }
         compiler_ = compiler;
         HMODULE umd = GetModuleHandleA("amdxc64.dll");
         auto create = umd ? reinterpret_cast<HRESULT(__cdecl*)(IUnknown*, REFIID, void**)>(GetProcAddress(umd, "AmdExtD3DCreateInterface")) : nullptr;
