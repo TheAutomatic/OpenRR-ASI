@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -287,11 +288,8 @@ bool icontains(const std::string& hay, const std::string& needle) {
 }
 
 #ifdef _WIN32
-struct CachedAmdIdentity {
-    TrustedVkIdentity id;
-};
 std::mutex g_real_props_m;
-std::unordered_map<uint64_t, CachedAmdIdentity> g_real_props_cache;
+std::unordered_map<uint64_t, std::optional<TrustedVkIdentity>> g_real_props_cache;
 
 // Verified 66-word minimal Vulkan 1.3 compute shader (local_size_x = 1) used only inside direct amdvlk64.dll ICD probe
 // to extract exact LLVM EF_AMDGPU_MACH via VK_AMD_shader_info without trusting loader/layer hooks.
@@ -544,9 +542,10 @@ void collect_amd_icds(std::vector<HMODULE>& icds) {
             DWORD name_len = 2048;
             if (RegEnumValueW(kdrv, idx, name, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             std::filesystem::path jp(name);
-            std::wstring lower = jp.wstring();
+            std::wstring lower = jp.filename().wstring();
             for (auto& ch : lower) ch = wchar_t(std::towlower(ch));
-            if (lower.find(L"amd") != std::wstring::npos || lower.find(L"ati") != std::wstring::npos) {
+            if (jp.extension() == L".json" &&
+                (lower.find(L"amd") != std::wstring::npos || lower.find(L"ati") != std::wstring::npos)) {
                 push_unique_icd_module(icds, extract_icd_library_from_json(jp));
             }
         }
@@ -568,23 +567,21 @@ bool query_amd_icd_by_id(const uint8_t* luid, const uint8_t* uuid,
     if (luid && !bypass_cache) {
         std::lock_guard<std::mutex> lock(g_real_props_m);
         auto it = g_real_props_cache.find(luid_key);
-        if (it != g_real_props_cache.end() && it->second.id.arch != onr::arch::GpuArch::Unknown) {
-            out_id = it->second.id;
-            return true;
+        if (it != g_real_props_cache.end()) {
+            if (it->second) out_id = *it->second;
+            return it->second.has_value();
         }
     }
     std::vector<HMODULE> icds;
     collect_amd_icds(icds);
-    for (HMODULE icd : icds) {
-        if (ask_amd_icd(icd, luid, uuid, out_id)) {
-            if (luid && out_id.verified_icd && out_id.arch != onr::arch::GpuArch::Unknown) {
-                std::lock_guard<std::mutex> lock(g_real_props_m);
-                g_real_props_cache[luid_key] = CachedAmdIdentity{out_id};
-            }
-            return true;
-        }
+    const bool found = std::any_of(icds.begin(), icds.end(), [&](HMODULE icd) {
+        return ask_amd_icd(icd, luid, uuid, out_id);
+    });
+    if (luid && !bypass_cache) {
+        std::lock_guard<std::mutex> lock(g_real_props_m);
+        g_real_props_cache[luid_key] = found ? std::optional{out_id} : std::nullopt;
     }
-    return false;
+    return found;
 }
 #endif
 
