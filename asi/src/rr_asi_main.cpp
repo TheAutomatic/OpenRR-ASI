@@ -4231,6 +4231,11 @@ std::atomic<bool> g_asi_initialized{false};
 
 void initialize_asi_from(void* caller) {
     std::call_once(g_asi_init_once, [caller] {
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                reinterpret_cast<LPCWSTR>(&initialize_asi_from), &self))
+            throw std::runtime_error("could not pin openrr-amd.asi");
+
         HMODULE opti = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(caller), &opti);
