@@ -27,7 +27,7 @@ def main():
     ap.add_argument("--baseline-data-dir", default="build/asi/base_d6f70fb/openrr-amd")
     ap.add_argument("--runtime", default="build/asi/stage/OptiScaler/plugins/openrr-amd.asi")
     ap.add_argument("--data-dir", default="build/asi/stage/openrr-amd")
-    ap.add_argument("--dlssd", default="C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll")
+    ap.add_argument("--dlssd", required=True)
     args = ap.parse_args()
 
     sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()

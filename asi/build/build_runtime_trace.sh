@@ -27,8 +27,8 @@ printf '\n    OnrRrDiagnostic\n' >> "$out/openrr.def"
 
 # Offline OpenRR-vs-RR_Contrast parity evaluator (anchor #2); built when the read-only
 # RR_Contrast checkout is reachable so the fixture synthesis is included verbatim.
-rr_inc=${RR_CONTRAST_INC:-/mnt/c/Users/Kenny/Downloads/OpenRR/build/RR_Contrast/include}
-if [[ -f "$rr_inc/rr_ref_scenes.hpp" ]]; then
+rr_inc=${RR_CONTRAST_INC:-}
+if [[ -n "$rr_inc" && -f "$rr_inc/rr_ref_scenes.hpp" ]]; then
   "$cxx" -std=c++20 -O2 -DNDEBUG -Iruntime/include -I"$rr_inc" runtime/bench/openrr_contrast_eval.cpp \
     -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ -o "$out/openrr_contrast_eval.exe"
   echo "built $out/openrr_contrast_eval.exe"

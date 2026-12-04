@@ -18,14 +18,7 @@ source=${OPENRR_MESA_263_SOURCE:-$work/mesa-26.3.0}
 build=$work/build
 tools=$repo/build/mesa-comparison/mesa-263-drirc-toolchain
 default_ci_tarball=${OPENRR_CI_CACHE_DIR:-$HOME/.cache/openrr-ci}/mesa-26.3.0.tar.xz
-legacy_tarball=/mnt/c/Users/Kenny/Downloads/OpenRR/build/mesa-version-review/mesa-26.3.0.tar.xz
-if [[ -n ${OPENRR_MESA_263_TARBALL:-} ]]; then
-    tarball=$OPENRR_MESA_263_TARBALL
-elif [[ -f $default_ci_tarball || ! -f $legacy_tarball ]]; then
-    tarball=$default_ci_tarball
-else
-    tarball=$legacy_tarball
-fi
+tarball=${OPENRR_MESA_263_TARBALL:-$default_ci_tarball}
 # mesa-26.3.0 release tag commit (gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0)
 pinned_commit=0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4
 [[ -d $source ]] || { echo "missing Mesa 26.3.0 source at $source" >&2; exit 1; }

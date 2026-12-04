@@ -98,6 +98,13 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def test_rejects_unsafe_package_names_before_auditing_stage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("", ".", "..", "../escape", r"..\escape", "/escape", r"C:\escape"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "package name"):
+                    package_release.package_release(root / "missing", root / "dist", name)
+
     def test_valid_stage_produces_deterministic_zip_and_sidecar(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

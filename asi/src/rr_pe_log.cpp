@@ -67,8 +67,7 @@ LogSettings read_settings() {
     char line[512];
     while (std::fgets(line, sizeof line, f)) {
         std::string t = line;
-        const auto comment = t.find_first_of(";#");
-        if (comment != std::string::npos) t = t.substr(0, comment);
+        openrr::u8::strip_ini_comment(t);
         t = trim(t);
         if (t.empty()) continue;
         if (t.front() == '[') { in_log = lower(t) == "[log]"; continue; }

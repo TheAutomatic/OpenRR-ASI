@@ -479,6 +479,8 @@ def package_release(
     *,
     jobs: int | None = None,
 ) -> tuple[Path, Path, str, int, int]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError("package name must start with a letter or digit and contain only letters, digits, dots, underscores or hyphens")
     effective_jobs = _resolve_jobs(jobs)
     entries, prefetched = _validate_stage_with_cache(stage, jobs=effective_jobs)
     uncompressed = sum(len(prefetched[p]) if p in prefetched else p.stat().st_size for _, p in entries)
@@ -501,7 +503,7 @@ def main() -> int:
         ap.error("--jobs must be >= 1")
 
     version = ns.version or _read_version_header(repo_root)
-    name = ns.name or f"OpenRR-v{version}-OptiScaler"
+    name = ns.name if ns.name is not None else f"OpenRR-v{version}-OptiScaler"
     try:
         zip_path, sha_path, zip_sha, count, raw_bytes = package_release(ns.stage, ns.out_dir, name, jobs=ns.jobs)
     except Exception as exc:

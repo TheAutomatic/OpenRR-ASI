@@ -217,7 +217,7 @@ python3 asi/build/build_shaders.py "$glslang" gpu "$stage/openrr-amd/shaders-gfx
 cp asi/openrr-amd.ini "$stage/openrr-amd.ini"
 cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt "$stage/openrr-amd/lang/"
 cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/openrr-amd/lang/fonts/"
-cjk_font="${OPENRR_CJK_FONT_DIR:-/mnt/c/Users/Kenny/Downloads/DLSSNR-AMD-lang-CJK-0.0.9/lang/fonts}/NotoSansCJKsc-Regular.ttf"
+cjk_font="${OPENRR_CJK_FONT_DIR:-asi/lang/fonts}/NotoSansCJKsc-Regular.ttf"
 if [[ -f "asi/lang/fonts/NotoSansCJKsc-Regular.ttf" ]]; then
     cp -- "asi/lang/fonts/NotoSansCJKsc-Regular.ttf" "$stage/openrr-amd/lang/fonts/"
 elif [[ -f "$cjk_font" ]]; then

@@ -151,8 +151,7 @@ std::optional<Config> load_file(const std::string& path) {
         const size_t eol = raw.find('\n', at);
         std::string t = raw.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
         at = eol == std::string::npos ? raw.size() : eol + 1;
-        const auto comment = t.find_first_of(";#");
-        if (comment != std::string::npos) t = t.substr(0, comment);
+        openrr::u8::strip_ini_comment(t);
         t = trim(t);
         if (t.empty()) continue;
         if (t.front() == '[') {

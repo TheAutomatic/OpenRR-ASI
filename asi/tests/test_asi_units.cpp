@@ -173,6 +173,50 @@ static int test_key_parsing() {
     return 0;
 }
 
+static int test_ini_comment_and_edit_failure() {
+    namespace fs = std::filesystem;
+    using Ini = openrr::ini_edit::Ini;
+    const auto path = fs::temp_directory_path() / L"openrr-comments-test.ini";
+    struct Cleanup { fs::path path; ~Cleanup() { DeleteFileW(path.c_str()); } } cleanup{path};
+    DeleteFileW(path.c_str());
+    Ini creator(path);
+    if (creator.refresh() != Ini::Refresh::Missing) {
+        std::fprintf(stderr, "FAIL: missing INI was not distinguished from a failed read\n");
+        return 1;
+    }
+    creator.set("OpenRR", "Language", "ja ; Japanese");
+    creator.set("Debug", "CaptureDir", "D:\\C#\\caps;raw # comment");
+    if (!creator.save(false) || creator.refresh() != Ini::Refresh::Ready) {
+        std::fprintf(stderr, "FAIL: missing INI could not be created or refreshed unchanged\n");
+        return 1;
+    }
+    const auto path_u8 = openrr::u8::text(path);
+    char lang[32]{};
+    openrr::u8::profile("OpenRR", "Language", "", lang, sizeof lang, path_u8);
+    if (std::strcmp(lang, "ja") || creator.get("OpenRR", "Language") != "ja" ||
+        creator.get("Debug", "CaptureDir") != "D:\\C#\\caps;raw" ||
+        openrr::pe::load_config_file(path_u8).capture_dir != "D:\\C#\\caps;raw") {
+        std::fprintf(stderr, "FAIL: INI readers disagreed on whitespace-delimited comments\n");
+        return 1;
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "FAIL: could not lock INI for editor test\n");
+        return 1;
+    }
+    Ini locked(path);
+    const bool failed = locked.refresh() == Ini::Refresh::Failed;
+    locked.set("OpenRR", "Language", "en");
+    const bool saved = locked.save(false);
+    CloseHandle(h);
+    if (!failed || saved || locked.refresh() != Ini::Refresh::Ready || locked.get("OpenRR", "Language") != "ja") {
+        std::fprintf(stderr, "FAIL: INI edit after a failed read modified the existing file\n");
+        return 1;
+    }
+    std::printf("[PASS] INI readers agree on comments and editor cannot save after a failed read\n");
+    return 0;
+}
+
 static int test_config_open_failure() {
     namespace fs = std::filesystem;
     using namespace openrr::pe;
@@ -8388,6 +8432,7 @@ int main() {
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
+    if (test_ini_comment_and_edit_failure() != 0) return 1;
     if (test_config_open_failure() != 0) return 1;
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
