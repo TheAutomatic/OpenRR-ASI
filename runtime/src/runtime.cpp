@@ -442,7 +442,6 @@ struct Ctx {
     int lx_logged = -1;
     std::atomic<bool> lite_want{false}, lite_started{false}, lite_built{false}, lite_failed{false};
     std::atomic<bool> lx_built{false}, lx_failed{false};
-    std::string lx_error;
     std::thread lite_builder;
     bool lite_logged = false;
     std::atomic<bool> f8_host_req{false};
@@ -833,19 +832,26 @@ void build_network(Ctx* c) {
         if (c->lite_want && !c->lite_started.exchange(true)) build_lite(c);
         // Atomic post-build HeadFA fail-closed check: never upload HeadFA weights without loaded _f_hfa_lt kernels.
         bool need_hfa_rollback = false;
+        bool need_full_fallback = false;
         {
             std::lock_guard l(c->m);
             need_hfa_rollback = c->headfa_want && !c->hfa4_ok;
+            need_full_fallback = c->lite_failed || (c->lx_want && c->lx_failed);
         }
-        if (need_hfa_rollback) {
-            std::string serr;
-            if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+        if (need_full_fallback || need_hfa_rollback) {
+            if (c->patch_applied) {
+                std::string serr;
+                if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+            }
             std::string rollback_note;
             {
                 std::lock_guard l(c->m);
                 c->patch_applied = false;
                 c->headfa_want = false;
-                if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
+                if (need_full_fallback) {
+                    c->active_preset = ONR_RR_PRESET_FULL;
+                    c->preset_note = "fallback to Full (optional kernels unavailable)";
+                } else if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
                     c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
                     c->preset_note = "0-step Mode 5 L2 (HeadFA build failed)";
                 } else {
@@ -854,7 +860,7 @@ void build_network(Ctx* c) {
                 }
                 rollback_note = c->preset_note;
             }
-            g_log("HeadFA kernels unavailable after build_lite; reloaded stock DLL weights (%s)", rollback_note.c_str());
+            g_log("%s", rollback_note.c_str());
         }
         c->built = true;
     } catch (const std::exception& e) {
@@ -967,37 +973,24 @@ void build_lite(Ctx* c) {
             std::lock_guard l(c->m);
             c->hfa4_ok = hfa4_loaded;
         }
-        std::string fail_msg;
         {
             std::lock_guard l(c->m);
             if (lx_ok) {
                 c->lx_built = true;
                 c->lx_failed = false;
-                c->lx_error.clear();
             } else {
                 c->lx_built = false;
                 c->lx_failed = true;
-                c->lx_error = lx_err;
                 if (c->lx_want) {
                     c->engine.set_lite(nullptr);
                     c->engine.set_lite_on(false);
                     c->engine.set_deep_on(false);
-                    if (c->aco_strict) {
-                        c->state = ONR_RR_STATE_FAILED;
-                        fail_msg = lx_err;
-                        c->set_message(fail_msg);
-                    }
                 }
             }
-            if (fail_msg.empty()) c->lite_built = true;
+            c->lite_built = true;
         }
-        if (!fail_msg.empty()) {
-            g_log("experimental fast mode not available: %s", lx_err.c_str());
-            return;
-        }
-        g_log("experimental level: %zu kernels of its own%s",
-              lx_ok ? lx_loaded_count : size_t(0),
-              lx_ok ? "" : (std::string(" (unavailable: ") + lx_err + ")").c_str());
+        if (lx_ok) g_log("experimental level: %zu kernels of its own", lx_loaded_count);
+        else g_log("experimental fast mode unavailable; falling back to Full when requested: %s", lx_err.c_str());
         g_log("fast mode kernels ready (%zu pipelines: %u from cache, %u built, compiler=%s) in %.2f s",
               c->net_lite.names().size(),
               (c->use_d3d ? c->dx->cache_hits() : c->dev.aco_cache_hits()) - h0,
@@ -1016,13 +1009,8 @@ void build_lite(Ctx* c) {
             c->lite_failed = true;
             c->lx_built = false;
             c->lx_failed = true;
-            c->lx_error = e.what();
-            if (c->aco_strict) {
-                c->state = ONR_RR_STATE_FAILED;
-                c->set_message(e.what());
-            }
         }
-        g_log("fast mode not available: %s", e.what());
+        g_log("fast mode unavailable; falling back to Full: %s", e.what());
     }
 }
 
@@ -1570,11 +1558,6 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.set_lite(nullptr);
         c->engine.set_lite_on(false);
         c->engine.set_deep_on(false);
-        if (c->aco_strict) {
-            c->state = ONR_RR_STATE_FAILED;
-            c->set_message(c->lx_error);
-            return false;
-        }
     }
     if (network && c->lite_built) {
         const bool lx = c->lx_want && c->lx_built && !c->net_lx.names().empty();
@@ -4405,10 +4388,6 @@ extern "C" int32_t OnrRrSetFastMode(void* context, int32_t on) {
             c->engine.set_lite(nullptr);
             c->engine.set_lite_on(false);
             c->engine.set_deep_on(false);
-            if (c->aco_strict && c->state != ONR_RR_STATE_FAILED) {
-                c->state = ONR_RR_STATE_FAILED;
-                c->set_message(c->lx_error);
-            }
         }
     }
     return ONR_RR_OK;
