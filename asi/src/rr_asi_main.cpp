@@ -2741,7 +2741,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_d3d_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] vkd3d-proton: all 64 recording slots in flight; skipping frame (count=%llu)",
+            log("[openrr] vkd3d-proton: all recording slots in flight; skipping frame (count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;
@@ -3368,7 +3368,7 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_vk_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] Vulkan: all 64 recording slots in flight; skipping this frame (output not written, count=%llu)",
+            log("[openrr] Vulkan: all recording slots in flight; skipping this frame (output not written, count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;

@@ -182,11 +182,12 @@ public:
     void reset_textures();
     // hosted: set 0 of the d3d_ kernels (16 sampled images, then 2 storage images) for the bound recording;
     // each recording acquires a provably retired descriptor set (never mutated while bound/executable/pending).
-    static constexpr uint32_t kViewSlots = 64;
+    static constexpr uint32_t kUntrackedRetireAge = 64 + 2;
+    static constexpr uint32_t kViewSlots = kUntrackedRetireAge + 1;
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
     bool pool_retired(VkQueryPool q);
-    bool all_retired();
+    bool all_retired(bool teardown = false);
     size_t view_pool_count() const { return vpools_.size(); }
     size_t view_inflight_count() const { return vset_inflight_.size(); }
 
@@ -273,7 +274,7 @@ private:
     PoolSet alloc_dset();
     PoolSet alloc_vset();
     void bury(const Grave& g);
-    void sweep(bool all);
+    void sweep(bool all, bool teardown = false);
     void poll_own_fence();
     void ensure_own_cmd_idle();
     void submit_own();

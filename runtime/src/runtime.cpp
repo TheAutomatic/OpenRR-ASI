@@ -546,7 +546,7 @@ struct Ctx {
     uint32_t last_direct_in_mask = 0;
     std::string last_fallback_in;
     std::string last_fallback_out;
-    static constexpr uint32_t kHostSlots = 64;
+    static constexpr uint32_t kHostSlots = Device::kViewSlots;
     VkQueryPool hqp[kHostSlots] = {};
     uint32_t hq[kHostSlots] = {}, hqnet[kHostSlots][2] = {};
     uint64_t hrecords = 0;
@@ -1776,10 +1776,10 @@ void free_ctx(Ctx* c) {
 bool ctx_retired(Ctx* c) {
     if (c->stats_busy && c->stats_busy->load()) return false;
     if (c->d3d && FAILED(c->d3d->GetDeviceRemovedReason())) return true;
-    if (c->use_d3d && c->dx && !c->dx->all_retired()) return false;
+    if (c->use_d3d && c->dx && !c->dx->all_retired(true)) return false;
     if (c->vk_host && c->dev.vk()) {
         if (onr::vk_device_is_destroyed(c->dev.vk())) return true;
-        if (!c->dev.all_retired()) return false;
+        if (!c->dev.all_retired(true)) return false;
         for (size_t s = 0; s < Ctx::kHostSlots; ++s) {
             if (!c->hq[s] || !c->hqp[s]) continue;
             if (!c->dev.pool_retired(c->hqp[s])) return false;
@@ -4209,7 +4209,8 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         if (slot == UINT32_MAX) {
             static std::atomic<bool> said_vk_full{false};
             if (!said_vk_full.exchange(true, std::memory_order_relaxed))
-                g_log("RecordVk: all 64 Vulkan host recording slots are in flight; skipping this frame (output not written)");
+                g_log("RecordVk: all %u Vulkan host recording slots are in flight; skipping this frame (output not written)",
+                      Ctx::kHostSlots);
             return ONR_RR_BUSY;
         }
         if (!c->hqp[slot]) {

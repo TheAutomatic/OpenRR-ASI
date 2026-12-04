@@ -119,19 +119,14 @@ std::unordered_map<VkCommandBuffer, VkCmdTrack> g_cmd_track;
 std::unordered_map<VkCommandPool, VkPoolTrack> g_pool_track;
 std::unordered_set<VkDevice> g_destroyed_vk_devices;
 
-void bind_vk_cmd_epoch(VkDevice dev, VkCommandBuffer cmd, uint64_t& out_cmd_epoch, VkCommandPool& out_pool, uint64_t& out_pool_epoch) {
+void bind_vk_cmd_epoch(VkCommandBuffer cmd, uint64_t& out_cmd_epoch, VkCommandPool& out_pool, uint64_t& out_pool_epoch) {
     out_cmd_epoch = 0;
     out_pool = VK_NULL_HANDLE;
     out_pool_epoch = 0;
     if (!cmd) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     auto it = g_cmd_track.find(cmd);
-    if (it == g_cmd_track.end() || it->second.freed || it->second.cmd_epoch == 0) {
-        const uint64_t ce = g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed);
-        g_cmd_track[cmd] = VkCmdTrack{dev, VK_NULL_HANDLE, ce, false};
-        out_cmd_epoch = ce;
-        return;
-    }
+    if (it == g_cmd_track.end() || it->second.freed || it->second.cmd_epoch == 0) return;
     out_cmd_epoch = it->second.cmd_epoch;
     if (it->second.pool) {
         auto pit = g_pool_track.find(it->second.pool);
@@ -1372,13 +1367,14 @@ void Device::bury(const Grave& g) {
     sweep(false);
 }
 
-void Device::sweep(bool all) {
+void Device::sweep(bool all, bool teardown) {
     if (!all && dev_) {
         poll_own_fence();
         const bool dev_gone = vk_device_is_destroyed(dev_);
         std::erase_if(active_queries_, [&](QueryProof& q) {
             if (q.serial == current_serial_) return false;
             if (dev_gone) return true;
+            if (!q.cmd_epoch) return teardown || binds_ - q.serial >= kUntrackedRetireAge;
             if (vk_cmd_retired(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
             if (binds_ - q.serial >= kViewSlots && !q.warned) {
                 q.warned = true;
@@ -1442,8 +1438,8 @@ bool Device::pool_retired(VkQueryPool q) {
     return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& p) { return p.pool == q; });
 }
 
-bool Device::all_retired() {
-    sweep(false);
+bool Device::all_retired(bool teardown) {
+    sweep(false, teardown);
     return !own_fence_pending_ && grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
 }
 
@@ -2404,7 +2400,7 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q) {
     current_serial_ = ++binds_;
     try {
         if (hosted_) sweep(false);
-        if (hosted_) bind_vk_cmd_epoch(dev_, c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
+        if (hosted_) bind_vk_cmd_epoch(c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
         if (hosted_ && (!q || !pool_retired(q))) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
