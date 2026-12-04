@@ -34,6 +34,7 @@ const char* module_folder();
 // from DllMain, on purpose, so that the file's existence proves the module
 // loaded even if every later step fails.
 void log(const char* format, ...);
+bool try_log(const char* format, ...);
 void flush_log();
 
 bool d3d12_diagnostics_enabled();
