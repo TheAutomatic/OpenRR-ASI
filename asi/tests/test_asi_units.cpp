@@ -5,6 +5,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include "rr_pe_config.hpp"
+#include "rr_pe_log.hpp"
 #include "rr_lang.hpp"
 #include "rr_ini_edit.hpp"
 #include "rr_pe_d3d12_hook_policy.hpp"
@@ -169,6 +170,64 @@ static int test_key_parsing() {
         std::printf("[PASS] Item R7/R8 (UTF-8 BOM & missing trailing newline in load_config_file + Ini): Enabled='%s', appended Mode='%s'\n",
                     en_after.c_str(), mode_after.c_str());
     }
+    return 0;
+}
+
+static int test_config_open_failure() {
+    namespace fs = std::filesystem;
+    using namespace openrr::pe;
+    const auto path = fs::path(openrr::u8::wide(module_folder())) / L"openrr-amd.ini";
+    const auto backup = path.wstring() + L".test-backup";
+    const bool had_ini = fs::exists(path);
+    if (had_ini) {
+        if (!MoveFileW(path.c_str(), backup.c_str())) {
+            std::fprintf(stderr, "FAIL: could not back up INI for config test\n");
+            return 1;
+        }
+    }
+    struct RestoreIni {
+        const fs::path& path;
+        const std::wstring& backup;
+        bool had_ini;
+        ~RestoreIni() {
+            DeleteFileW(path.c_str());
+            if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+            touch_config();
+        }
+    } restore{path, backup, had_ini};
+
+    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=quality\n";
+    touch_config();
+    if (current_config().enabled || current_config().preset != 1) {
+        std::fprintf(stderr, "FAIL: could not load initial config\n");
+        return 1;
+    }
+    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=performance\n";
+    fs::last_write_time(path, fs::last_write_time(path) + std::chrono::seconds(2));
+    HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (locked == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "FAIL: could not lock config test INI\n");
+        return 1;
+    }
+    touch_config();
+    const auto retained = current_config();
+    CloseHandle(locked);
+    if (retained.enabled || retained.preset != 1) {
+        std::fprintf(stderr, "FAIL: unreadable INI replaced last good config\n");
+        return 1;
+    }
+    Sleep(510);
+    if (current_config().enabled || current_config().preset != 3) {
+        std::fprintf(stderr, "FAIL: config did not retry after INI became readable\n");
+        return 1;
+    }
+    fs::remove(path);
+    touch_config();
+    if (!current_config().enabled) {
+        std::fprintf(stderr, "FAIL: absent INI did not restore defaults\n");
+        return 1;
+    }
+    std::printf("[PASS] config retains last good INI on open failure, retries, and defaults when absent\n");
     return 0;
 }
 
@@ -8305,6 +8364,7 @@ int main() {
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
+    if (test_config_open_failure() != 0) return 1;
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
