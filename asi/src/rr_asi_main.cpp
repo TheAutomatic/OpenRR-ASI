@@ -1043,16 +1043,19 @@ std::mutex g_rt_mutex;
 OnrRrApi5 g_api5{};
 OnrRrApi4& g_api4 = g_api5.v4;
 OnrRrApi& g_api = g_api5.v4.v3.v2.v1;
-bool g_api_ready = false;
+std::atomic<bool> g_api_ready{false};
 
 std::vector<std::wstring> g_ngx_search_paths;
 std::wstring g_dlssd_path;
 std::string g_blocked_reason;
 
 bool ensure_api() {
-    if (g_api_ready) return true;
+    if (g_api_ready.load(std::memory_order_acquire)) return true;
+    static std::mutex api_init_mutex;
+    std::lock_guard lock(api_init_mutex);
+    if (g_api_ready.load(std::memory_order_relaxed)) return true;
     if (OnrRrGetApi(ONR_RR_ABI_VERSION_5, &g_api) == ONR_RR_OK && g_api.Check && g_api.Create && g_api.Destroy) {
-        g_api_ready = true;
+        g_api_ready.store(true, std::memory_order_release);
         return true;
     }
     return false;
@@ -1120,7 +1123,7 @@ std::wstring find_dlssd_locked(const char** out_source) {
         for (int up = 0; up < 2; ++up) {
             for (auto it = std::filesystem::recursive_directory_iterator(
                      root, std::filesystem::directory_options::skip_permission_denied, ec);
-                 !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                 if (it.depth() > 3) {
                     it.disable_recursion_pending();
                     continue;
@@ -1555,13 +1558,14 @@ NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_optimal_settings(NVSDK_NGX_Parameter* InP
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, minH);
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
-    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, Width * Height * 31u);
+    const unsigned long long size_in_bytes = 31ULL * Width * Height;
+    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, size_in_bytes);
     InParams->Set(NVSDK_NGX_Parameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
 
     InParams->Set(NVSDK_NGX_EParameter_Scale, scale);
     InParams->Set(NVSDK_NGX_EParameter_OutWidth, OutWidth);
     InParams->Set(NVSDK_NGX_EParameter_OutHeight, OutHeight);
-    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, Width * Height * 31u);
+    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, size_in_bytes);
     InParams->Set(NVSDK_NGX_EParameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
     return NVSDK_NGX_Result_Success;
 }
@@ -1571,7 +1575,7 @@ NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_get_stats(NVSDK_NGX_Parameter* InParams) 
     unsigned int Width = 1920, Height = 1080;
     InParams->Get(NVSDK_NGX_Parameter_Width, &Width);
     InParams->Get(NVSDK_NGX_Parameter_Height, &Height);
-    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, Width * Height * 31u);
+    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, 31ULL * Width * Height);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -4326,15 +4330,16 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH && reserved) {
         g_exiting = true;
         openrr::pe::opti_plugin::flush_pending_font();
-        if (g_asi_initialized.load(std::memory_order_relaxed))
-            log("[openrr] process is ending (ExitProcess)");
         openrr::pe::remove_crash_watch();
         if (std::unique_lock<std::mutex> lock(g_ctx_mutex, std::try_to_lock); lock.owns_lock()) {
             for (auto& [id, sess] : g_vkd3d_sessions) if (sess) sess->abandon();
             for (auto& [id, ctx] : g_d3d12_rr) (void)ctx.release();
             for (auto& [id, ctx] : g_vk_rr) (void)ctx.release();
         }
-        openrr::pe::flush_log();
+        if (g_asi_initialized.load(std::memory_order_relaxed))
+            openrr::pe::try_log("[openrr] process is ending (ExitProcess)");
+        else
+            openrr::pe::try_flush_log();
     } else if (reason == DLL_PROCESS_DETACH) {
         unregister_dll_notification();
         openrr::pe::remove_crash_watch();

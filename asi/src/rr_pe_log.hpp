@@ -36,6 +36,7 @@ const char* module_folder();
 void log(const char* format, ...);
 bool try_log(const char* format, ...);
 void flush_log();
+void try_flush_log();
 
 bool d3d12_diagnostics_enabled();
 void enable_d3d12_dred();

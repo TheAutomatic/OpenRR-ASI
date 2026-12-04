@@ -118,9 +118,8 @@ void log(const char* format, ...) {
     va_list args; va_start(args, format);
     const int n = std::vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
-    if (n > 0) {
-        std::fwrite(buf, 1, std::min<size_t>(size_t(n), sizeof(buf) - 1), handle);
-    }
+    if (n < 0) return;
+    std::fwrite(buf, 1, std::min<size_t>(size_t(n), sizeof(buf) - 1), handle);
     std::fputc('\n', handle);
     static ULONGLONG last_flush_ms = 0;
     const ULONGLONG now_ms = GetTickCount64();
@@ -154,6 +153,13 @@ bool try_log(const char* format, ...) {
 void flush_log() {
     std::lock_guard<std::mutex> guard(log_lock);
     if (FILE* handle = file()) std::fflush(handle);
+}
+
+void try_flush_log() {
+    std::unique_lock<std::mutex> guard(log_lock, std::try_to_lock);
+    if (guard.owns_lock()) {
+        if (FILE* handle = file()) std::fflush(handle);
+    }
 }
 
 bool d3d12_diagnostics_enabled() {
