@@ -2740,8 +2740,12 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     ID3D12GraphicsCommandList* interop_cmd = interop_resolved.state_cl;
     openrr::pe::vkd3d::ScopedCmdInterop cmd_scope(session, interop_cmd);
     if (!cmd_scope.vk_cmd) {
-        log("[openrr] vkd3d-proton: failed to obtain VkCommandBuffer for command list %p", static_cast<void*>(interop_cmd));
-        return NVSDK_NGX_Result_Fail;
+        const uint64_t skip_n = ++g_d3d_skipped_frames;
+        if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
+            log("[openrr] vkd3d-proton: BeginVkCommandBufferInterop %s; skipping frame (count=%llu)",
+                session.interop1 ? "failed" : "unavailable", static_cast<unsigned long long>(skip_n));
+        }
+        return NVSDK_NGX_Result_Success;
     }
 
     int32_t rc = ONR_RR_FAILED;
