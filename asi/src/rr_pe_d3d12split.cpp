@@ -574,7 +574,10 @@ void forget_list(void* self) {
     }
     std::lock_guard<std::mutex> guard(g_state_mutex);
     auto it = g_states.find(self);
-    if (it != g_states.end()) it->second->valid = false;
+    if (it != g_states.end()) {
+        it->second->valid = false;
+        it->second->rt_block = -1;
+    }
 }
 
 bool patch_list_class(List* list, std::string* why);
