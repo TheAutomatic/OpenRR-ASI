@@ -6645,6 +6645,7 @@ enum class MockMode {
     kRealGpuInfo,
 };
 std::atomic<bool> g_can_provide{false};
+int g_capability_checks = 0;
 std::atomic<MockMode> g_mode{MockMode::kNull};
 std::atomic<int> g_logs{0};
 std::string g_last_log;
@@ -6652,6 +6653,7 @@ void* g_other_fn = reinterpret_cast<void*>(uintptr_t(0x23456789));
 void* g_other_fn2 = reinterpret_cast<void*>(uintptr_t(0x3456789a));
 
 bool can_provide_cb() {
+    ++g_capability_checks;
     return g_can_provide.load(std::memory_order_acquire);
 }
 void log_cb(const char* msg) {
@@ -6787,18 +6789,26 @@ static int test_nvapi_gpu_info_fallback() {
         return 1;
     }
 
-    // can_provide=false must return underlying pointers (both placeholder and nullptr) untouched without wrapping.
+    // QueryInterface must not probe capability, even for missing or placeholder implementations.
     nvapi_test::g_can_provide.store(false, std::memory_order_release);
     nvapi_test::g_mode.store(nvapi_test::MockMode::kPlaceholderNoImpl, std::memory_order_release);
-    if (call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo) != reinterpret_cast<void*>(&nvapi_test::mock_placeholder_noimpl) ||
-        nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
-        std::fprintf(stderr, "FAIL: wrapped non-null GetGPUInfo when can_provide=false\n");
+    auto disabled_wrapper = reinterpret_cast<nv::PFN_NvApiGpuGetGpuInfo>(call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo));
+    if (nvapi_test::g_capability_checks != 0 || !disabled_wrapper) {
+        std::fprintf(stderr, "FAIL: GetGPUInfo QueryInterface evaluated capability or omitted the wrapper\n");
+        return 1;
+    }
+    if (disabled_wrapper(nullptr, &v2) != nv::kStatusNoImplementation ||
+        nvapi_test::g_capability_checks != 1 || nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
+        std::fprintf(stderr, "FAIL: disabled GetGPUInfo wrapper did not pass through placeholder result\n");
         return 1;
     }
     nvapi_test::g_mode.store(nvapi_test::MockMode::kNull, std::memory_order_release);
-    if (call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo) != nullptr ||
+    auto missing_wrapper = reinterpret_cast<nv::PFN_NvApiGpuGetGpuInfo>(call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo));
+    if (!missing_wrapper || nvapi_test::g_capability_checks != 1 ||
+        missing_wrapper(nullptr, &v2) != nv::kStatusNoImplementation ||
+        nvapi_test::g_capability_checks != 2 ||
         nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
-        std::fprintf(stderr, "FAIL: wrapped null GetGPUInfo when can_provide=false\n");
+        std::fprintf(stderr, "FAIL: disabled GetGPUInfo wrapper did not report missing implementation\n");
         return 1;
     }
 
@@ -8367,6 +8377,7 @@ int main() {
     if (test_config_open_failure() != 0) return 1;
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
+    if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;
     if (test_split_hardening_and_eligibility() != 0) return 1;
@@ -8375,7 +8386,6 @@ int main() {
     if (test_stage10_r2_fixes() != 0) return 1;
     if (test_d3d12_direct_hook_safety() != 0) return 1;
     if (test_d3d12_wrapper_compat() != 0) return 1;
-    if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
     if (test_wave_f_redteam_fixes() != 0) return 1;
     if (test_debug_capture_config() != 0) return 1;
