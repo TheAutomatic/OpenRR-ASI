@@ -660,7 +660,7 @@ void D3dDevice::bury(IUnknown* u) {
     grave_.push_back(std::move(g));
 }
 
-uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
+uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) try {
     current_serial_ = ++binds_;
     reap(false);
     // Keep the caller's command list pointer instead of unwrapping ReShade/wrapper proxies so upstream
@@ -768,6 +768,10 @@ uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     dirty_ = false;
     cl_->SetComputeRootSignature(rs_);
     return current_serial_;
+} catch (...) {
+    current_serial_ = 0;
+    cl_ = nullptr;
+    throw;
 }
 
 void D3dDevice::unbind() {
@@ -1002,6 +1006,7 @@ void D3dDevice::end_batch() {
     batch_ = false;
     if (!batch_dirty_) {
         unbind();
+        slots_[kOwnSlot].serial = 0;
         own_->Close();
         own_m_.unlock();
         return;
@@ -1023,6 +1028,7 @@ void D3dDevice::fill(const Buffer& b, uint32_t value) {
             fill(b, 0, b.size, value);
         } catch (...) {
             unbind();
+            slots_[kOwnSlot].serial = 0;
             own_->Close();
             own_m_.unlock();
             throw;
