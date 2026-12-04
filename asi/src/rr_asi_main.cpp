@@ -4070,6 +4070,8 @@ HMODULE active_vk_module() {
 void hook_device_creation() {
     HMODULE m = active_vk_module();
     if (!m) return;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(m), &m)) return;
     if (g_vk_dev_hooks_done.exchange(true, std::memory_order_acq_rel)) return;
     int exp_idx = 0;
     auto try_hk = [&](const char* name, void* detour, void** orig, bool track_export = false) {
