@@ -187,7 +187,7 @@ public:
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
     bool pool_retired(VkQueryPool q);
-    bool all_retired(bool teardown = false);
+    bool all_retired();
     size_t view_pool_count() const { return vpools_.size(); }
     size_t view_inflight_count() const { return vset_inflight_.size(); }
 
@@ -274,7 +274,7 @@ private:
     PoolSet alloc_dset();
     PoolSet alloc_vset();
     void bury(const Grave& g);
-    void sweep(bool all, bool teardown = false);
+    void sweep(bool all);
     void poll_own_fence();
     void ensure_own_cmd_idle();
     void submit_own();

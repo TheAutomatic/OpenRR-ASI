@@ -1776,10 +1776,10 @@ void free_ctx(Ctx* c) {
 bool ctx_retired(Ctx* c) {
     if (c->stats_busy && c->stats_busy->load()) return false;
     if (c->d3d && FAILED(c->d3d->GetDeviceRemovedReason())) return true;
-    if (c->use_d3d && c->dx && !c->dx->all_retired(true)) return false;
+    if (c->use_d3d && c->dx && !c->dx->all_retired()) return false;
     if (c->vk_host && c->dev.vk()) {
         if (onr::vk_device_is_destroyed(c->dev.vk())) return true;
-        if (!c->dev.all_retired(true)) return false;
+        if (!c->dev.all_retired()) return false;
         for (size_t s = 0; s < Ctx::kHostSlots; ++s) {
             if (!c->hq[s] || !c->hqp[s]) continue;
             if (!c->dev.pool_retired(c->hqp[s])) return false;

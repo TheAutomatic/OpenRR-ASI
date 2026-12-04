@@ -836,12 +836,12 @@ static int test_d3d12_gpu_and_engine() {
                 if (i == onr::D3dDevice::kSlots || i == onr::D3dDevice::kSlots + 1)
                     untracked_ok = untracked_ok && (d3d.recording_retired(ser2) == (i == onr::D3dDevice::kSlots + 1));
             }
-            if (!untracked_ok || d3d.all_retired() || !d3d.all_retired(true)) {
-                std::fprintf(stderr, "FAIL: untracked D3D12 recordings did not recycle slots and retire at teardown\n");
+            if (!untracked_ok || d3d.all_retired()) {
+                std::fprintf(stderr, "FAIL: untracked D3D12 recordings did not recycle slots or retired the latest bind too early\n");
                 live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
                 return 1;
             }
-            std::printf("[PASS] untracked D3D12 list reused recording slots over 140 binds and retired at teardown\n");
+            std::printf("[PASS] untracked D3D12 list reused recording slots over 140 binds without retiring the latest bind\n");
             onr::d3d12_note_allocator_released(live_ca);
             live_cl->Close();
             live_cl->Release();

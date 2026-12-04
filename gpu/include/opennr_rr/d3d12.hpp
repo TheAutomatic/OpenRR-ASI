@@ -89,7 +89,7 @@ public:
     void unbind();
     uint32_t bound_slot() const { return slot_; }
     bool using_overflow() const { return using_overflow_; }
-    bool all_retired(bool teardown = false);
+    bool all_retired();
     ID3D12GraphicsCommandList* list() const { return cl_; }
     // views of the game's textures in the bound recording's descriptor table (set 0 of the d3d_ kernels, its low
     // address in root constant 61). False without a table: the descriptor size is not the 32 bytes the ELFs assume.
@@ -247,7 +247,7 @@ private:
     bool slot_retired(SlotState& s, uint32_t idx);
     bool overflow_retired(OverflowUpload& o);
     bool serial_retired(uint64_t serial);
-    void reap(bool all = false, bool teardown = false);
+    void reap(bool all = false);
     void bury(IUnknown* u);
 };
 

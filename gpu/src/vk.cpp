@@ -1369,14 +1369,14 @@ void Device::bury(const Grave& g) {
     sweep(false);
 }
 
-void Device::sweep(bool all, bool teardown) {
+void Device::sweep(bool all) {
     if (!all && dev_) {
         poll_own_fence();
         const bool dev_gone = vk_device_is_destroyed(dev_);
         std::erase_if(active_queries_, [&](QueryProof& q) {
             if (q.serial == current_serial_) return false;
             if (dev_gone) return true;
-            if (!q.cmd_epoch) return teardown || binds_ - q.serial >= kUntrackedRetireAge;
+            if (!q.cmd_epoch) return binds_ - q.serial >= kUntrackedRetireAge;
             if (vk_cmd_retired(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
             if (binds_ - q.serial >= kViewSlots && !q.warned) {
                 q.warned = true;
@@ -1440,8 +1440,8 @@ bool Device::pool_retired(VkQueryPool q) {
     return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& p) { return p.pool == q; });
 }
 
-bool Device::all_retired(bool teardown) {
-    sweep(false, teardown);
+bool Device::all_retired() {
+    sweep(false);
     return !own_fence_pending_ && grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
 }
 

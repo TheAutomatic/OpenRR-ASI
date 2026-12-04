@@ -592,7 +592,7 @@ bool D3dDevice::serial_retired(uint64_t serial) {
     return true;
 }
 
-void D3dDevice::reap(bool all, bool teardown) {
+void D3dDevice::reap(bool all) {
     if (all) {
         for (auto& s : slots_) s.serial = 0;
         for (auto& o : overflow_) {
@@ -609,11 +609,10 @@ void D3dDevice::reap(bool all, bool teardown) {
         return;
     }
     for (uint32_t i = 0; i < kSlots; ++i)
-        if (slots_[i].serial && slots_[i].serial != current_serial_ &&
-            ((teardown && !slots_[i].own && !slots_[i].alloc_epoch) || slot_retired(slots_[i], i)))
+        if (slots_[i].serial && slots_[i].serial != current_serial_ && slot_retired(slots_[i], i))
             slots_[i].serial = 0;
     for (auto& o : overflow_) {
-        if (o.serial && o.serial != current_serial_ && ((teardown && !o.alloc_epoch) || overflow_retired(o))) {
+        if (o.serial && o.serial != current_serial_ && overflow_retired(o)) {
             o.serial = 0;
             o.has_query = false;
             o.alloc = nullptr;
@@ -634,8 +633,8 @@ void D3dDevice::reap(bool all, bool teardown) {
     grave_.resize(keep);
 }
 
-bool D3dDevice::all_retired(bool teardown) {
-    reap(false, teardown);
+bool D3dDevice::all_retired() {
+    reap();
     for (uint32_t i = 0; i < kSlots; ++i)
         if (slots_[i].serial && !slot_retired(slots_[i], i)) return false;
     for (auto& o : overflow_)
