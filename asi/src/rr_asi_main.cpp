@@ -1225,29 +1225,55 @@ bool check_dlssd_version_supported(const std::wstring& path, std::string& why) {
 
 namespace {
 
-bool check_gpu_cheap_vulkan(const LUID* luid, std::string& out_gpu_name, std::string& why) {
-    InternalVkScope vk_scope;
-    openrr::pe::vulkan_entry_points();
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "openrr-probe";
-    app.apiVersion = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &app;
-    VkInstance inst = VK_NULL_HANDLE;
-    const VkResult ir = vkCreateInstance(&ici, nullptr, &inst);
-    if (ir != VK_SUCCESS || !inst) {
-        why = "vkCreateInstance failed (" + std::to_string(int(ir)) + ")";
-        return false;
-    }
-    struct InstHold { VkInstance i; ~InstHold() { if (i) vkDestroyInstance(i, nullptr); } } hold{inst};
+bool enumerate_borrowed_vk_physical_devices(std::vector<VkPhysicalDevice>& out_devs);
 
-    uint32_t count = 0;
-    if (vkEnumeratePhysicalDevices(inst, &count, nullptr) != VK_SUCCESS || !count) {
-        why = "no Vulkan physical devices found";
-        return false;
+bool check_gpu_cheap_vulkan(const LUID* luid, VkPhysicalDevice known_phys, std::string& out_gpu_name, std::string& why) {
+    openrr::pe::vulkan_entry_points();
+    struct InstHold {
+        VkInstance i = VK_NULL_HANDLE;
+        ~InstHold() {
+            if (i) {
+                InternalVkScope vk_scope;
+                vkDestroyInstance(i, nullptr);
+            }
+        }
+    } hold;
+
+    std::vector<VkPhysicalDevice> devs;
+    if (known_phys != VK_NULL_HANDLE) {
+        devs.push_back(known_phys);
     }
-    std::vector<VkPhysicalDevice> devs(count);
-    vkEnumeratePhysicalDevices(inst, &count, devs.data());
+    if (devs.empty()) {
+        enumerate_borrowed_vk_physical_devices(devs);
+    }
+    if (devs.empty()) {
+        InternalVkScope vk_scope;
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "openrr-probe";
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        VkInstance inst = VK_NULL_HANDLE;
+        const VkResult ir = vkCreateInstance(&ici, nullptr, &inst);
+        if (ir != VK_SUCCESS || !inst) {
+            why = "vkCreateInstance failed (" + std::to_string(int(ir)) + ")";
+            return false;
+        }
+        hold.i = inst;
+
+        uint32_t count = 0;
+        if (vkEnumeratePhysicalDevices(inst, &count, nullptr) != VK_SUCCESS || !count) {
+            why = "no Vulkan physical devices found";
+            return false;
+        }
+        devs.resize(count);
+        const VkResult er = vkEnumeratePhysicalDevices(inst, &count, devs.data());
+        if ((er != VK_SUCCESS && er != VK_INCOMPLETE) || !count) {
+            why = "no Vulkan physical devices found";
+            return false;
+        }
+        devs.resize(count);
+    }
 
     std::string picked_name;
     uint32_t picked_api_version = 0;
@@ -1320,17 +1346,24 @@ struct UsabilityCheck {
 };
 // One cached result per adapter LUID (plus the automatic selection): an iGPU that fails the check
 // (e.g. enumerated by Streamline) must not disable OpenRR for the dGPU, and vice versa.
-std::map<std::pair<bool, uint64_t>, UsabilityCheck> g_usability_checks;
+std::map<std::pair<uint8_t, uint64_t>, UsabilityCheck> g_usability_checks;
 
-bool check_usable(const LUID* luid) {
+bool check_usable(const LUID* luid, VkPhysicalDevice known_phys = VK_NULL_HANDLE) {
     if (!openrr::pe::current_config().enabled) return false;
     std::lock_guard<std::mutex> lock(g_rt_mutex);
     if (!g_blocked_reason.empty()) return false;
     if (!ensure_api()) return false;
 
+    uint8_t key_kind = 0;
     uint64_t id = 0;
-    if (luid) std::memcpy(&id, luid, sizeof(id));
-    auto& cached = g_usability_checks[{luid != nullptr, id}];
+    if (luid) {
+        key_kind = 1;
+        std::memcpy(&id, luid, sizeof(id));
+    } else if (known_phys) {
+        key_kind = 2;
+        id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(known_phys));
+    }
+    auto& cached = g_usability_checks[{key_kind, id}];
     const ULONGLONG now = GetTickCount64();
     if (cached.tick && ((!cached.usable && now - cached.tick < 30000) ||
         (cached.usable && cached.mtime && file_mtime_64(cached.path) == cached.mtime))) {
@@ -1365,7 +1398,7 @@ bool check_usable(const LUID* luid) {
     }
 
     std::string gpu_name;
-    if (!check_gpu_cheap_vulkan(luid, gpu_name, why)) {
+    if (!check_gpu_cheap_vulkan(luid, known_phys, gpu_name, why)) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         log("[openrr] cheap Check failed in %.1f ms: %s", ms, why.c_str());
         return false;
@@ -1584,8 +1617,9 @@ bool vk_rr_capable(VkPhysicalDevice phys = VK_NULL_HANDLE, VkDevice dev = VK_NUL
         if (id.deviceLUIDValid) {
             LUID luid{};
             std::memcpy(&luid, id.deviceLUID, sizeof(luid));
-            return check_usable(&luid);
+            return check_usable(&luid, phys);
         }
+        return check_usable(nullptr, phys);
     }
     return check_usable(nullptr);
 }
@@ -3631,6 +3665,46 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_vk_gipa_enum_phys(VkInstance instance, uint32_
     if (!next) return VK_ERROR_INITIALIZATION_FAILED;
     if (t_in_vk_enum_phys) return next(instance, count, list);
     return enum_phys_common(next, instance, count, list);
+}
+
+bool enumerate_borrowed_vk_physical_devices(std::vector<VkPhysicalDevice>& out_devs) {
+    VkInstance inst = g_last_vk_instance.load(std::memory_order_acquire);
+    PFN_vkEnumeratePhysicalDevices enum_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vk_dev_mutex);
+        auto usable_inst = [&](VkInstance candidate) {
+            if (!candidate || g_internal_vk_instances.count(candidate) != 0) return false;
+            const auto vit = g_inst_api_ver.find(candidate);
+            return vit == g_inst_api_ver.end() || vit->second >= VK_API_VERSION_1_1;
+        };
+        if (!usable_inst(inst)) {
+            inst = VK_NULL_HANDLE;
+            for (const auto& [cand, ver] : g_inst_api_ver) {
+                if (ver >= VK_API_VERSION_1_1 && g_internal_vk_instances.count(cand) == 0) {
+                    inst = cand;
+                    break;
+                }
+            }
+        }
+        if (!inst) return false;
+        if (const auto it = g_inst_enum_phys_procs.find(inst); it != g_inst_enum_phys_procs.end())
+            enum_fn = it->second;
+    }
+    if (!enum_fn) enum_fn = g_next_vk_enum_phys.load(std::memory_order_acquire);
+    if (!enum_fn) enum_fn = real_vk_enum_phys;
+    if (!enum_fn) enum_fn = vkEnumeratePhysicalDevices;
+    // Bypass hk_vk_enum_phys so game physical devices are never added to g_internal_vk_phys_to_inst.
+    struct Inside { Inside() { ++t_in_vk_enum_phys; } ~Inside() { --t_in_vk_enum_phys; } } inside;
+    uint32_t count = 0;
+    if (enum_fn(inst, &count, nullptr) != VK_SUCCESS || !count) return false;
+    out_devs.resize(count);
+    const VkResult r = enum_fn(inst, &count, out_devs.data());
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !count) {
+        out_devs.clear();
+        return false;
+    }
+    out_devs.resize(count);
+    return true;
 }
 
 VkResult do_vk_create_device(PFN_vkCreateDevice create, VkInstance inst, VkPhysicalDevice phys,
