@@ -69,7 +69,7 @@ const char kDefaultIni[] =
     "Enabled = true\n\n"
     "; Menu language inside OptiScaler's PLUGINS -> OpenRR tab:\n"
     ";   empty (English), or stem of openrr-amd\\lang\\<name>.txt (e.g. zh-CN, ja, ko)\n"
-    "; Language =\n\n"
+    "Language =\n\n"
     "; Execution backend for D3D12 games:\n"
     ";   auto   = D3D12 Direct ELF into the game's command list (falls back to Vulkan interop bridge if unavailable)\n"
     ";   d3d12  = D3D12 Direct ELF\n"

@@ -92,6 +92,8 @@ public:
         const std::string nl = crlf_ ? "\r\n" : "\n";
         std::string out, cur_s;
         bool done = false;
+        size_t insert_at = std::string::npos;
+        bool insert_needs_nl = false;
         for (size_t at = 0; at < text_.size();) {
             const size_t eol = text_.find('\n', at);
             const std::string line = text_.substr(at, eol == std::string::npos ? std::string::npos : eol - at + 1);
@@ -99,14 +101,16 @@ public:
             const std::string t = trim(line);
             const bool is_comment = t.empty() || t.front() == ';' || t.front() == '#';
             if (!is_comment && t.front() == '[') {
-                if (!done && cur_s == want_s) {
-                    if (!out.empty() && out.back() != '\n') out += nl;
-                    out += key + " = " + value + nl;
-                    done = true;
-                }
                 const auto e = t.find(']');
                 cur_s = lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)));
-            } else if (!is_comment && cur_s == want_s) {
+                out += line;
+                if (cur_s == want_s) {
+                    insert_at = out.size();
+                    insert_needs_nl = !out.empty() && out.back() != '\n';
+                }
+                continue;
+            }
+            if (!is_comment && cur_s == want_s) {
                 const auto eq = t.find('=');
                 if (eq != std::string::npos && lower(trim(t.substr(0, eq))) == want_k) {
                     if (!done) {
@@ -115,15 +119,21 @@ public:
                     }
                     continue;
                 }
+                out += line;
+                insert_at = out.size();
+                insert_needs_nl = !out.empty() && out.back() != '\n';
+                continue;
             }
             out += line;
         }
         if (!done) {
-            if (!out.empty() && out.back() != '\n') out += nl;
-            if (cur_s != want_s) {
-                out += nl + "[" + sec + "]" + nl;
+            if (insert_at != std::string::npos) {
+                out.insert(insert_at, (insert_needs_nl ? nl : "") + key + " = " + value + nl);
+            } else {
+                if (!out.empty() && out.back() != '\n') out += nl;
+                if (!out.empty()) out += nl;
+                out += "[" + sec + "]" + nl + key + " = " + value + nl;
             }
-            out += key + " = " + value + nl;
         }
         if (out != text_) {
             text_ = std::move(out);

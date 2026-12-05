@@ -234,6 +234,102 @@ static int test_ini_comment_and_edit_failure() {
         std::fprintf(stderr, "FAIL: INI edit after a failed read modified the existing file\n");
         return 1;
     }
+    {
+        const auto layout_path = fs::temp_directory_path() / L"openrr-section-insert-test.ini";
+        Cleanup layout_cleanup{layout_path};
+        DeleteFileW(layout_path.c_str());
+        const auto layout_u8 = openrr::u8::text(layout_path);
+        const char initial_ini[] =
+            "[OpenRR]\r\n"
+            "Enabled = true\r\n"
+            "; Language =\r\n"
+            "UseLayerOpacityAndMotion = false\r\n"
+            "\r\n"
+            "; === Debug banner ===\r\n"
+            ";[Debug]\r\n"
+            ";CaptureEnabled = true\r\n"
+            ";CaptureHotkey = Ctrl+Shift+F9\r\n";
+        if (FILE* f = openrr::u8::fopen(layout_u8.c_str(), "wb")) {
+            std::fwrite(initial_ini, 1, sizeof(initial_ini) - 1, f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "FAIL: could not create section-insert INI\n");
+            return 1;
+        }
+        Ini ini(layout_path);
+        if (ini.refresh() != Ini::Refresh::Ready) {
+            std::fprintf(stderr, "FAIL: could not refresh section-insert INI\n");
+            return 1;
+        }
+        ini.set("OpenRR", "Language", "zh-CN");
+        if (!ini.save(false)) {
+            std::fprintf(stderr, "FAIL: could not save section-insert INI\n");
+            return 1;
+        }
+        auto read_raw = [&](std::string& out_text) -> bool {
+            FILE* f = openrr::u8::fopen(layout_u8.c_str(), "rb");
+            if (!f) return false;
+            out_text.clear();
+            char buf[1024];
+            for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) out_text.append(buf, got);
+            std::fclose(f);
+            return true;
+        };
+        std::string raw_text;
+        if (!read_raw(raw_text)) {
+            std::fprintf(stderr, "FAIL: could not read section-insert INI\n");
+            return 1;
+        }
+        const size_t lang_pos = raw_text.find("Language = zh-CN");
+        const size_t banner_pos = raw_text.find("; === Debug banner ===");
+        const size_t dbg_pos = raw_text.find(";[Debug]");
+        if (lang_pos == std::string::npos || banner_pos == std::string::npos || dbg_pos == std::string::npos ||
+            !(lang_pos < banner_pos && banner_pos < dbg_pos)) {
+            std::fprintf(stderr, "FAIL: inserted OpenRR Language after trailing comment banner:\n%s\n", raw_text.c_str());
+            return 1;
+        }
+        auto replace_once = [](std::string& s, const std::string& from, const std::string& to) -> bool {
+            const size_t p = s.find(from);
+            if (p == std::string::npos) return false;
+            s.replace(p, from.size(), to);
+            return true;
+        };
+        if (!replace_once(raw_text, ";[Debug]", "[Debug]") ||
+            !replace_once(raw_text, ";CaptureEnabled = true", "CaptureEnabled = true")) {
+            std::fprintf(stderr, "FAIL: could not uncomment [Debug] in test INI\n");
+            return 1;
+        }
+        if (FILE* f = openrr::u8::fopen(layout_u8.c_str(), "wb")) {
+            std::fwrite(raw_text.data(), 1, raw_text.size(), f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "FAIL: could not write uncommented [Debug] test INI\n");
+            return 1;
+        }
+        Ini after_dbg(layout_path);
+        if (after_dbg.refresh() != Ini::Refresh::Ready ||
+            after_dbg.get("OpenRR", "Language") != "zh-CN" ||
+            !openrr::pe::load_config_file(layout_u8).capture_enabled) {
+            std::fprintf(stderr, "FAIL: uncommenting [Debug] hijacked [OpenRR] Language\n");
+            return 1;
+        }
+        after_dbg.set("OpenRR", "NewKey", "1");
+        if (!after_dbg.save(false) || !read_raw(raw_text)) {
+            std::fprintf(stderr, "FAIL: could not save NewKey before Debug banner\n");
+            return 1;
+        }
+        const size_t newkey_pos = raw_text.find("NewKey = 1");
+        const size_t banner_pos2 = raw_text.find("; === Debug banner ===");
+        if (newkey_pos == std::string::npos || banner_pos2 == std::string::npos || !(newkey_pos < banner_pos2)) {
+            std::fprintf(stderr, "FAIL: inserted NewKey between Debug banner and [Debug]:\n%s\n", raw_text.c_str());
+            return 1;
+        }
+        Ini verify_newkey(layout_path);
+        if (verify_newkey.refresh() != Ini::Refresh::Ready || verify_newkey.get("OpenRR", "NewKey") != "1") {
+            std::fprintf(stderr, "FAIL: NewKey round-trip mismatch\n");
+            return 1;
+        }
+    }
     std::printf("[PASS] INI readers agree on comments and editor cannot save after a failed read\n");
     return 0;
 }
@@ -8201,8 +8297,32 @@ static int test_debug_capture_config() {
     {
         std::ifstream f(ini_path, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(f)), {});
-        if (text.find("Ctrl + Shift + F9") == std::string::npos || text.find(";[Debug]") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] hotkey guide\n");
+        if (text.find("Ctrl + Shift + F9") == std::string::npos || text.find(";[Debug]") == std::string::npos ||
+            text.find("\nLanguage =\n") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] hotkey guide or uncommented Language =\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+    }
+    {
+        openrr::ini_edit::Ini def_ini(openrr::u8::path(ini_path));
+        if (def_ini.refresh() != openrr::ini_edit::Ini::Refresh::Ready) {
+            std::fprintf(stderr, "FAIL: could not refresh restored default INI\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        def_ini.set("OpenRR", "Language", "zh-CN");
+        if (!def_ini.save(false)) {
+            std::fprintf(stderr, "FAIL: could not save Language on restored default INI\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        std::ifstream f(ini_path, std::ios::binary);
+        const std::string updated((std::istreambuf_iterator<char>(f)), {});
+        const size_t lang_pos = updated.find("\nLanguage = zh-CN\n");
+        const size_t dbg_pos = updated.find(";[Debug]");
+        if (lang_pos == std::string::npos || dbg_pos == std::string::npos || !(lang_pos < dbg_pos)) {
+            std::fprintf(stderr, "FAIL: Language update on restored default INI did not stay in [OpenRR] before ;[Debug]\n");
             std::filesystem::remove_all(dir, ec);
             return 1;
         }
