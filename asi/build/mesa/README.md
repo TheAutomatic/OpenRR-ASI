@@ -77,8 +77,9 @@ radeon_devenv ICD. RADV_FORCE_FAMILY is not the mechanism used here.
 The patch also corrects divergent load_push_constant lowering in
 nir/radv_nir_lower_descriptors.c. SMEM implicitly scalarized lane-varying
 offsets through readfirstlane. The patch uses a read-only global vector load
-for divergent offsets; uniform offsets retain SMEM after divergence analysis. The original OpenRR
-selftest, including lane-varying indexing, is preserved and passes on ACO.
+for divergent offsets; uniform offsets retain SMEM after divergence analysis.
+`selftest.comp` now reads push constants only at constant indices to avoid stock RADV
+26.2.8's divergent `load_push_constant` bug, so it no longer exercises lane-varying indexing.
 
 The historical version 3 policy preserved explicit FMA as strong NIR ffma and marked all supported
 floating ALU controls exact before optimization, including precision conversions. Generic fast math otherwise removes

@@ -4,6 +4,7 @@
 // count. out[i] = k * i + mid[i % 57] + last + 65536 * groups.
 // Static constant push-constant indices (0..56) with branchless selection avoid Mesa RADV 26.2.8's divergent
 // load_push_constant scalarization bug while still verifying every push-constant dword.
+// Kernels must not use lane-varying push-constant indices; this self-test no longer catches them.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "onr_common.glsl"
