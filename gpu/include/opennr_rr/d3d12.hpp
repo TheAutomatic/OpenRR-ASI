@@ -56,12 +56,17 @@ void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator
 void d3d12_note_list_released(ID3D12GraphicsCommandList* cl);
 void d3d12_note_allocator_reset(ID3D12CommandAllocator* alloc);
 void d3d12_note_allocator_released(ID3D12CommandAllocator* alloc);
+bool d3d12_host_tracked();
+#ifdef OPENRR_TEST_HOOKS
+void d3d12_test_set_host_tracked(bool tracked);
+#endif
 
 class D3dDevice : public Gpu {
 public:
     static constexpr uint32_t kSlots = 64;         // recordings in flight (0..kGameSlots-1 game lists, kOwnSlot own_)
     static constexpr uint32_t kGameSlots = kSlots - 1;
     static constexpr uint32_t kOwnSlot = kSlots - 1;
+    static constexpr uint64_t kUntrackedAge = 10;
     static constexpr uint32_t kOverflowDescSlots = 64;
     static constexpr uint32_t kSlotQueries = 192;  // timestamps per recording
     static constexpr uint32_t kSlotViews = 18;     // set 0 of the d3d_ kernels per recording: 16 SRVs, then 2 UAVs

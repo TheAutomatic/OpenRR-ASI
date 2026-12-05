@@ -828,20 +828,26 @@ static int test_d3d12_gpu_and_engine() {
                 live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
                 return 1;
             }
+            const bool prev_tracked = onr::d3d12_host_tracked();
+            struct RestoreTracked {
+                bool prev;
+                ~RestoreTracked() { onr::d3d12_test_set_host_tracked(prev); }
+            } restore_tracked{prev_tracked};
+            onr::d3d12_test_set_host_tracked(false);
             bool untracked_ok = ser2 != 0 && !d3d.recording_retired(ser2);
             for (uint32_t i = 0; untracked_ok && i < 140; ++i) {
                 const auto serial = d3d.bind(live_cl, i);
                 untracked_ok = serial != 0;
                 d3d.unbind();
-                if (i == onr::D3dDevice::kSlots || i == onr::D3dDevice::kSlots + 1)
-                    untracked_ok = untracked_ok && (d3d.recording_retired(ser2) == (i == onr::D3dDevice::kSlots + 1));
+                if (i == onr::D3dDevice::kUntrackedAge - 2 || i == onr::D3dDevice::kUntrackedAge - 1)
+                    untracked_ok = untracked_ok && (d3d.recording_retired(ser2) == (i == onr::D3dDevice::kUntrackedAge - 1));
             }
             if (!untracked_ok || d3d.all_retired()) {
-                std::fprintf(stderr, "FAIL: untracked D3D12 recordings did not recycle slots or retired the latest bind too early\n");
+                std::fprintf(stderr, "FAIL: untracked D3D12 recordings did not recycle slots at kUntrackedAge or retired the latest bind too early\n");
                 live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
                 return 1;
             }
-            std::printf("[PASS] untracked D3D12 list reused recording slots over 140 binds without retiring the latest bind\n");
+            std::printf("[PASS] untracked D3D12 list reused recording slots by kUntrackedAge over 140 binds without retiring the latest bind\n");
             onr::d3d12_note_allocator_released(live_ca);
             live_cl->Close();
             live_cl->Release();

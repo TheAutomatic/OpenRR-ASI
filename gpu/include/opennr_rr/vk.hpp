@@ -182,8 +182,7 @@ public:
     void reset_textures();
     // hosted: set 0 of the d3d_ kernels (16 sampled images, then 2 storage images) for the bound recording;
     // each recording acquires a provably retired descriptor set (never mutated while bound/executable/pending).
-    static constexpr uint32_t kUntrackedRetireAge = 64 + 2;
-    static constexpr uint32_t kViewSlots = kUntrackedRetireAge + 1;
+    static constexpr uint32_t kViewSlots = 64;
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
     bool pool_retired(VkQueryPool q);
@@ -359,7 +358,9 @@ void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t co
 void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool);
 void vk_note_command_pool_destroyed(VkDevice dev, VkCommandPool pool);
 void vk_note_device_destroyed(VkDevice dev);
+void vk_forget_device(VkDevice dev);
 bool vk_device_is_destroyed(VkDevice dev);
+bool vk_host_tracked();
 void vk_set_device_pipeline_binary(VkDevice dev, bool enabled);
 bool vk_device_has_pipeline_binary(VkDevice dev);
 void vk_set_device_compute_full_subgroups(VkDevice dev, bool enabled);

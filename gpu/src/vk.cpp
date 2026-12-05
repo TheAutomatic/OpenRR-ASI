@@ -118,15 +118,24 @@ std::atomic<uint64_t> g_vk_next_epoch{1};
 std::unordered_map<VkCommandBuffer, VkCmdTrack> g_cmd_track;
 std::unordered_map<VkCommandPool, VkPoolTrack> g_pool_track;
 std::unordered_set<VkDevice> g_destroyed_vk_devices;
+// A host that never calls OnrRrNotifyVk* (e.g. 0.1.7 hosts): its query pool is used as given, as in 0.1.7,
+// and recordings retire by age.
+std::atomic<bool> g_vk_tracked{false};
+constexpr uint64_t kUntrackedAge = 10;
 
-void bind_vk_cmd_epoch(VkCommandBuffer cmd, uint64_t& out_cmd_epoch, VkCommandPool& out_pool, uint64_t& out_pool_epoch) {
+void bind_vk_cmd_epoch(VkDevice dev, VkCommandBuffer cmd, uint64_t& out_cmd_epoch, VkCommandPool& out_pool, uint64_t& out_pool_epoch) {
     out_cmd_epoch = 0;
     out_pool = VK_NULL_HANDLE;
     out_pool_epoch = 0;
     if (!cmd) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     auto it = g_cmd_track.find(cmd);
-    if (it == g_cmd_track.end() || it->second.freed || it->second.cmd_epoch == 0) return;
+    if (it == g_cmd_track.end() || it->second.freed || it->second.cmd_epoch == 0) {
+        const uint64_t ce = g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_cmd_track[cmd] = VkCmdTrack{dev, VK_NULL_HANDLE, ce, false};
+        out_cmd_epoch = ce;
+        return;
+    }
     out_cmd_epoch = it->second.cmd_epoch;
     if (it->second.pool) {
         auto pit = g_pool_track.find(it->second.pool);
@@ -153,6 +162,7 @@ bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool p
 }  // namespace
 
 void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     if (dev) g_destroyed_vk_devices.erase(dev);
@@ -168,6 +178,7 @@ void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_
 }
 
 void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmd) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     auto it = g_cmd_track.find(cmd);
@@ -180,6 +191,7 @@ void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
 }
 
 void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     for (uint32_t i = 0; i < count; ++i) {
@@ -195,6 +207,7 @@ void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t co
 }
 
 void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_pool_track[pool] = VkPoolTrack{dev, g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed), false};
@@ -205,6 +218,7 @@ void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
 }
 
 void vk_note_command_pool_destroyed(VkDevice dev, VkCommandPool pool) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_pool_track[pool] = VkPoolTrack{dev, g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
@@ -220,6 +234,12 @@ std::unordered_set<VkDevice> g_pipeline_binary_devs;
 std::unordered_set<VkDevice> g_full_subgroups_devs;
 
 void vk_note_device_destroyed(VkDevice dev) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
+    vk_forget_device(dev);
+}
+
+// Our own devices too: their end says nothing of the host's lifecycle calls.
+void vk_forget_device(VkDevice dev) {
     if (!dev) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_destroyed_vk_devices.insert(dev);
@@ -233,6 +253,10 @@ bool vk_device_is_destroyed(VkDevice dev) {
     if (!dev) return true;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     return g_destroyed_vk_devices.count(dev) != 0;
+}
+
+bool vk_host_tracked() {
+    return g_vk_tracked.load(std::memory_order_relaxed);
 }
 
 void vk_set_device_pipeline_binary(VkDevice dev, bool enabled) {
@@ -1067,7 +1091,7 @@ Device::~Device() {
     host_queue_lock_ = {};
     host_queue_unlock_ = {};
     if (hosted) return;
-    vk_note_device_destroyed(dev_);
+    vk_forget_device(dev_);
     vkDestroyDevice(dev_, nullptr);
     if (inst_) vkDestroyInstance(inst_, nullptr);
 }
@@ -1376,8 +1400,8 @@ void Device::sweep(bool all) {
         std::erase_if(active_queries_, [&](QueryProof& q) {
             if (q.serial == current_serial_) return false;
             if (dev_gone) return true;
-            if (!q.cmd_epoch) return binds_ - q.serial >= kUntrackedRetireAge;
             if (vk_cmd_retired(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
+            if (!g_vk_tracked.load(std::memory_order_relaxed) && binds_ - q.serial >= kUntrackedAge) return true;
             if (binds_ - q.serial >= kViewSlots && !q.warned) {
                 q.warned = true;
             }
@@ -2402,8 +2426,8 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q) {
     current_serial_ = ++binds_;
     try {
         if (hosted_) sweep(false);
-        if (hosted_) bind_vk_cmd_epoch(c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
-        if (hosted_ && (!q || !pool_retired(q))) {
+        if (hosted_) bind_vk_cmd_epoch(dev_, c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
+        if (hosted_ && (!q || (g_vk_tracked.load(std::memory_order_relaxed) && !pool_retired(q)))) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qi.queryCount = kMaxQueries;

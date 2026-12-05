@@ -319,6 +319,8 @@ std::unordered_map<ID3D12GraphicsCommandList*, ID3D12CommandAllocator*> g_list_t
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12GraphicsCommandList*> g_list_alias;
 std::unordered_set<ID3D12GraphicsCommandList*> g_list_native_registered;
 std::unordered_map<ID3D12CommandAllocator*, AllocTrack> g_alloc_epoch;
+// A host that never calls OnrRrNotifyD3d12* (e.g. 0.1.7 hosts): slots retire by age, as 0.1.7's ring did.
+std::atomic<bool> g_d3d_tracked{false};
 
 void query_list_allocator(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator*& out_alloc, uint64_t& out_alloc_epoch) {
     out_alloc = nullptr;
@@ -358,6 +360,7 @@ bool allocator_retired(ID3D12CommandAllocator* alloc, uint64_t rec_epoch) {
 }  // namespace
 
 void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!cl) return;
     // Canonicalize wrapper/proxy command lists to a shared native key before acquiring
     // g_alloc_track_m (never call QueryInterface while holding the lock).
@@ -377,6 +380,7 @@ void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator
 }
 
 void d3d12_note_list_released(ID3D12GraphicsCommandList* cl) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!cl) return;
     // cl is already destroyed (refcount reached 0): never call QueryInterface here; use g_list_alias.
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
@@ -405,12 +409,14 @@ void d3d12_note_list_released(ID3D12GraphicsCommandList* cl) {
 }
 
 void d3d12_note_allocator_reset(ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!alloc) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
     g_alloc_epoch[alloc] = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), false};
 }
 
 void d3d12_note_allocator_released(ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!alloc) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
     auto track = g_alloc_epoch.find(alloc);
@@ -423,6 +429,16 @@ void d3d12_note_allocator_released(ID3D12CommandAllocator* alloc) {
         else ++it;
     }
 }
+
+bool d3d12_host_tracked() {
+    return g_d3d_tracked.load(std::memory_order_relaxed);
+}
+
+#ifdef OPENRR_TEST_HOOKS
+void d3d12_test_set_host_tracked(bool tracked) {
+    g_d3d_tracked.store(tracked, std::memory_order_relaxed);
+}
+#endif
 
 D3dDevice::~D3dDevice() {
     if (q_ && fence_) wait_own();
@@ -560,9 +576,9 @@ bool D3dDevice::slot_retired(SlotState& s, uint32_t) {
     if (!s.serial) return true;
     if (dev_ && FAILED(dev_->GetDeviceRemovedReason())) return true;
     if (s.own) return s.own_fv != 0 && fence_ && fence_->GetCompletedValue() >= s.own_fv;
-    if (!s.alloc_epoch) return binds_ - s.serial >= kSlots + 2;
     if (allocator_retired(s.alloc, s.alloc_epoch))
         return true;
+    if (!g_d3d_tracked.load(std::memory_order_relaxed) && binds_ - s.serial >= kUntrackedAge) return true;
     if (binds_ - s.serial >= kGameSlots + kOverflowDescSlots && !s.warned) {
         s.warned = true;
         OutputDebugStringA("[openrr] warning: D3D12 slot awaiting retirement proof past 127 recordings\n");
@@ -573,9 +589,9 @@ bool D3dDevice::slot_retired(SlotState& s, uint32_t) {
 bool D3dDevice::overflow_retired(OverflowUpload& o) {
     if (!o.serial) return true;
     if (dev_ && FAILED(dev_->GetDeviceRemovedReason())) return true;
-    if (!o.alloc_epoch) return binds_ - o.serial >= kSlots + 2;
     if (allocator_retired(o.alloc, o.alloc_epoch))
         return true;
+    if (!g_d3d_tracked.load(std::memory_order_relaxed) && binds_ - o.serial >= kUntrackedAge) return true;
     if (binds_ - o.serial >= kGameSlots + kOverflowDescSlots && !o.warned) {
         o.warned = true;
         OutputDebugStringA("[openrr] warning: D3D12 overflow slot awaiting retirement proof past 127 recordings\n");
