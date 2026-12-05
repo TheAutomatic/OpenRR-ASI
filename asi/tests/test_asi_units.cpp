@@ -631,6 +631,56 @@ static int test_d3d12_gpu_and_engine() {
             }
         }
 
+        {
+            auto verify_readback_excluded = [&](auto& gpu_dev, const char* label) -> bool {
+                const uint64_t b0 = gpu_dev.bytes();
+                auto vram_buf = gpu_dev.create(4096);
+                if (gpu_dev.bytes() != b0 + 4096) {
+                    std::fprintf(stderr, "FAIL: %s Device::create did not add 4096 to bytes() (%llu vs %llu)\n",
+                                 label, static_cast<unsigned long long>(gpu_dev.bytes()),
+                                 static_cast<unsigned long long>(b0 + 4096));
+                    gpu_dev.destroy(vram_buf);
+                    return false;
+                }
+                const uint64_t b1 = gpu_dev.bytes();
+                const uint64_t p1 = gpu_dev.peak_bytes();
+                void* rb_map = nullptr;
+                auto rb = gpu_dev.create_readback(64 * 1024, &rb_map);
+                if (!rb_map || gpu_dev.bytes() != b1 || gpu_dev.peak_bytes() != p1) {
+                    std::fprintf(stderr,
+                                 "FAIL: %s create_readback perturbed VRAM accounting (map=%p bytes=%llu/%llu peak=%llu/%llu)\n",
+                                 label, rb_map, static_cast<unsigned long long>(gpu_dev.bytes()),
+                                 static_cast<unsigned long long>(b1),
+                                 static_cast<unsigned long long>(gpu_dev.peak_bytes()),
+                                 static_cast<unsigned long long>(p1));
+                    gpu_dev.destroy_readback(rb);
+                    gpu_dev.destroy(vram_buf);
+                    return false;
+                }
+                gpu_dev.destroy_readback(rb);
+                if (gpu_dev.bytes() != b1) {
+                    std::fprintf(stderr, "FAIL: %s destroy_readback subtracted from bytes() (%llu vs %llu)\n",
+                                 label, static_cast<unsigned long long>(gpu_dev.bytes()),
+                                 static_cast<unsigned long long>(b1));
+                    gpu_dev.destroy(vram_buf);
+                    return false;
+                }
+                gpu_dev.destroy(vram_buf);
+                if (gpu_dev.bytes() != b0) {
+                    std::fprintf(stderr, "FAIL: %s destroy did not restore bytes() (%llu vs %llu)\n",
+                                 label, static_cast<unsigned long long>(gpu_dev.bytes()),
+                                 static_cast<unsigned long long>(b0));
+                    return false;
+                }
+                return true;
+            };
+            if (!verify_readback_excluded(vk, "Vulkan") || !verify_readback_excluded(d3d, "D3D12")) {
+                dev->Release();
+                return 1;
+            }
+            std::printf("[PASS] Vulkan & D3D12 readback buffers excluded from VRAM bytes_/peak_bytes_\n");
+        }
+
         // ---- R4: Verify UTF-8 non-ASCII (Chinese) shader path loading on Windows ----
         {
             const std::filesystem::path cn_dir = bdir / L"utf8_测试中文路径";
@@ -8444,6 +8494,34 @@ static int test_onrw_tensor_validation() {
     return 0;
 }
 
+extern "C" void onr_test_log_vram_retirement(const wchar_t* path);
+
+static int test_vram_log_retirement() {
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("openrr-vram-" + std::to_string(GetCurrentProcessId()) + ".log");
+    fs::remove(path);
+    onr_test_log_vram_retirement(path.c_str());
+    std::ifstream log(path);
+    std::string pending, warn, swept, extra;
+    std::getline(log, pending);
+    std::getline(log, warn);
+    std::getline(log, swept);
+    const bool has_extra = static_cast<bool>(std::getline(log, extra));
+    log.close();
+    fs::remove(path);
+    if (!pending.ends_with("VRAM: this feature 0 MB (1 features alive, 1 contexts pending retire, 0 MB)") ||
+        warn.find("sweep_retired: retired context ") == std::string::npos ||
+        warn.find("after 64 sweeps (vram=0 MB, stats_busy=1)") == std::string::npos ||
+        !swept.ends_with("VRAM: this feature 0 MB (1 features alive, 0 contexts pending retire)") ||
+        has_extra) {
+        std::fprintf(stderr, "FAIL: VRAM retirement log/sweep diagnostics mismatch:\n%s\n%s\n%s\nextra=%d (%s)\n",
+                     pending.c_str(), warn.c_str(), swept.c_str(), has_extra ? 1 : 0, extra.c_str());
+        return 1;
+    }
+    std::printf("[PASS] VRAM log reports pending retire MB and one-time sweep diagnostics\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -8462,6 +8540,7 @@ int main() {
         return 1;
     }
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
+    if (test_vram_log_retirement() != 0) return 1;
     if (test_internal_vk_notifications() != 0) return 1;
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;

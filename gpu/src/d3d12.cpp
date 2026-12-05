@@ -658,6 +658,19 @@ bool D3dDevice::all_retired() {
     return grave_.empty();
 }
 
+D3dDevice::RetireDiag D3dDevice::retire_diag() const {
+    RetireDiag d;
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        if (slots_[i].serial != 0) ++d.busy_slots;
+    }
+    for (const auto& o : overflow_) {
+        if (o.serial != 0) ++d.busy_overflow;
+    }
+    d.grave = static_cast<uint32_t>(grave_.size());
+    d.tracked = d3d12_host_tracked();
+    return d;
+}
+
 void D3dDevice::bury(IUnknown* u) {
     if (!u) return;
     reap(false);

@@ -1475,6 +1475,19 @@ bool Device::all_retired() {
     return !own_fence_pending_ && grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
 }
 
+Device::RetireDiag Device::retire_diag() const {
+    RetireDiag d;
+    d.own_fence = own_fence_pending_;
+    d.active_queries = static_cast<uint32_t>(active_queries_.size());
+    for (const auto& q : active_queries_) {
+        if (q.cmd_pool == VK_NULL_HANDLE) ++d.active_queries_null_pool;
+    }
+    d.grave = static_cast<uint32_t>(grave_.size());
+    d.vset_inflight = static_cast<uint32_t>(vset_inflight_.size());
+    d.tracked = g_vk_tracked.load(std::memory_order_relaxed);
+    return d;
+}
+
 bool Device::vram(uint64_t& used, uint64_t& budget) const {
     if (!budget_) return false;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -1569,18 +1582,30 @@ Buffer Device::create_readback(VkDeviceSize size, void** map) {
         throw;
     }
     mem_types_.emplace_back(b.mem, mt);
-    bytes_ += size;
-    if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
     return b;
 }
 
 void Device::destroy_readback(Buffer& b) {
-    // When hosted_ or own_fence_pending_, destroy() defers buffer/memory release into Grave and
-    // vkFreeMemory implicitly unmaps on retirement without racing in-flight GPU transfer writes.
+    // Host-cached capture readback buffers are excluded from VRAM bytes_/peak_bytes_
+    // (matching D3dDevice::create_readback / destroy_readback).
+    // When hosted_ or own_fence_pending_, defer buffer/memory release into Grave and
+    // let vkFreeMemory implicitly unmap on retirement without racing in-flight GPU transfer writes.
     if (!(hosted_ || own_fence_pending_) && b.mem && dev_ && !vk_device_is_destroyed(dev_)) {
         vkUnmapMemory(dev_, b.mem);
     }
-    destroy(b);
+    if ((hosted_ || own_fence_pending_) && (b.buf || b.mem)) {
+        Grave g;
+        g.buf = b.buf, g.mem = b.mem;
+        bury(g);
+        b = Buffer{};
+        return;
+    }
+    if (b.buf) vkDestroyBuffer(dev_, b.buf, nullptr);
+    if (b.mem) {
+        std::erase_if(mem_types_, [&](const auto& kv) { return kv.first == b.mem; });
+        vkFreeMemory(dev_, b.mem, nullptr);
+    }
+    b = Buffer{};
 }
 
 void Device::destroy(Buffer& b) {

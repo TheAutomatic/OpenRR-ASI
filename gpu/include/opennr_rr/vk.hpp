@@ -194,6 +194,15 @@ public:
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
     bool pool_retired(VkQueryPool q);
     bool all_retired();
+    struct RetireDiag {
+        bool own_fence = false;
+        uint32_t active_queries = 0;
+        uint32_t active_queries_null_pool = 0;
+        uint32_t grave = 0;
+        uint32_t vset_inflight = 0;
+        bool tracked = false;
+    };
+    RetireDiag retire_diag() const;
     size_t view_pool_count() const { return vpools_.size(); }
     size_t view_inflight_count() const { return vset_inflight_.size(); }
 

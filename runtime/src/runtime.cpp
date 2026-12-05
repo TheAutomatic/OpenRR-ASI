@@ -1643,19 +1643,6 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     return network;
 }
 
-// the runtime's buffers on the game's device and the process's VRAM against its budget
-void log_vram(Ctx* c) {
-    uint64_t used = 0, budget = 0;
-    const double mb = 1.0 / (1 << 20);
-    const double self_bytes = double(c->use_d3d && c->dx ? c->dx->bytes() : c->dev.bytes());
-    const bool has_vram = c->use_d3d && c->dx ? c->dx->vram(used, budget) : c->dev.vram(used, budget);
-    if (has_vram)
-        g_log("VRAM: this feature %.0f MB (%d features alive); the game's process %.0f MB of a %.0f MB budget%s", self_bytes * mb,
-              g_live.load(), double(used) * mb, double(budget) * mb, used > budget ? " (over it: the driver pages, frames slow down)" : "");
-    else
-        g_log("VRAM: this feature %.0f MB (%d features alive)", self_bytes * mb, g_live.load());
-}
-
 void log_frame(Ctx* c, I2 render) {
     ++c->frames;
     if (c->frames != 1 && c->frames % 600 != 0) return;
@@ -1817,6 +1804,36 @@ struct RetiredCtx {
 std::mutex g_retired_m;
 std::vector<RetiredCtx> g_retired;
 
+uint64_t ctx_bytes(const Ctx* c) {
+    return c->use_d3d && c->dx ? c->dx->bytes() : c->dev.bytes();
+}
+
+// the runtime's buffers on the game's device and the process's VRAM against its budget
+void log_vram(Ctx* c) {
+    uint64_t used = 0, budget = 0;
+    const double mb = 1.0 / (1 << 20);
+    const double self_bytes = double(ctx_bytes(c));
+    const bool has_vram = c->use_d3d && c->dx ? c->dx->vram(used, budget) : c->dev.vram(used, budget);
+    size_t pending_retire;
+    uint64_t pending_bytes = 0;
+    {
+        std::lock_guard l(g_retired_m);
+        pending_retire = g_retired.size();
+        for (const auto& r : g_retired) pending_bytes += ctx_bytes(r.c);
+    }
+    char pending_buf[64];
+    if (pending_retire > 0)
+        snprintf(pending_buf, sizeof(pending_buf), "%zu contexts pending retire, %.0f MB", pending_retire, double(pending_bytes) * mb);
+    else
+        snprintf(pending_buf, sizeof(pending_buf), "0 contexts pending retire");
+    if (has_vram)
+        g_log("VRAM: this feature %.0f MB (%d features alive, %s); the game's process %.0f MB of a %.0f MB budget%s",
+              self_bytes * mb, g_live.load(), pending_buf, double(used) * mb, double(budget) * mb,
+              used > budget ? " (over it: the driver pages, frames slow down)" : "");
+    else
+        g_log("VRAM: this feature %.0f MB (%d features alive, %s)", self_bytes * mb, g_live.load(), pending_buf);
+}
+
 // A host without the lifecycle calls (e.g. 0.1.7 hosts) gives no proof, and a destroyed context
 // records nothing more, so its own slots never age: it goes 2 s after Destroy, as 0.1.7 freed its
 // D3D12 device.
@@ -1841,7 +1858,27 @@ void sweep_retired(VkDevice destroyed_vk = VK_NULL_HANDLE) {
             } else {
                 if (r.sweeps >= 64 && !r.warned && !untracked_host(r.c)) {
                     r.warned = true;
-                    g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps", static_cast<void*>(r.c), r.sweeps);
+                    const double vram_mb = double(ctx_bytes(r.c)) / double(1 << 20);
+                    const int stats_busy = (r.c->stats_busy && r.c->stats_busy->load()) ? 1 : 0;
+                    if (r.c->vk_host && r.c->dev.vk()) {
+                        uint32_t hqp = 0;
+                        for (size_t s = 0; s < Ctx::kHostSlots; ++s) {
+                            if (r.c->hq[s] && r.c->hqp[s]) ++hqp;
+                        }
+                        const auto d = r.c->dev.retire_diag();
+                        g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps (backend=vk, vram=%.0f MB, stats_busy=%d, own_fence=%d, active_queries=%u(null_pool=%u), grave=%u, vset=%u, hqp=%u, vk_tracked=%d)",
+                              static_cast<void*>(r.c), r.sweeps, vram_mb, stats_busy,
+                              d.own_fence ? 1 : 0, d.active_queries, d.active_queries_null_pool,
+                              d.grave, d.vset_inflight, hqp, d.tracked ? 1 : 0);
+                    } else if (r.c->use_d3d && r.c->dx) {
+                        const auto d = r.c->dx->retire_diag();
+                        g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps (backend=d3d12, vram=%.0f MB, stats_busy=%d, slots=%u, overflow=%u, grave=%u, d3d_tracked=%d)",
+                              static_cast<void*>(r.c), r.sweeps, vram_mb, stats_busy,
+                              d.busy_slots, d.busy_overflow, d.grave, d.tracked ? 1 : 0);
+                    } else {
+                        g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps (vram=%.0f MB, stats_busy=%d)",
+                              static_cast<void*>(r.c), r.sweeps, vram_mb, stats_busy);
+                    }
                 }
                 g_retired[keep++] = r;
             }
@@ -4630,6 +4667,22 @@ extern "C" int32_t OnrRrSetDeltaRate(void* context, float rate) {
 }
 
 #ifdef OPENRR_TEST_HOOKS
+extern "C" void onr_test_log_vram_retirement(const wchar_t* path) {
+    g_log.open(path, true);
+    auto* active = new Ctx;
+    auto* retired = new Ctx;
+    auto busy = retired->stats_busy;
+    busy->store(true);
+    destroy_ctx(retired);
+    log_vram(active);
+    for (int i = 0; i < 65; ++i) sweep_retired();
+    busy->store(false);
+    sweep_retired();
+    log_vram(active);
+    destroy_ctx(active);
+    g_log.close();
+}
+
 extern "C" size_t onr_test_gpu_sample_count(void* context) {
     if (!context) return 0;
     auto* c = static_cast<Ctx*>(context);

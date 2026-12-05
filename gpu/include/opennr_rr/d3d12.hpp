@@ -95,6 +95,13 @@ public:
     uint32_t bound_slot() const { return slot_; }
     bool using_overflow() const { return using_overflow_; }
     bool all_retired();
+    struct RetireDiag {
+        uint32_t busy_slots = 0;
+        uint32_t busy_overflow = 0;
+        uint32_t grave = 0;
+        bool tracked = false;
+    };
+    RetireDiag retire_diag() const;
     ID3D12GraphicsCommandList* list() const { return cl_; }
     // views of the game's textures in the bound recording's descriptor table (set 0 of the d3d_ kernels, its low
     // address in root constant 61). False without a table: the descriptor size is not the 32 bytes the ELFs assume.
