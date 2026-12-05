@@ -1643,19 +1643,6 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     return network;
 }
 
-// the runtime's buffers on the game's device and the process's VRAM against its budget
-void log_vram(Ctx* c) {
-    uint64_t used = 0, budget = 0;
-    const double mb = 1.0 / (1 << 20);
-    const double self_bytes = double(c->use_d3d && c->dx ? c->dx->bytes() : c->dev.bytes());
-    const bool has_vram = c->use_d3d && c->dx ? c->dx->vram(used, budget) : c->dev.vram(used, budget);
-    if (has_vram)
-        g_log("VRAM: this feature %.0f MB (%d features alive); the game's process %.0f MB of a %.0f MB budget%s", self_bytes * mb,
-              g_live.load(), double(used) * mb, double(budget) * mb, used > budget ? " (over it: the driver pages, frames slow down)" : "");
-    else
-        g_log("VRAM: this feature %.0f MB (%d features alive)", self_bytes * mb, g_live.load());
-}
-
 void log_frame(Ctx* c, I2 render) {
     ++c->frames;
     if (c->frames != 1 && c->frames % 600 != 0) return;
@@ -1816,6 +1803,25 @@ struct RetiredCtx {
 };
 std::mutex g_retired_m;
 std::vector<RetiredCtx> g_retired;
+
+// the runtime's buffers on the game's device and the process's VRAM against its budget
+void log_vram(Ctx* c) {
+    uint64_t used = 0, budget = 0;
+    const double mb = 1.0 / (1 << 20);
+    const double self_bytes = double(c->use_d3d && c->dx ? c->dx->bytes() : c->dev.bytes());
+    const bool has_vram = c->use_d3d && c->dx ? c->dx->vram(used, budget) : c->dev.vram(used, budget);
+    size_t pending_retire;
+    {
+        std::lock_guard l(g_retired_m);
+        pending_retire = g_retired.size();
+    }
+    if (has_vram)
+        g_log("VRAM: this feature %.0f MB (%d features alive, %zu contexts pending retire); the game's process %.0f MB of a %.0f MB budget%s",
+              self_bytes * mb, g_live.load(), pending_retire, double(used) * mb, double(budget) * mb,
+              used > budget ? " (over it: the driver pages, frames slow down)" : "");
+    else
+        g_log("VRAM: this feature %.0f MB (%d features alive, %zu contexts pending retire)", self_bytes * mb, g_live.load(), pending_retire);
+}
 
 // A host without the lifecycle calls (e.g. 0.1.7 hosts) gives no proof, and a destroyed context
 // records nothing more, so its own slots never age: it goes 2 s after Destroy, as 0.1.7 freed its
@@ -4630,6 +4636,21 @@ extern "C" int32_t OnrRrSetDeltaRate(void* context, float rate) {
 }
 
 #ifdef OPENRR_TEST_HOOKS
+extern "C" void onr_test_log_vram_retirement(const wchar_t* path) {
+    g_log.open(path, true);
+    auto* active = new Ctx;
+    auto* retired = new Ctx;
+    auto busy = retired->stats_busy;
+    busy->store(true);
+    destroy_ctx(retired);
+    log_vram(active);
+    busy->store(false);
+    sweep_retired();
+    log_vram(active);
+    destroy_ctx(active);
+    g_log.close();
+}
+
 extern "C" size_t onr_test_gpu_sample_count(void* context) {
     if (!context) return 0;
     auto* c = static_cast<Ctx*>(context);

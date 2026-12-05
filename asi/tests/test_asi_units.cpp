@@ -8444,6 +8444,29 @@ static int test_onrw_tensor_validation() {
     return 0;
 }
 
+extern "C" void onr_test_log_vram_retirement(const wchar_t* path);
+
+static int test_vram_log_retirement() {
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("openrr-vram-" + std::to_string(GetCurrentProcessId()) + ".log");
+    fs::remove(path);
+    onr_test_log_vram_retirement(path.c_str());
+    std::ifstream log(path);
+    std::string pending, swept;
+    std::getline(log, pending);
+    std::getline(log, swept);
+    log.close();
+    fs::remove(path);
+    if (!pending.ends_with("VRAM: this feature 0 MB (1 features alive, 1 contexts pending retire)") ||
+        !swept.ends_with("VRAM: this feature 0 MB (1 features alive, 0 contexts pending retire)")) {
+        std::fprintf(stderr, "FAIL: VRAM log did not distinguish active and pending-retire contexts:\n%s\n%s\n",
+                     pending.c_str(), swept.c_str());
+        return 1;
+    }
+    std::printf("[PASS] VRAM log reports queued and swept contexts separately from active features\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -8462,6 +8485,7 @@ int main() {
         return 1;
     }
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
+    if (test_vram_log_retirement() != 0) return 1;
     if (test_internal_vk_notifications() != 0) return 1;
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
