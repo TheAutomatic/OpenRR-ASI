@@ -30,6 +30,7 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
     (stage / "openrr-amd" / "shaders").mkdir(parents=True)
     (stage / "openrr-amd" / "shaders-gfx11").mkdir(parents=True)
     (stage / "openrr-amd" / "lang" / "fonts").mkdir(parents=True)
+    (stage / "openrr-amd" / "patches").mkdir(parents=True)
 
     (stage / "OptiScaler" / "plugins" / "openrr-amd.asi").write_bytes(
         _make_pe64(b"\0InitializeASI\0OptiPluginInit\0")
@@ -42,6 +43,8 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         (stage / "openrr-amd" / "lang" / lname).write_text('msgid "k"\nmsgstr "v"\n', encoding="utf-8")
     for fname in package_release.FONT_FILES:
         (stage / "openrr-amd" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
+    for pname in package_release.PATCH_FILES:
+        (stage / "openrr-amd" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
 
     records_by_hash = {}
     for idx in range(shader_count):
@@ -113,14 +116,15 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OpenRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OpenRR-test")
-            self.assertEqual(count, 392)
+            expected_count = 392 + len(package_release.PATCH_FILES)
+            self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
             self.assertEqual(s1.read_text(encoding="utf-8"), f"{h1}  OpenRR-test.zip\n")
             with zipfile.ZipFile(z1, "r") as zf:
                 names = zf.namelist()
             self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "0.1.7.1plus6")
-            self.assertEqual(len(names), 392)
+            self.assertEqual(len(names), expected_count)
             self.assertIn("OptiScaler/plugins/openrr-amd.asi", names)
             self.assertIn("openrr-amd/OpenRR_LICENSE.txt", names)
             self.assertIn("openrr-amd/OpenRR_NOTICE.txt", names)

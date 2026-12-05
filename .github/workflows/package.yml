@@ -1,6 +1,7 @@
 name: Package OpenRR OptiScaler Release
 
 on:
+  pull_request:
   push:
     tags:
       - 'v*'
