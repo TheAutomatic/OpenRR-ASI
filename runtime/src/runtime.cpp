@@ -1856,13 +1856,14 @@ void destroy_ctx(Ctx* c) {
     stop_ctx_threads(c);
     sweep_retired();
     if (!ctx_retired(c)) {
+        const bool untracked = untracked_host(c);
         {
             std::lock_guard l(g_retired_m);
             g_retired.push_back({c, GetTickCount64(), 0});
         }
         // Without proof it goes by age even when nothing records any more (pin the module meanwhile).
         HMODULE self = nullptr;
-        if (untracked_host(c) &&
+        if (untracked &&
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&destroy_ctx), &self)) {
             HANDLE t = CreateThread(nullptr, 0, [](LPVOID m) -> DWORD {
                 Sleep(2100);
