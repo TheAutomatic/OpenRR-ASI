@@ -66,8 +66,8 @@ extern "C" {
 #define ONR_RR_ABI_VERSION_4 4
 #define ONR_RR_ABI_VERSION_5 5
 
-#define ONR_RR_RUNTIME_VERSION "0.1.8plus"
-#define ONR_RR_RUNTIME_VERSION_RC 0, 1, 8, 0
+#define ONR_RR_RUNTIME_VERSION "0.1.8plus2"
+#define ONR_RR_RUNTIME_VERSION_RC 0, 1, 8, 2
 
 enum OnrRrResult {
     ONR_RR_OK = 0,

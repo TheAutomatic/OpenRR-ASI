@@ -11,10 +11,10 @@
 
 ---
 
-当前发行版本 **v0.1.8plus**（非商用 ASI 独立预发布版）在 **v0.1.7.1plus6** 基础上整合了 **Wave G 5 档性能预设（Mode 5 半带宽复用 + 4-Dec HeadFA + `ONRWDIFF1` 零权重增量补丁）**、**S12b + Wave64 提速**、**抓帧自定义与显存诊断** 及多项兼容性修复：
+当前发行版本 **v0.1.8plus2**（非商用 ASI 独立预发布版）在 **v0.1.8plus** 基础上新增**抓帧文件头模式/档位元数据与训练录制防呆提示**，并完整包含 **Wave G 5 档性能预设**、**S12b + Wave64 提速**、**抓帧自定义与显存诊断** 及多项兼容性修复：
 - **双行联动 UI 与 5 档标准预设（`Standard` + `Preset`，默认 `Balanced`）**：在 OptiScaler `PLUGINS -> OpenRR` 将模式改为 **Network Mode**（`Standard` / `Legacy`）+ **Performance Preset**（`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`）；内含 `Mode 5` 半带宽时域复用（`L2–L5`）、RDNA4 共存 `4-Dec HeadFA` 内核（`*_f_hfa_lt.spv`）及 4 个零原文权重泄露的自包含 `ONRWDIFF1` 增量补丁（`q3c` / `p3_1` / `q4a_v2` / `q6b`，严格 SHA-256 Fail-closed 内存重建、不写盘）；旧版 INI 的 `Mode = fast`（未显式设 `Preset` 时）自动平滑迁移为 `Standard + Performance`。
 - **S12b 零训练快速栈与 `p3a_wave64_aux` Wave64 辅助内核**：启用 `C=32` `LT_GELU=0.31`、`LT_W2_WOUT8`、`LT_XOUT_F32`、`LT_POST_W16=1 / LT_POST_CUM=0.80` 与 5 个辅助内核 Wave64（0-ULP），4K Quality 相比此前基线再省 **`~504 µs`**（`~9.50 ms`）且零额外显存占用。
-- **离线抓帧与显存诊断强化**：新增 `[Debug] CaptureHotkey`（单键或 2–4 键组合，默认 `Ctrl+Shift+F9`）并将 `[openrr capture]` 日志输出到 `openrr-amd.log`；`VRAM:` 日志新增待回收上下文总 MB 与 64-sweep 一次性阻塞项定位，并修复 Vulkan 将 host readback 暂存缓冲计入 `bytes_` 导致待回收 MB 虚高的问题。
+- **离线抓帧与显存诊断强化**：新增 `[Debug] CaptureHotkey`（单键或 2–4 键组合，默认 `Ctrl+Shift+F9`）并将 `[openrr capture]` 日志输出到 `openrr-amd.log`；在 `.onrcap`（`ONRCAP01`）文件头与日志中自动记录录制时的 `Mode`、`Preset`、补丁与时域复用状态，非 `Mode = standard` + `Preset = full` 时打印醒目提示（采集训练语料请使用 `Standard + Full`，报 bug 可保持出问题档位）；`VRAM:` 日志新增待回收上下文总 MB 与 64-sweep 一次性阻塞项定位，并修复 Vulkan 将 host readback 暂存缓冲计入 `bytes_` 导致待回收 MB 虚高的问题。
 - **探测、RADV 与 INI 修复**：启动轻量 GPU 探测优先复用宿主已有 `VkInstance`/`VkPhysicalDevice`，修复 Mesa RADV 26.2.8 自检着色器静态索引问题，合入代码审阅 `#3` 修复（致谢 `[@MatheusFerreiraS](https://github.com/MatheusFerreiraS)`），并修复 `Ini::set()` 将新键直接追插到 `[OpenRR]` 末尾有效行之后（同时默认模板放开 `Language =`），防止覆盖/写进末尾 `;[Debug]` 段。
 - **沿用核心平台能力**：继续保留 `ReShade Full Add-on` 硬件采样器恢复、默认 Vulkan Host `both-direct` 零拷贝直通、**OptiScaler v0.10 nightly** 原生集成（`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` + 零 Hook CJK 字体）及 `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` 支持。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
 
@@ -85,7 +85,7 @@
 
 > 从旧版本（`<= v0.1.7plus6`）升级前，请先删除游戏目录下旧版遗留的 `openrr-ngx-host.dll`（如曾安装），并清理 `OptiScaler.ini` 中手动设置的 `[Libraries] NvngxPath` 覆盖项；建议使用新版 `openrr-amd.ini`。
 
-将构建产物（共 `434` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.8plus-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
+将构建产物（共 `434` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
 
 | 文件 / 目录 | 放置位置（相对于 `OptiScaler.ini` 所在目录） |
 |---|---|
