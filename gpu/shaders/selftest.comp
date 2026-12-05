@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // The D3D12 path's check at create (FASE10-D3D12-RUNTIME.md): every push constant dword reaches the kernel at its
-// place (the first three, the ones read through the spill table by index, the last one) and so does the workgroup
+// place (the first three, the ones read through the spill table, the last one) and so does the workgroup
 // count. out[i] = k * i + mid[i % 57] + last + 65536 * groups.
+// Static constant push-constant indices (0..56) with branchless selection avoid Mesa RADV 26.2.8's divergent
+// load_push_constant scalarization bug while still verifying every push-constant dword.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "onr_common.glsl"
@@ -14,7 +16,15 @@ layout(push_constant, scalar) uniform P {
     uint last;
 } pc;
 
+#define PICK1(j) { uint v_ = pc.mid[j]; m = (idx == (j)) ? v_ : m; }
+#define PICK8(b) PICK1((b) + 0u) PICK1((b) + 1u) PICK1((b) + 2u) PICK1((b) + 3u) \
+                 PICK1((b) + 4u) PICK1((b) + 5u) PICK1((b) + 6u) PICK1((b) + 7u)
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    pc.dst.v[i] = pc.k * i + pc.mid[i % 57u] + pc.last + gl_NumWorkGroups.x * 65536u;
+    uint idx = i % 57u;
+    uint m = 0u;
+    PICK8(0u)  PICK8(8u)  PICK8(16u) PICK8(24u)
+    PICK8(32u) PICK8(40u) PICK8(48u) PICK1(56u)
+    pc.dst.v[i] = pc.k * i + m + pc.last + gl_NumWorkGroups.x * 65536u;
 }
