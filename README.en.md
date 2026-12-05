@@ -11,11 +11,12 @@ For details about the OpenRR network reimplementation, RDNA4 shader architecture
 
 ---
 
-This release (**v0.1.7.1plus6**) builds on **v0.1.7.1plus5** (`ReShade Full Add-on` hardware sampler restoration, `R9G9B9E5`/`B8G8R8X8` Direct format expansion, and `310.9.16.0` support) with **HDR & long-range attention quality improvements**, **`d3d_enc0_attr` Wave64 scheduling**, and **capture/readback hardening**:
-- **Linear HDR `pooled_history2_lt` + asymmetric `enc0` `LT_FAR1=3`**: simplifies linear-space `pooled_history2_lt` (`LT_PH2_FASTLIN` + `--precision-native-only`, eliminating FP64 divisions and redundant offsets at practically zero GPU cost) and extends `enc0_stage_32_64` Head 1 window reach (`LT_FAR=2, LT_FAR1=3` on `New` while keeping `Fast` untouched at `LT_FAR=2, LT_FAR1=2`). Measured on RX 9070 XT vs RTX 5090 `310.9.1.0` Preset F: **HDR (`Q_S2`) improves `+1.50 dB` steady (`+2.35 dB` converged `f063`) on `New` and `+1.01 dB` steady on `Fast`**, with **`+0.32 dB` (`Q_S0`)** and **`+0.25 dB` (`Q_S1`)** gains on `New`.
-- **Wave64 for `d3d_enc0_attr` (`0-ULP`)**: switches `d3d_enc0_attr_f_{lt,lx,w_lt,w_lx}` to Wave64 in offline ACO packaging (`VGPR 96 -> 72`, `0` spill, `100% 0-ULP` bit-exact, `-30.8 ± 14.6 µs` on 4K Quality `New=1`).
-- **Async offline capture writes & D3D12/Vulkan readback hardening**: offloads `[Debug]` frame capture disk writes asynchronously, suppresses spurious `stale_history` resets during capture stalls, and hardens D3D12/Vulkan direct-state lifecycle and GPU readback synchronization.
-- **Carries forward `v0.1.7.1plus5` platform & performance foundations**: keeps `ReShade Full Add-on` unwrapped device/hook coexistence, default Vulkan host `both-direct` zero-copy pass-through, Wave F Sprint 5 & 5.1 RDNA4 speedups, **OptiScaler v0.10 nightly** (`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` tab + zero-hook CJK fonts), cross-game `ONRVKAC2` `.nrb` ABI isolation, and `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` support. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates.
+This release (**v0.1.8plus**, prerelease) builds on **v0.1.7.1plus6** with **Wave G five-tier performance presets (Mode 5 half-band reuse + 4-Dec HeadFA + fail-closed `ONRWDIFF1` patches)**, **S12b + Wave64 speedups**, **customizable capture & VRAM diagnostics**, and compatibility fixes:
+- **Two-row linked UI & five Standard presets (`Standard` + `Preset`, default `Balanced`)**: replaces the old mode dropdown in `PLUGINS -> OpenRR` with **Network Mode** (`Standard` / `Legacy`) + **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), backed by Mode 5 half-band temporal reuse (`L2–L5`), coexisting RDNA4 4-Dec HeadFA kernels (`*_f_hfa_lt.spv`), and four zero-leak `ONRWDIFF1` in-memory delta patches (`q3c`, `p3_1`, `q4a_v2`, `q6b`, SHA-256 verified, never written to disk); legacy `Mode = fast` (without explicit `Preset`) seamlessly migrates to `Standard + Performance`.
+- **S12b zero-train stack & `p3a_wave64_aux` Wave64 auxiliary ACO kernels**: enables `C=32` `LT_GELU=0.31`, `LT_W2_WOUT8`, `LT_XOUT_F32`, `LT_POST_W16=1 / LT_POST_CUM=0.80`, and five auxiliary Wave64 kernels (`0-ULP`), cutting another **`~504 µs`** at 4K Quality (`~9.50 ms`) with zero VRAM overhead.
+- **Offline capture & VRAM diagnostic improvements**: adds `[Debug] CaptureHotkey` (single key or 2–4 key chord, default `Ctrl+Shift+F9`) with `[openrr capture]` logs forwarded to `openrr-amd.log`; reports total pending-retire VRAM MB and one-time 64-sweep blocker diagnostics, and excludes Vulkan host readback staging buffers from `Device::bytes_` accounting.
+- **Startup probe, RADV & INI hardening**: cheap GPU probe borrows live host `VkInstance`/`VkPhysicalDevice`, selftest shader switches to static push-constant indexing for Mesa RADV 26.2.8, code-review `#3` fixes (credits to `[@MatheusFerreiraS](https://github.com/MatheusFerreiraS)`), and `Ini::set()` inserts new keys right after the last valid entry of the target section (with default `Language =` uncommented) instead of appending below trailing `;[Debug]` comments.
+- **Carries forward `v0.1.7.1plus6` platform foundations**: keeps `ReShade Full Add-on` hardware sampler restoration, default Vulkan host `both-direct` zero-copy pass-through, native **OptiScaler v0.10 nightly** integration (`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` + zero-hook CJK fonts), and `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` support. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates.
 
 It continues to integrate upstream **v0.1.7** (including fixed RDNA4 ACO routing, RX 7000 / RDNA3 `shaders-gfx11` support, and a unified Windows + Linux Wine / Proton Mesa RADV >= 26.3 release), while retaining GPU resource lifetime protections and performance/VRAM optimizations. See **[v017plus-speed-quality-eval.en.md](docs/test-evidence/v017plus-speed-quality-eval.en.md)** ([简体中文](docs/test-evidence/v017plus-speed-quality-eval.md)) for the full v0.1.7plus speed, image quality, and VRAM evaluation, and [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md) for Stage 10 validation evidence; historical figures for earlier versions are retained at the bottom.
 
@@ -30,7 +31,7 @@ Upstream OpenRR builds as an external `OpenNrRrRuntime.dll` by default and requi
 
 #### Network modes, performance, and VRAM overview (RX 9070 XT, `v0.1.7plus`)
 
-Switch live at runtime from OptiScaler's `PLUGINS -> OpenRR` tab or via `[OpenRR] Mode` (`new` / `fast` / `legacy`) in `openrr-amd.ini` (on first launch, `New` and `Fast` pipelines compile in the background while output falls back to `Legacy` until ready):
+Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` / `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `openrr-amd.ini` (`v0.1.8plus` defaults to `Standard + Balanced`; legacy `Mode = fast` auto-migrates to `Standard + Performance`). Historical `v0.1.7plus` reference baselines:
 
 | Mode | 1080p Quality | 1440p Quality | 4K Quality | Speedup vs Official `v0.1.7` (`3×ABBA`) | Quality vs RTX 5090 (47-Frame Mean `PSNR_01` / Reinhard) |
 |---|---|---|---|---|---|
@@ -91,15 +92,16 @@ Use the **[dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-projec
 
 > When upgrading from `<= v0.1.7plus6`, remove any leftover `openrr-ngx-host.dll` from the game directory, clear any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`, and replace `openrr-amd.ini` with the new file from the archive.
 
-Place the build artifacts (the 440-file unified `stage/` package, or extract `dist/OpenRR-v0.1.7.1plus6-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
+Place the build artifacts (the 434-file unified `stage/` package, or extract `dist/OpenRR-v0.1.8plus-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
 
 | File / directory | Destination relative to `OptiScaler.ini` |
 |---|---|
 | `openrr-amd.asi` | `OptiScaler/plugins/openrr-amd.asi` |
 | `openrr-amd.ini` | `openrr-amd.ini` |
-| `openrr-amd/shaders/*.spv` | `openrr-amd/shaders/*.spv` (`109` `.spv` files) |
+| `openrr-amd/shaders/*.spv` | `openrr-amd/shaders/*.spv` (`113` `.spv` files) |
 | `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
-| `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `103` deduplicated `.nrp` files (covering all `109` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
+| `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `96` deduplicated `.nrp` files (covering all `113` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
+| `openrr-amd/patches/*.onrwdiff` | `openrr-amd/patches/*.onrwdiff` (`4` `ONRWDIFF1` delta patches for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
 | `openrr-amd/lang/`, `openrr-amd/OpenRR_*.{txt,md}` | `openrr-amd/lang/` (translations & `fonts/`) plus `OpenRR_LICENSE.txt`, `OpenRR_NOTICE.txt`, and `OpenRR_THIRD_PARTY.md` inside `openrr-amd/` |
 | `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
 

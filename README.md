@@ -11,11 +11,12 @@
 
 ---
 
-当前发行版本 **v0.1.7.1plus6** 基于 **v0.1.7.1plus5**（ReShade Full Add-on 硬件历史采样器恢复、`R9G9B9E5`/`B8G8R8X8` Direct 扩展与 `310.9.16.0` 支持）构建，重点强化 **HDR 与长距离注意力画质**、**`d3d_enc0_attr` Wave64 调度优化** 及 **抓帧与回读可靠性**：
-- **线性 HDR `pooled_history2_lt` 与非对称 `enc0` `LT_FAR1=3`**：将 `pooled_history2_lt` 改为代数化简的纯 FP32 线性空间均值（`LT_PH2_FASTLIN` + `--precision-native-only`，消去 FP64 除法与冗余偏移，几乎零耗时成本），并在 `New` 模式下将 `enc0_stage_32_64` 的 Head 1 视野放开至 `LT_FAR=2, LT_FAR1=3`（`Fast` 模式保持 `LT_FAR=2, LT_FAR1=2` 不变）。RX 9070 XT 对比 RTX 5090 `310.9.1.0` Preset F 实测：**HDR 场景（`Q_S2`）在 `New` 上稳态提升 `+1.50 dB`（末帧 `f063` 提升 `+2.35 dB`），`Fast` 同步提升 `+1.01 dB`**，同时 `New` 在常规与运动场景再获 `+0.32 dB` / `+0.25 dB` 增益。
-- **`d3d_enc0_attr` 启用 Wave64（`0-ULP`）**：离线 ACO 打包为 `d3d_enc0_attr_f_{lt,lx,w_lt,w_lx}` 启用 Wave64（`VGPR 96 -> 72`、`0` spill、`100% 0-ULP` 逐位一致，4K Quality `New=1` 实测 `-30.8 ± 14.6 µs`）。
-- **离线抓帧异步写盘与 D3D12/Vulkan 回读加固**：将 `[Debug]` 离线帧捕获写盘卸载到后台线程并抑制抓帧卡顿触发的误判 `stale_history` 重置，同步加固 D3D12/Vulkan 直通状态生命周期与 GPU 回读同步。
-- **沿用 `v0.1.7.1plus5` 核心性能与平台基础**：保留 `ReShade Full Add-on` 设备解包与共存兼容、默认 Vulkan Host `both-direct` 零拷贝直通、Wave F Sprint 5 / 5.1 RDNA4 提速、原生适配 **OptiScaler v0.10 nightly**（`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` 标签页 + 零 Hook CJK 字体）、跨游戏 `.nrb` ABI 隔离与 `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` 支持。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
+当前发行版本 **v0.1.8plus**（非商用 ASI 独立预发布版）在 **v0.1.7.1plus6** 基础上整合了 **Wave G 5 档性能预设（Mode 5 半带宽复用 + 4-Dec HeadFA + `ONRWDIFF1` 零权重增量补丁）**、**S12b + Wave64 提速**、**抓帧自定义与显存诊断** 及多项兼容性修复：
+- **双行联动 UI 与 5 档标准预设（`Standard` + `Preset`，默认 `Balanced`）**：在 OptiScaler `PLUGINS -> OpenRR` 将模式改为 **Network Mode**（`Standard` / `Legacy`）+ **Performance Preset**（`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`）；内含 `Mode 5` 半带宽时域复用（`L2–L5`）、RDNA4 共存 `4-Dec HeadFA` 内核（`*_f_hfa_lt.spv`）及 4 个零原文权重泄露的自包含 `ONRWDIFF1` 增量补丁（`q3c` / `p3_1` / `q4a_v2` / `q6b`，严格 SHA-256 Fail-closed 内存重建、不写盘）；旧版 INI 的 `Mode = fast`（未显式设 `Preset` 时）自动平滑迁移为 `Standard + Performance`。
+- **S12b 零训练快速栈与 `p3a_wave64_aux` Wave64 辅助内核**：启用 `C=32` `LT_GELU=0.31`、`LT_W2_WOUT8`、`LT_XOUT_F32`、`LT_POST_W16=1 / LT_POST_CUM=0.80` 与 5 个辅助内核 Wave64（0-ULP），4K Quality 相比此前基线再省 **`~504 µs`**（`~9.50 ms`）且零额外显存占用。
+- **离线抓帧与显存诊断强化**：新增 `[Debug] CaptureHotkey`（单键或 2–4 键组合，默认 `Ctrl+Shift+F9`）并将 `[openrr capture]` 日志输出到 `openrr-amd.log`；`VRAM:` 日志新增待回收上下文总 MB 与 64-sweep 一次性阻塞项定位，并修复 Vulkan 将 host readback 暂存缓冲计入 `bytes_` 导致待回收 MB 虚高的问题。
+- **探测、RADV 与 INI 修复**：启动轻量 GPU 探测优先复用宿主已有 `VkInstance`/`VkPhysicalDevice`，修复 Mesa RADV 26.2.8 自检着色器静态索引问题，合入代码审阅 `#3` 修复（致谢 `[@MatheusFerreiraS](https://github.com/MatheusFerreiraS)`），并修复 `Ini::set()` 将新键直接追插到 `[OpenRR]` 末尾有效行之后（同时默认模板放开 `Language =`），防止覆盖/写进末尾 `;[Debug]` 段。
+- **沿用核心平台能力**：继续保留 `ReShade Full Add-on` 硬件采样器恢复、默认 Vulkan Host `both-direct` 零拷贝直通、**OptiScaler v0.10 nightly** 原生集成（`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` + 零 Hook CJK 字体）及 `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` 支持。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
 
 同时继续完整整合上游 **v0.1.7**（含 RDNA4 固定 ACO 路线、RX 7000 / RDNA3 `shaders-gfx11` 路径，以及通用 Windows + Linux Wine / Proton 系统 Mesa RADV >= 26.3 原生支持），并保留本分支的 GPU 资源生命周期保护与性能/显存优化。v0.1.7plus 完整速度、画质与显存实测对比见 **[v017plus-speed-quality-eval.md](docs/test-evidence/v017plus-speed-quality-eval.md)**（[English](docs/test-evidence/v017plus-speed-quality-eval.en.md)），Stage 10 审计与复测证据见 [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md)，旧版本历史验证记录保留于文末表格。
 
@@ -29,7 +30,7 @@
 
 #### 三档网络模式与实测表现（RX 9070 XT，`v0.1.7plus`）
 
-可在 OptiScaler 主菜单 `PLUGINS -> OpenRR` 标签页或 `openrr-amd.ini` 的 `[OpenRR] Mode`（`new` / `fast` / `legacy`）中实时无感切换（首次启动在后台编译 `New` / `Fast` 管线，就绪前暂以 `Legacy` 过渡）：
+可在 OptiScaler 主菜单 `PLUGINS -> OpenRR` 标签页或 `openrr-amd.ini` 的 `[OpenRR] Mode`（`standard` / `legacy`）+ `Preset`（`full` / `quality` / `balanced` / `performance` / `ultra_performance`）中切换（`v0.1.8plus` 默认 `Standard + Balanced`；旧配置 `Mode = fast` 将自动平滑迁移为 `Standard + Performance`）。下表保留 `v0.1.7plus` 时代基准作历史对照：
 
 | 模式 | 1080p Quality | 1440p Quality | 4K Quality | 相对官方 `v0.1.7` 提速（`3×ABBA`） | 相对 RTX 5090 画质（47 帧均值 `PSNR_01` / Reinhard） |
 |---|---|---|---|---|---|
@@ -84,15 +85,16 @@
 
 > 从旧版本（`<= v0.1.7plus6`）升级前，请先删除游戏目录下旧版遗留的 `openrr-ngx-host.dll`（如曾安装），并清理 `OptiScaler.ini` 中手动设置的 `[Libraries] NvngxPath` 覆盖项；建议使用新版 `openrr-amd.ini`。
 
-将构建产物（共 `440` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.7.1plus6-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
+将构建产物（共 `434` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.8plus-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
 
 | 文件 / 目录 | 放置位置（相对于 `OptiScaler.ini` 所在目录） |
 |---|---|
 | `openrr-amd.asi` | `OptiScaler\plugins\openrr-amd.asi` |
 | `openrr-amd.ini` | `openrr-amd.ini` |
-| `openrr-amd\shaders\*.spv` | `openrr-amd\shaders\*.spv`（共 `109` 个 `.spv`） |
+| `openrr-amd\shaders\*.spv` | `openrr-amd\shaders\*.spv`（共 `113` 个 `.spv`） |
 | `openrr-amd\shaders-gfx11\*.spv` | `openrr-amd\shaders-gfx11\*.spv`（共 `109` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
-| `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `103` 份去重 `.nrp`（覆盖全部 `109` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
+| `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `96` 份去重 `.nrp`（覆盖全部 `113` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
+| `openrr-amd\patches\*.onrwdiff` | `openrr-amd\patches\*.onrwdiff`（4 个 `ONRWDIFF1` 预设增量补丁，用于 `Quality` / `Balanced` / `Performance` / `Ultra Performance`） |
 | `openrr-amd\lang\`、`openrr-amd\OpenRR_*.{txt,md}` | `openrr-amd\lang\`（多语言与 `fonts\`），以及包内随附的 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt`、`OpenRR_THIRD_PARTY.md` |
 | `nvngx_dlssd.dll`（**310.9.1 / 310.9.16**） | 游戏目录或 `openrr-amd\nvngx_dlssd.dll` |
 
