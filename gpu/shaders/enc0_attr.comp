@@ -196,6 +196,8 @@ float sqrt_c(float x) {
 #endif
 
 ivec2 clampi(ivec2 p, ivec2 sz) { return clamp(p, ivec2(0), sz - 1); }
+// Double-folded mirror index without repeating the edge: matches single fold for n >= 17 and stays in [0, n) for tiny n <= 16.
+int reflect_i(int i, int n) { int m = max(2 * n - 2, 0); i = abs(i); i = abs(min(i, m - i)); return max(min(i, m - i), 0); }
 uint pix(ivec2 p) { return uint(p.y * pc.size.x + p.x); }
 // the disocclusion mask and the SSS guide (r32f): a buffer, or with bit 63 the game's view (index in bits 0..7, origin
 // x | y << 16 in bits 8..39) through the ingest's conversion (NaN -> 0, with bit 40 clamped to 0..1)
@@ -518,12 +520,11 @@ void main() {
     uint gid = uint(X.y * W + X.x);
     int x0_ = int(tx * ATTR_TILE_W), x1_ = x0_ + int(ATTR_TILE_W - 1u);
     int y0_ = int(ty * ATTR_TILE_H), y1_ = y0_ + int(ATTR_TILE_H - 1u);
-    int sx0_ = x0_ < pc.size.x ? x0_ : 2 * pc.size.x - 2 - x0_;
-    int sx1_ = x1_ < pc.size.x ? x1_ : 2 * pc.size.x - 2 - x1_;
-    int sy0_ = y0_ < pc.size.y ? y0_ : 2 * pc.size.y - 2 - y0_;
-    int sy1_ = y1_ < pc.size.y ? y1_ : 2 * pc.size.y - 2 - y1_;
-    int bx0_ = min(sx0_, sx1_);
-    int by0_ = min(sy0_, sy1_);
+    int mx_ = max(2 * pc.size.x - 2, 0), my_ = max(2 * pc.size.y - 2, 0);
+    int sx0_ = reflect_i(x0_, pc.size.x), sx1_ = reflect_i(x1_, pc.size.x);
+    int sy0_ = reflect_i(y0_, pc.size.y), sy1_ = reflect_i(y1_, pc.size.y);
+    int bx0_ = (pc.size.x <= int(ATTR_TILE_W) || (x0_ <= mx_ && mx_ <= x1_)) ? 0 : min(sx0_, sx1_);
+    int by0_ = (pc.size.y <= int(ATTR_TILE_H) || (y0_ <= my_ && my_ <= y1_)) ? 0 : min(sy0_, sy1_);
 #else
     uint gid = gl_GlobalInvocationID.x;
     int W = pc.pad.x;
@@ -532,7 +533,7 @@ void main() {
 #endif
     float expo = pc.expo.v[0];
     // DFN image: exposed colour, NaN -> 0, at most 65504; padded rows mirror at the image height
-    ivec2 S = ivec2(X.x < pc.size.x ? X.x : 2 * pc.size.x - 2 - X.x, X.y < pc.size.y ? X.y : 2 * pc.size.y - 2 - X.y);
+    ivec2 S = ivec2(reflect_i(X.x, pc.size.x), reflect_i(X.y, pc.size.y));
 #ifdef LT_ATTR_LATE
     // every store of the thread at its end: a load from a uniform address (the guide table, the parameter block) after a
     // store is a load per lane with its wait, before any store it is a scalar load
