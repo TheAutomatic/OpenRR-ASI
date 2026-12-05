@@ -8298,8 +8298,30 @@ static int test_debug_capture_config() {
         std::ifstream f(ini_path, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(f)), {});
         if (text.find("Ctrl + Shift + F9") == std::string::npos || text.find(";[Debug]") == std::string::npos ||
-            text.find("\nLanguage =\n") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] hotkey guide or uncommented Language =\n");
+            text.find("\nLanguage =\n") == std::string::npos ||
+            text.find("Mode = standard") == std::string::npos || text.find("Preset = full") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] guide, training mode/preset hint, or uncommented Language =\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+    }
+    // 1b. Capture runtime mode/preset metadata packing & clean training classification
+    {
+        const uint32_t clean_meta = onr::pack_capture_meta(0u, false, false, 0u, 0u, true, false);
+        const uint32_t legacy_meta = onr::pack_capture_meta(0u, false, false, 0u, 0u, false, false);
+        const uint32_t bal_meta = onr::pack_capture_meta(2u, true, true, 5u, 4u, true, false);
+        const uint32_t lx_meta = onr::pack_capture_meta(0u, false, false, 0u, 0u, true, true);
+        if (!onr::capture_meta_is_clean_training(clean_meta) ||
+            onr::capture_meta_is_clean_training(legacy_meta) ||
+            onr::capture_meta_is_clean_training(bal_meta) ||
+            onr::capture_meta_is_clean_training(lx_meta) ||
+            onr::capture_meta_is_clean_training(0u) ||
+            (bal_meta & onr::kCapMetaPresetMask) != 2u ||
+            ((bal_meta >> onr::kCapMetaDeepModeShift) & 0xFu) != 5u ||
+            ((bal_meta >> onr::kCapMetaDeepLevelShift) & 0xFu) != 4u ||
+            std::strcmp(onr::capture_preset_name(2u), "balanced") != 0) {
+            std::fprintf(stderr, "FAIL: capture_meta pack/classify mismatch (clean=0x%x legacy=0x%x bal=0x%x lx=0x%x)\n",
+                         clean_meta, legacy_meta, bal_meta, lx_meta);
             std::filesystem::remove_all(dir, ec);
             return 1;
         }

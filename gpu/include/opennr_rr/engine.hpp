@@ -121,6 +121,51 @@ struct ParsedCaptureHotkey {
     bool used_fallback = false;
 };
 
+// Packed runtime mode/preset metadata stored in CapHeader::capture_meta (offset 120, previously reserved0[0]).
+// Bit 8 (kCapMetaValidBit) distinguishes v0.1.8plus2+ captures from legacy ONRCAP01 files where reserved0[0] == 0.
+constexpr uint32_t kCapMetaPresetMask     = 0xFFu;
+constexpr uint32_t kCapMetaValidBit       = 1u << 8;
+constexpr uint32_t kCapMetaPatchBit       = 1u << 9;
+constexpr uint32_t kCapMetaHeadFaBit      = 1u << 10;
+constexpr uint32_t kCapMetaDeepModeShift  = 11u;   // 4 bits (0..15)
+constexpr uint32_t kCapMetaDeepLevelShift = 15u;   // 4 bits (0..15)
+constexpr uint32_t kCapMetaStandardBit    = 1u << 19; // 1 = Standard (_lt active), 0 = Legacy
+constexpr uint32_t kCapMetaLxBit          = 1u << 20; // 1 = Experimental _lx active
+
+inline uint32_t pack_capture_meta(uint32_t active_preset, bool patch_applied, bool headfa_active,
+                                  uint32_t deep_mode, uint32_t deep_level, bool standard_mode, bool lx_mode) {
+    return (active_preset & kCapMetaPresetMask) | kCapMetaValidBit |
+           (patch_applied ? kCapMetaPatchBit : 0u) |
+           (headfa_active ? kCapMetaHeadFaBit : 0u) |
+           ((deep_mode & 0xFu) << kCapMetaDeepModeShift) |
+           ((deep_level & 0xFu) << kCapMetaDeepLevelShift) |
+           (standard_mode ? kCapMetaStandardBit : 0u) |
+           (lx_mode ? kCapMetaLxBit : 0u);
+}
+
+inline bool capture_meta_is_clean_training(uint32_t meta) {
+    if ((meta & kCapMetaValidBit) == 0u) return false;
+    const uint32_t preset = meta & kCapMetaPresetMask;
+    const uint32_t dmode = (meta >> kCapMetaDeepModeShift) & 0xFu;
+    return (meta & kCapMetaStandardBit) != 0u &&
+           (meta & kCapMetaLxBit) == 0u &&
+           preset == 0u &&
+           (meta & kCapMetaPatchBit) == 0u &&
+           (meta & kCapMetaHeadFaBit) == 0u &&
+           dmode == 0u;
+}
+
+inline const char* capture_preset_name(uint32_t preset) {
+    switch (preset) {
+    case 0u: return "full";
+    case 1u: return "quality";
+    case 2u: return "balanced";
+    case 3u: return "performance";
+    case 4u: return "ultra_performance";
+    default: return "unknown";
+    }
+}
+
 void set_capture_config(const CaptureConfig& cfg);
 CaptureConfig get_capture_config();
 void set_capture_log_cb(void (*cb)(const char*));
@@ -208,6 +253,11 @@ public:
     // LT_ENGINE_DEEP belongs to the experimental level: off until the runtime asks (ONR_RR_DEEP turns it on by itself)
     void set_deep_on(bool on) { deep_on_ = on; }
     void set_headfa_4dec(bool on) { headfa_4dec_ = on; }
+    void set_capture_runtime_meta(uint32_t active_preset, bool patch_applied, bool lx_active) {
+        cap_.meta_preset = active_preset;
+        cap_.meta_patch = patch_applied;
+        cap_.meta_lx = lx_active;
+    }
     int deep_mode() const { return deep_mode_; }
     int deep_level() const { return deep_level_; }
     int deep_period() const { return deep_period_; }
@@ -315,7 +365,8 @@ private:
         float depth_sign;
         uint32_t attr_stride_bytes;
         uint32_t blob_count;
-        uint32_t reserved0[2];
+        uint32_t capture_meta;
+        uint32_t reserved0;
         CapBlobDesc blobs[12];
         uint8_t reserved1[192];
     };
@@ -360,6 +411,9 @@ private:
         uint32_t reported_clips = 0;
         uint32_t last_reported_clip_id = 0;
         uint32_t last_reported_written = 0;
+        uint32_t meta_preset = 0;
+        bool meta_patch = false;
+        bool meta_lx = false;
         int active_slot = -1;
         CapSlot ring[kCapRing];
         std::unique_ptr<CapIo> io;

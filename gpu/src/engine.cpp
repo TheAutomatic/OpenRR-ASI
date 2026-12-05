@@ -2033,11 +2033,30 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
                 cap_.io->recording = true;
                 recording = true;
             }
+            const bool deep_active = frame_lite_ && deep_on_ && deep_mode_ != 0;
+            const uint32_t dmode = deep_active ? uint32_t(deep_mode_) : 0u;
+            const uint32_t dlvl = deep_active ? uint32_t(deep_level_) : 0u;
+            const bool hfa_active = frame_lite_ && headfa_4dec_ && lk_ != nullptr;
+            const uint32_t cap_meta =
+                pack_capture_meta(cap_.meta_preset, cap_.meta_patch, hfa_active, dmode, dlvl, frame_lite_, cap_.meta_lx);
+            const char* mode_lbl = frame_lite_ ? (cap_.meta_lx ? "standard-lx" : "standard") : "legacy";
+            const char* preset_lbl = capture_preset_name(cap_.meta_preset);
             char msg[512];
-            std::snprintf(msg, sizeof msg, "[openrr capture] clip_%04u start (%ux%u -> %ux%u, frames=%u, ref=%d, est=%.2f GiB) -> %s\n",
-                          cap_.clip_id, render_.x, render_.y, output_.x, output_.y, cap_.clip_frames, cap_.ref_mode,
-                          double(est_bytes) / double(1024ull * 1024ull * 1024ull), cap_.active_clip_dir.c_str());
+            std::snprintf(
+                msg, sizeof msg,
+                "[openrr capture] clip_%04u start (%ux%u -> %ux%u, frames=%u, ref=%d, mode=%s, preset=%s, patch=%d, headfa4=%d, deep=%u:L%u, est=%.2f GiB) -> %s\n",
+                cap_.clip_id, render_.x, render_.y, output_.x, output_.y, cap_.clip_frames, cap_.ref_mode, mode_lbl,
+                preset_lbl, cap_.meta_patch ? 1 : 0, hfa_active ? 1 : 0, dmode, dlvl,
+                double(est_bytes) / double(1024ull * 1024ull * 1024ull), cap_.active_clip_dir.c_str());
             cap_debug_log(msg);
+            if (!capture_meta_is_clean_training(cap_meta)) {
+                char note[384];
+                std::snprintf(
+                    note, sizeof note,
+                    "[openrr capture] note: recording with mode=%s preset=%s (for clean training captures, set Mode = standard and Preset = full; keep current settings only for bug reproduction)\n",
+                    mode_lbl, preset_lbl);
+                cap_debug_log(note);
+            }
 #ifdef _WIN32
             if (cap_.start_frame < 0) Beep(880, 70);
 #endif
@@ -2175,6 +2194,14 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
     s.hdr.depth_sign = f.depth_sign;
     s.hdr.attr_stride_bytes = attr_stride;
     s.hdr.blob_count = 0;
+    {
+        const bool deep_active = frame_lite_ && deep_on_ && deep_mode_ != 0;
+        const uint32_t dmode = deep_active ? uint32_t(deep_mode_) : 0u;
+        const uint32_t dlvl = deep_active ? uint32_t(deep_level_) : 0u;
+        const bool hfa_active = frame_lite_ && headfa_4dec_ && lk_ != nullptr;
+        s.hdr.capture_meta =
+            pack_capture_meta(cap_.meta_preset, cap_.meta_patch, hfa_active, dmode, dlvl, frame_lite_, cap_.meta_lx);
+    }
 
     s.clip_dir = cap_.active_clip_dir;
     s.serial = 0;

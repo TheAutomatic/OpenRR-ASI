@@ -1551,6 +1551,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
         c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat);
         c->engine.set_fp8_ok(c->dev.info().fp8_coopmat);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false);
         if (getenv("ONR_RR_NO_SAMPLER")) c->engine.set_history_sampler(false);   // measurements
         c->engine_ready = true;
         c->gpu_hist.clear();
@@ -1561,6 +1562,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->gpu_clean_ms = 0;
         c->state = ONR_RR_STATE_READY;
         c->set_message("ready");
+        if (!c->lite_want && get_capture_config().enabled) {
+            g_log("[openrr capture] note: active mode=legacy (for clean training captures, set Mode = standard and Preset = full; keep Legacy only for bug reproduction)");
+        }
     } else if (c->state != ONR_RR_STATE_FAILED && !c->building && !c->built && !c->small_view) {
         start_build(c);
     }
@@ -1583,6 +1587,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
         c->engine.set_lite_on(use_lite);
         c->engine.set_headfa_4dec(use_hfa4);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx);
         const bool env_deep_override = (getenv("ONR_RR_DEEP") != nullptr);
         if (!env_deep_override) {
             if (lx) {
@@ -1610,6 +1615,10 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
                   c->preset_note.empty() ? "" : ", ",
                   c->preset_note.c_str(),
                   (unsigned long long)c->frames);
+            if (get_capture_config().enabled && (c->active_preset != ONR_RR_PRESET_FULL || c->patch_applied)) {
+                g_log("[openrr capture] note: active preset=%s (for clean training captures, set Mode = standard and Preset = full; keep current preset only for bug reproduction)",
+                      preset_name(c->active_preset));
+            }
         }
         if (c->lite_want && c->lx_logged != int(lx)) {
             c->lx_logged = lx;
@@ -1618,6 +1627,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         if (c->lite_logged != c->lite_want) {
             c->lite_logged = c->lite_want;
             g_log("fast mode %s at frame %llu", c->lite_logged ? "on" : "off", (unsigned long long)c->frames);
+            if (get_capture_config().enabled && !c->lite_logged) {
+                g_log("[openrr capture] note: active mode=legacy (for clean training captures, set Mode = standard and Preset = full; keep Legacy only for bug reproduction)");
+            }
         }
     }
     if (network && (c->engine.render().x != render.x || c->engine.render().y != render.y || c->engine.output().x != c->out_size.x ||
