@@ -650,11 +650,15 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
             for (auto& i : hist_img_) dev_->destroy(i);
             for (auto& h : hist_) if (h.addr) dev_->destroy(h);
         }
+        dev_->begin_batch();
         struct BatchScope {
             Gpu* d;
-            ~BatchScope() { if (d) d->end_batch(); }
+            ~BatchScope() {
+                if (d) {
+                    try { d->end_batch(); } catch (...) {}
+                }
+            }
         } batch{dev_};
-        dev_->begin_batch();
         if (fast_) {
             arena_ = S(fast_layout(apad, arp, ip, 0));
         } else {
