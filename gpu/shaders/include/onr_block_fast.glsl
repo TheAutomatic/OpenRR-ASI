@@ -862,7 +862,7 @@ void main() {
         [[unroll]] for (uint it = 0u; it < 8u; ++it) {
             bool own;
             ivec2 p = token_pixel(int(r0 + (ln >> 4) + 2u * it), win, own);
-            int sy = p.y < pc.img_h ? p.y : 2 * pc.img_h - 2 - p.y, sx = p.x < pc.img_w ? p.x : 2 * pc.img_w - 2 - p.x;
+            int sy = reflect_i(p.y, pc.img_h), sx = reflect_i(p.x, pc.img_w);
             ns[it] = uint(pc.lut.v[lb + uint((p.y & 15) * 16 + (p.x & 15))]);
             h4s[it] = f16vec4(0.0hf);
             if (k4 < 44u) h4s[it] = av.v[(uint(sy * pc.img_w + sx) * 48u + k4) >> 2];

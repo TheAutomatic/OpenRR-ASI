@@ -498,8 +498,9 @@ uint e4m3_out(float16_t x) {
 }
 
 // mirror index without repeating the edge: pad >= 32 keeps C < 128 levels (size >= 8, lo_size >= 4) within one fold
-// even at 1x1 render; deeper C >= 128 levels fold twice without control-flow branches so tiny levels stay in [0, n)
-#if ENC_C < 128
+// even at 1x1 render; deeper C >= 128 levels and ENC_EMBED (unpadded img_w/img_h <= 16) fold twice without control-flow
+// branches so tiny sizes stay in [0, n)
+#if ENC_C < 128 && !ENC_EMBED
 int reflect_i(int i, int n) { i = abs(i); return min(i, 2 * n - 2 - i); }
 #else
 int reflect_i(int i, int n) { int m = max(2 * n - 2, 0); i = abs(i); i = abs(min(i, m - i)); return max(min(i, m - i), 0); }
@@ -789,7 +790,7 @@ void main() {
         ivec2 p = token_pixel(int(t), win, own);
         float16_t v = 0.0hf;
         if (k < 43u) {
-            int sy = p.y < pc.img_h ? p.y : 2 * pc.img_h - 2 - p.y, sx = p.x < pc.img_w ? p.x : 2 * pc.img_w - 2 - p.x;
+            int sy = reflect_i(p.y, pc.img_h), sx = reflect_i(p.x, pc.img_w);
             float16_t h = pc.attr.v[uint(sy * pc.img_w + sx) * 48u + k];
             uint n = uint(pc.lut.v[pc.frame8 * 256u + uint((p.y & 15) * 16 + (p.x & 15))]) >> 9;
             uint b = uint(float16BitsToUint16(h)), m = b & 0xfc00u;
