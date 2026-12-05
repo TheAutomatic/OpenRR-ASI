@@ -163,7 +163,7 @@ typedef struct OnrRrCreateInfo {
 #define ONR_RR_CREATE_INFO_SIZE_V4 ((uint32_t)offsetof(OnrRrCreateInfo, preset))
 
 // The game's Vulkan device (ABI 5). Its instance must be Vulkan 1.3 or later and the device created with the create
-// info PrepareVkDevice gave; queue_family / queue_index: the queue FinishVkDevice named, which the host never uses.
+// info PrepareVkDevice gave; queue_family / queue_index name the runtime's queue.
 // The device must be idle when Destroy is called (no command buffer we recorded into still pending).
 typedef struct OnrRrVkDevice {
     uint32_t size;                 // sizeof(OnrRrVkDevice)
@@ -172,7 +172,14 @@ typedef struct OnrRrVkDevice {
     void* physical_device;         // VkPhysicalDevice
     void* device;                  // VkDevice
     uint32_t queue_family, queue_index;
+    // Both callbacks are required if the host also uses this queue. queue_lock returns ONR_RR_OK on success.
+    // queue_user must remain valid through Destroy.
+    void* queue_user;
+    int32_t (*queue_lock)(void* queue_user);
+    void (*queue_unlock)(void* queue_user);
 } OnrRrVkDevice;
+
+#define ONR_RR_VK_DEVICE_SIZE_V1 ((uint32_t)offsetof(OnrRrVkDevice, queue_user))
 
 // A texture of a Vulkan frame: OnrRrTexture.resource points to one (read during the call only), OnrRrTexture.state is
 // its VkImageLayout, left as it is. The NGX Vulkan resource's image view info, one mip level of one layer. With a view

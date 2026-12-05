@@ -1,6 +1,7 @@
 name: Package OpenRR OptiScaler Release
 
 on:
+  pull_request:
   push:
     tags:
       - 'v*'
@@ -66,7 +67,7 @@ jobs:
             ~/.cache/openrr-ci
             ~/src/mesa-deps
             ~/work/openrr-mesa-263-comparison
-          key: ubuntu2604-mesa263-v6-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}
+          key: ubuntu2604-mesa263-v6-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENRR_CJK_FONT_SHA256 || 'system-font' }}
           restore-keys: |
             ubuntu2604-mesa263-v6-
             ubuntu2604-mesa263-v5-
@@ -77,12 +78,10 @@ jobs:
         run: |
           extra_pkgs=()
           font_cache="$HOME/.cache/openrr-ci/NotoSansCJKsc-Regular.ttf"
-          if [ ! -f "$font_cache" ] || [ "$(wc -c < "$font_cache")" -le 5242880 ]; then
-            if [ -n "${OPENRR_CJK_FONT_URL:-}" ]; then
-              extra_pkgs+=(curl)
-            else
-              extra_pkgs+=(fonts-noto-cjk python3-fonttools)
-            fi
+          if [ -n "${OPENRR_CJK_FONT_URL:-}" ]; then
+            extra_pkgs+=(curl)
+          elif [ ! -f "$font_cache" ] || [ "$(wc -c < "$font_cache")" -le 5242880 ]; then
+            extra_pkgs+=(fonts-noto-cjk python3-fonttools)
           fi
           mesa_work="$HOME/work/openrr-mesa-263-comparison"
           if [ "${{ steps.mesa-cache.outputs.cache-hit }}" != "true" ] || \
@@ -101,6 +100,7 @@ jobs:
       - name: Prepare CI dependencies (Mesa 26.3.0, libdrm, CJK font)
         env:
           OPENRR_CJK_FONT_URL: ${{ vars.OPENRR_CJK_FONT_URL }}
+          OPENRR_CJK_FONT_SHA256: ${{ vars.OPENRR_CJK_FONT_SHA256 }}
         run: bash asi/build/ci/prepare_ci_deps.sh
 
       - name: Build OpenRR ASI, offline ACO records & release zip

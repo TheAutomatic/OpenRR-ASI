@@ -5,6 +5,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include "rr_pe_config.hpp"
+#include "rr_pe_log.hpp"
 #include "rr_lang.hpp"
 #include "rr_ini_edit.hpp"
 #include "rr_pe_d3d12_hook_policy.hpp"
@@ -24,10 +25,12 @@
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
 #include "opennr_rr/vk.hpp"
+#include "opennr_rr/weights.hpp"
 #include "rr_pal_binary.hpp"
 #include "vk_host.hpp"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <algorithm>
@@ -108,6 +111,27 @@ static int test_installed_data_paths() {
     return 0;
 }
 
+static int test_internal_vk_notifications() {
+    auto dev = reinterpret_cast<VkDevice>(uintptr_t{1});
+    auto pool = reinterpret_cast<VkCommandPool>(uintptr_t{2});
+    void* cmd = reinterpret_cast<void*>(uintptr_t{3});
+    const bool before = onr::vk_host_tracked();
+    {
+        onr::InternalVkScope scope;
+        OnrRrNotifyVkCommandBuffersAllocated(dev, pool, 1, &cmd);
+        OnrRrNotifyVkCommandBufferReset(cmd);
+        OnrRrNotifyVkCommandBuffersFreed(dev, pool, 1, &cmd);
+        OnrRrNotifyVkCommandPoolReset(dev, pool);
+        OnrRrNotifyVkCommandPoolDestroyed(dev, pool);
+    }
+    if (before || onr::vk_host_tracked()) {
+        std::fprintf(stderr, "FAIL: internal Vulkan lifecycle calls enabled host tracking\n");
+        return 1;
+    }
+    std::printf("[PASS] internal Vulkan lifecycle calls leave host tracking disabled\n");
+    return 0;
+}
+
 static int test_key_parsing() {
     // ---- R7 & R8: UTF-8 BOM + missing trailing newline in INI parser & editor ----
     {
@@ -167,6 +191,108 @@ static int test_key_parsing() {
         std::printf("[PASS] Item R7/R8 (UTF-8 BOM & missing trailing newline in load_config_file + Ini): Enabled='%s', appended Mode='%s'\n",
                     en_after.c_str(), mode_after.c_str());
     }
+    return 0;
+}
+
+static int test_ini_comment_and_edit_failure() {
+    namespace fs = std::filesystem;
+    using Ini = openrr::ini_edit::Ini;
+    const auto path = fs::temp_directory_path() / L"openrr-comments-test.ini";
+    struct Cleanup { fs::path path; ~Cleanup() { DeleteFileW(path.c_str()); } } cleanup{path};
+    DeleteFileW(path.c_str());
+    Ini creator(path);
+    if (creator.refresh() != Ini::Refresh::Missing) {
+        std::fprintf(stderr, "FAIL: missing INI was not distinguished from a failed read\n");
+        return 1;
+    }
+    creator.set("OpenRR", "Language", "ja ; Japanese");
+    creator.set("Debug", "CaptureDir", "D:\\C#\\caps;raw # comment");
+    if (!creator.save(false) || creator.refresh() != Ini::Refresh::Ready) {
+        std::fprintf(stderr, "FAIL: missing INI could not be created or refreshed unchanged\n");
+        return 1;
+    }
+    const auto path_u8 = openrr::u8::text(path);
+    char lang[32]{};
+    openrr::u8::profile("OpenRR", "Language", "", lang, sizeof lang, path_u8);
+    if (std::strcmp(lang, "ja") || creator.get("OpenRR", "Language") != "ja" ||
+        creator.get("Debug", "CaptureDir") != "D:\\C#\\caps;raw" ||
+        openrr::pe::load_config_file(path_u8).capture_dir != "D:\\C#\\caps;raw") {
+        std::fprintf(stderr, "FAIL: INI readers disagreed on whitespace-delimited comments\n");
+        return 1;
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "FAIL: could not lock INI for editor test\n");
+        return 1;
+    }
+    Ini locked(path);
+    const bool failed = locked.refresh() == Ini::Refresh::Failed;
+    locked.set("OpenRR", "Language", "en");
+    const bool saved = locked.save(false);
+    CloseHandle(h);
+    if (!failed || saved || locked.refresh() != Ini::Refresh::Ready || locked.get("OpenRR", "Language") != "ja") {
+        std::fprintf(stderr, "FAIL: INI edit after a failed read modified the existing file\n");
+        return 1;
+    }
+    std::printf("[PASS] INI readers agree on comments and editor cannot save after a failed read\n");
+    return 0;
+}
+
+static int test_config_open_failure() {
+    namespace fs = std::filesystem;
+    using namespace openrr::pe;
+    const auto path = fs::path(openrr::u8::wide(module_folder())) / L"openrr-amd.ini";
+    const auto backup = path.wstring() + L".test-backup";
+    const bool had_ini = fs::exists(path);
+    if (had_ini) {
+        if (!MoveFileW(path.c_str(), backup.c_str())) {
+            std::fprintf(stderr, "FAIL: could not back up INI for config test\n");
+            return 1;
+        }
+    }
+    struct RestoreIni {
+        const fs::path& path;
+        const std::wstring& backup;
+        bool had_ini;
+        ~RestoreIni() {
+            DeleteFileW(path.c_str());
+            if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+            touch_config();
+        }
+    } restore{path, backup, had_ini};
+
+    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=quality\n";
+    touch_config();
+    if (current_config().enabled || current_config().preset != 1) {
+        std::fprintf(stderr, "FAIL: could not load initial config\n");
+        return 1;
+    }
+    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=performance\n";
+    fs::last_write_time(path, fs::last_write_time(path) + std::chrono::seconds(2));
+    HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (locked == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "FAIL: could not lock config test INI\n");
+        return 1;
+    }
+    touch_config();
+    const auto retained = current_config();
+    CloseHandle(locked);
+    if (retained.enabled || retained.preset != 1) {
+        std::fprintf(stderr, "FAIL: unreadable INI replaced last good config\n");
+        return 1;
+    }
+    Sleep(510);
+    if (current_config().enabled || current_config().preset != 3) {
+        std::fprintf(stderr, "FAIL: config did not retry after INI became readable\n");
+        return 1;
+    }
+    fs::remove(path);
+    touch_config();
+    if (!current_config().enabled) {
+        std::fprintf(stderr, "FAIL: absent INI did not restore defaults\n");
+        return 1;
+    }
+    std::printf("[PASS] config retains last good INI on open failure, retries, and defaults when absent\n");
     return 0;
 }
 
@@ -723,6 +849,26 @@ static int test_d3d12_gpu_and_engine() {
                 live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
                 return 1;
             }
+            const bool prev_tracked = onr::d3d12_host_tracked();
+            struct RestoreTracked {
+                bool prev;
+                ~RestoreTracked() { onr::d3d12_test_set_host_tracked(prev); }
+            } restore_tracked{prev_tracked};
+            onr::d3d12_test_set_host_tracked(false);
+            bool untracked_ok = ser2 != 0 && !d3d.recording_retired(ser2);
+            for (uint32_t i = 0; untracked_ok && i < 140; ++i) {
+                const auto serial = d3d.bind(live_cl, i);
+                untracked_ok = serial != 0;
+                d3d.unbind();
+                if (i == onr::D3dDevice::kUntrackedAge - 2 || i == onr::D3dDevice::kUntrackedAge - 1)
+                    untracked_ok = untracked_ok && (d3d.recording_retired(ser2) == (i == onr::D3dDevice::kUntrackedAge - 1));
+            }
+            if (!untracked_ok || d3d.all_retired()) {
+                std::fprintf(stderr, "FAIL: untracked D3D12 recordings did not recycle slots at kUntrackedAge or retired the latest bind too early\n");
+                live_cl->Close(); live_cl->Release(); live_ca->Release(); dev->Release();
+                return 1;
+            }
+            std::printf("[PASS] untracked D3D12 list reused recording slots by kUntrackedAge over 140 binds without retiring the latest bind\n");
             onr::d3d12_note_allocator_released(live_ca);
             live_cl->Close();
             live_cl->Release();
@@ -5184,8 +5330,13 @@ static int test_stage10_final_audit() {
 static int test_stage10_r2_fixes() {
     namespace fs = std::filesystem;
     const char* spv_env = std::getenv("OPENRR_SPV_DIR");
-    const fs::path bdir = fs::path("C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR/build/v017-asi");
-    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage/openrr-amd/shaders");
+    wchar_t self_exe[MAX_PATH]{};
+    fs::path bdir = "build/asi";
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = fs::path(self_exe).parent_path();
+        if (fs::exists(exe_dir / "stage" / "openrr-amd" / "shaders")) bdir = exe_dir;
+    }
+    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage" / "openrr-amd" / "shaders");
     const fs::path stage_data = shader_dir.parent_path();
     const char* dlssd_env = std::getenv("OPENRR_DLSSD");
     const fs::path dlssd = (dlssd_env && *dlssd_env)
@@ -6584,6 +6735,7 @@ enum class MockMode {
     kRealGpuInfo,
 };
 std::atomic<bool> g_can_provide{false};
+int g_capability_checks = 0;
 std::atomic<MockMode> g_mode{MockMode::kNull};
 std::atomic<int> g_logs{0};
 std::string g_last_log;
@@ -6591,6 +6743,7 @@ void* g_other_fn = reinterpret_cast<void*>(uintptr_t(0x23456789));
 void* g_other_fn2 = reinterpret_cast<void*>(uintptr_t(0x3456789a));
 
 bool can_provide_cb() {
+    ++g_capability_checks;
     return g_can_provide.load(std::memory_order_acquire);
 }
 void log_cb(const char* msg) {
@@ -6726,18 +6879,26 @@ static int test_nvapi_gpu_info_fallback() {
         return 1;
     }
 
-    // can_provide=false must return underlying pointers (both placeholder and nullptr) untouched without wrapping.
+    // QueryInterface must not probe capability, even for missing or placeholder implementations.
     nvapi_test::g_can_provide.store(false, std::memory_order_release);
     nvapi_test::g_mode.store(nvapi_test::MockMode::kPlaceholderNoImpl, std::memory_order_release);
-    if (call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo) != reinterpret_cast<void*>(&nvapi_test::mock_placeholder_noimpl) ||
-        nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
-        std::fprintf(stderr, "FAIL: wrapped non-null GetGPUInfo when can_provide=false\n");
+    auto disabled_wrapper = reinterpret_cast<nv::PFN_NvApiGpuGetGpuInfo>(call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo));
+    if (nvapi_test::g_capability_checks != 0 || !disabled_wrapper) {
+        std::fprintf(stderr, "FAIL: GetGPUInfo QueryInterface evaluated capability or omitted the wrapper\n");
+        return 1;
+    }
+    if (disabled_wrapper(nullptr, &v2) != nv::kStatusNoImplementation ||
+        nvapi_test::g_capability_checks != 1 || nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
+        std::fprintf(stderr, "FAIL: disabled GetGPUInfo wrapper did not pass through placeholder result\n");
         return 1;
     }
     nvapi_test::g_mode.store(nvapi_test::MockMode::kNull, std::memory_order_release);
-    if (call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo) != nullptr ||
+    auto missing_wrapper = reinterpret_cast<nv::PFN_NvApiGpuGetGpuInfo>(call_qi(qi, nv::kInterfaceIdGpuGetGpuInfo));
+    if (!missing_wrapper || nvapi_test::g_capability_checks != 1 ||
+        missing_wrapper(nullptr, &v2) != nv::kStatusNoImplementation ||
+        nvapi_test::g_capability_checks != 2 ||
         nvapi_test::g_logs.load(std::memory_order_acquire) != 0) {
-        std::fprintf(stderr, "FAIL: wrapped null GetGPUInfo when can_provide=false\n");
+        std::fprintf(stderr, "FAIL: disabled GetGPUInfo wrapper did not report missing implementation\n");
         return 1;
     }
 
@@ -8194,6 +8355,95 @@ static int test_capture_stale_history_suppression() {
     return 0;
 }
 
+static int test_onrw_tensor_validation() {
+    constexpr size_t header = 144, meta = 16 * 24, entry = 64;
+    constexpr uint32_t tensor_count = 16 * 15 + 3;
+    constexpr uint32_t widths[] = {32, 64, 96, 128, 160, 160};
+    constexpr uint32_t attention[] = {64, 64, 128, 128, 256, 256};
+    std::vector<uint8_t> raw(header + meta + tensor_count * entry, 0);
+    auto put = [&](size_t off, auto value) { std::memcpy(raw.data() + off, &value, sizeof value); };
+    std::memcpy(raw.data(), "ONRW01", 6);
+    put(8, uint32_t(1));
+    put(16, tensor_count);
+    put(20, uint32_t(meta));
+    size_t dir = header + meta;
+    auto tensor = [&](const std::string& name, uint32_t count) {
+        std::memcpy(raw.data() + dir, name.data(), name.size());
+        put(dir + 36, count);
+        put(dir + 40, uint64_t(raw.size() - header));
+        put(dir + 48, uint64_t(count) * 2);
+        raw.resize(raw.size() + count * 2);
+        dir += entry;
+    };
+    for (uint32_t stage = 0; stage < 16; ++stage) {
+        const bool enc = stage < 6, up = stage >= 6 && stage < 11;
+        const uint32_t level = enc ? stage : (stage - 6) % 5;
+        const uint32_t c = widths[level], x = attention[level];
+        const uint32_t co = enc && level >= 1 && level <= 4 ? widths[level + 1] : 0;
+        const uint32_t cp = up ? widths[level + 1] : 0;
+        const uint32_t dfn = enc || (!up && level > 0) ? 16 : 0;
+        const size_t m = header + stage * 24;
+        put(m, c); put(m + 4, x); put(m + 8, co); put(m + 12, cp);
+        const std::string prefix = (enc ? "enc." : up ? "dec0." : "dec1.") + std::to_string(level);
+        tensor(prefix + ".b.in_a", c * x);
+        tensor(prefix + ".b.in_b", c * x);
+        tensor(prefix + ".b.out", c * x);
+        tensor(prefix + ".b.out_b", c);
+        tensor(prefix + ".b.fc1", 4 * c * c);
+        tensor(prefix + ".b.fc1_b", 4 * c);
+        tensor(prefix + ".b.fc2", 4 * c * c);
+        tensor(prefix + ".b.fc2_b", c);
+        tensor(prefix + ".b.bias", (x / 32) * 4096);
+        tensor(prefix + ".dfn_w", dfn * c);
+        tensor(prefix + ".dfn_b", dfn);
+        tensor(prefix + ".mrg_w", co ? co * 4 * c + (level == 1 ? 8192 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".mrg_b", co ? co + (level == 1 ? 64 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".up_w", 4 * c * cp);
+        tensor(prefix + ".up_b", cp ? 4 * c : 0);
+    }
+    const size_t embed_dir = dir;
+    tensor("embed_w", 6144);
+    tensor("embed_b", 96);
+    tensor("lut", 2048);
+    put(120, uint64_t(raw.size() - header));
+
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("openrr-weights-" + std::to_string(GetCurrentProcessId()) + ".onrw");
+    auto check = [&](size_t size, const char* expected_error) {
+        if (size && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data() + header,
+                               ULONG(size - header), raw.data() + 88, 32) != 0) return false;
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(raw.data()), size);
+        file.close();
+        onr::Weights weights;
+        std::string err;
+        const bool loaded = file && onr::build_weights_onrw(path.wstring(), weights, err);
+        fs::remove(path);
+        if (expected_error ? !loaded && err.find(expected_error) != std::string::npos
+                           : loaded && weights.embed_w.size() == 6144) return true;
+        std::fprintf(stderr, "FAIL: ONRW01 expected %s, got %s\n", expected_error ? expected_error : "valid weights",
+                     loaded ? "accepted weights" : err.c_str());
+        return false;
+    };
+    if (!check(raw.size(), nullptr) || !check(0, "ONRW01 buffer truncated")) return 1;
+    put(header + 4, uint32_t(96));
+    if (!check(raw.size(), "invalid ONRW01 stage dimensions")) return 1;
+    put(header + 4, uint32_t(64));
+    put(embed_dir + 40, uint64_t(raw.size() - header));
+    if (!check(raw.size(), "corrupt ONRW01 tensor bounds")) return 1;
+    put(embed_dir + 40, uint64_t(raw.size() - header - 2 * (6144 + 96 + 2048)));
+    put(header + meta + 36, uint32_t(32 * 64 - 1));
+    put(header + meta + 48, uint64_t(2 * (32 * 64 - 1)));
+    if (!check(raw.size(), "invalid ONRW01 tensor size: enc.0.b.in_a")) return 1;
+    put(header + meta + 36, uint32_t(32 * 64));
+    put(header + meta + 48, uint64_t(2 * 32 * 64));
+    put(embed_dir + 36, uint32_t(6143));
+    put(embed_dir + 48, uint64_t(6143 * 2));
+    if (!check(raw.size(), "invalid ONRW01 tensor size: embed_w")) return 1;
+    std::printf("[PASS] ONRW01 loads valid weights and rejects empty files, bad bounds, and wrong dimensions or tensor sizes\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -8212,9 +8462,14 @@ int main() {
         return 1;
     }
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
+    if (test_internal_vk_notifications() != 0) return 1;
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
+    if (test_ini_comment_and_edit_failure() != 0) return 1;
+    if (test_config_open_failure() != 0) return 1;
     if (test_language_loader() != 0) return 1;
+    if (test_onrw_tensor_validation() != 0) return 1;
+    if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;
     if (test_split_hardening_and_eligibility() != 0) return 1;
@@ -8223,7 +8478,6 @@ int main() {
     if (test_stage10_r2_fixes() != 0) return 1;
     if (test_d3d12_direct_hook_safety() != 0) return 1;
     if (test_d3d12_wrapper_compat() != 0) return 1;
-    if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_cross_plugin_coexist_helpers() != 0) return 1;
     if (test_wave_f_redteam_fixes() != 0) return 1;
     if (test_debug_capture_config() != 0) return 1;

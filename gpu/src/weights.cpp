@@ -408,6 +408,10 @@ bool parse_onrw01_buffer(const uint8_t* raw_data, size_t raw_size, const std::st
         if (hdr.format_ver != 1) throw std::runtime_error("unsupported ONRW01 version");
         if (hdr.meta_bytes != 16 * sizeof(OnrwStageMeta)) throw std::runtime_error("unexpected ONRW01 meta_bytes");
         if (raw_size - sizeof(OnrwHeader) != hdr.payload_bytes) throw std::runtime_error("ONRW01 payload size mismatch");
+        const size_t dir_end = size_t(hdr.meta_bytes) + size_t(hdr.tensor_count) * sizeof(OnrwDirEntry);
+        if (dir_end > hdr.payload_bytes)
+            throw std::runtime_error("ONRW01 directory out of bounds");
+        if (hdr.tensor_count != 16 * 15 + 3) throw std::runtime_error("unexpected ONRW01 tensor count");
 
         const uint8_t* payload = raw_data + sizeof(OnrwHeader);
         uint8_t digest[32] = {};
@@ -430,9 +434,15 @@ bool parse_onrw01_buffer(const uint8_t* raw_data, size_t raw_size, const std::st
             &tmp.dec0[0], &tmp.dec0[1], &tmp.dec0[2], &tmp.dec0[3], &tmp.dec0[4],
             &tmp.dec1[0], &tmp.dec1[1], &tmp.dec1[2], &tmp.dec1[3], &tmp.dec1[4],
         };
+        constexpr int attention_width[] = {64, 64, 128, 128, 256, 256};
         for (int i = 0; i < 16; ++i) {
             OnrwStageMeta sm{};
             std::memcpy(&sm, payload + size_t(i) * sizeof(OnrwStageMeta), sizeof sm);
+            const int level = i < 6 ? i : (i - 6) % 5;
+            const int co = i >= 1 && i <= 4 ? kWidth[level + 1] : 0;
+            const int cp = i >= 6 && i < 11 ? kWidth[level + 1] : 0;
+            if (sm.C != kWidth[level] || sm.X != attention_width[level] || sm.Co != co || sm.Cp != cp)
+                throw std::runtime_error("invalid ONRW01 stage dimensions: " + std::to_string(i));
             stages[i]->b.C = sm.C;
             stages[i]->b.X = sm.X;
             stages[i]->Co = sm.Co;
@@ -442,10 +452,7 @@ bool parse_onrw01_buffer(const uint8_t* raw_data, size_t raw_size, const std::st
             stages[i]->s98 = sm.s98;
         }
 
-        const size_t dir_end = size_t(hdr.meta_bytes) + size_t(hdr.tensor_count) * sizeof(OnrwDirEntry);
-        if (dir_end > hdr.payload_bytes)
-            throw std::runtime_error("ONRW01 directory out of bounds");
-        std::map<std::string, H16> tmap;
+        std::map<std::string, OnrwDirEntry> tmap;
         const uint8_t* dir_ptr = payload + hdr.meta_bytes;
         for (uint32_t i = 0; i < hdr.tensor_count; ++i) {
             OnrwDirEntry de{};
@@ -453,44 +460,50 @@ bool parse_onrw01_buffer(const uint8_t* raw_data, size_t raw_size, const std::st
             if (de.dtype != 0) throw std::runtime_error("unsupported ONRW01 tensor dtype");
             if (de.byte_size != uint64_t(de.elem_count) * 2 ||
                 de.offset_rel < dir_end ||
-                de.offset_rel + de.byte_size > hdr.payload_bytes) {
+                de.offset_rel > hdr.payload_bytes ||
+                de.byte_size > hdr.payload_bytes - de.offset_rel) {
                 throw std::runtime_error("corrupt ONRW01 tensor bounds");
             }
             std::string name(de.name, strnlen(de.name, sizeof de.name));
-            if (name.empty() || tmap.count(name)) throw std::runtime_error("invalid or duplicate ONRW01 tensor name");
-            H16 vec(de.elem_count);
-            if (de.byte_size) std::memcpy(vec.data(), payload + de.offset_rel, size_t(de.byte_size));
-            tmap[std::move(name)] = std::move(vec);
+            if (name.empty() || !tmap.emplace(std::move(name), de).second)
+                throw std::runtime_error("invalid or duplicate ONRW01 tensor name");
         }
 
-        auto take = [&](const std::string& key) -> H16 {
+        auto take = [&](const std::string& key, size_t count) -> H16 {
             auto it = tmap.find(key);
             if (it == tmap.end()) throw std::runtime_error("missing ONRW01 tensor: " + key);
-            return std::move(it->second);
+            const auto& de = it->second;
+            if (de.elem_count != count) throw std::runtime_error("invalid ONRW01 tensor size: " + key);
+            H16 vec(count);
+            if (de.byte_size) std::memcpy(vec.data(), payload + de.offset_rel, size_t(de.byte_size));
+            return vec;
         };
-        auto bind_stage = [&](StageWeights& st, const std::string& pfx) {
-            st.b.in_a = take(pfx + ".b.in_a");
-            st.b.in_b = take(pfx + ".b.in_b");
-            st.b.out = take(pfx + ".b.out");
-            st.b.out_b = take(pfx + ".b.out_b");
-            st.b.fc1 = take(pfx + ".b.fc1");
-            st.b.fc1_b = take(pfx + ".b.fc1_b");
-            st.b.fc2 = take(pfx + ".b.fc2");
-            st.b.fc2_b = take(pfx + ".b.fc2_b");
-            st.b.bias = take(pfx + ".b.bias");
-            st.dfn_w = take(pfx + ".dfn_w");
-            st.dfn_b = take(pfx + ".dfn_b");
-            st.mrg_w = take(pfx + ".mrg_w");
-            st.mrg_b = take(pfx + ".mrg_b");
-            st.up_w = take(pfx + ".up_w");
-            st.up_b = take(pfx + ".up_b");
+        auto bind_stage = [&](StageWeights& st, const std::string& pfx, bool enc, bool dfn, bool merge_in) {
+            const size_t c = st.b.C, x = st.b.X, co = st.Co, cp = st.Cp;
+            const size_t merge_w = co ? co * 4 * c : enc ? 16 : 0;
+            const size_t merge_b = co ? co : enc ? 16 : 0;
+            st.b.in_a = take(pfx + ".b.in_a", c * x);
+            st.b.in_b = take(pfx + ".b.in_b", c * x);
+            st.b.out = take(pfx + ".b.out", c * x);
+            st.b.out_b = take(pfx + ".b.out_b", c);
+            st.b.fc1 = take(pfx + ".b.fc1", 4 * c * c);
+            st.b.fc1_b = take(pfx + ".b.fc1_b", 4 * c);
+            st.b.fc2 = take(pfx + ".b.fc2", 4 * c * c);
+            st.b.fc2_b = take(pfx + ".b.fc2_b", c);
+            st.b.bias = take(pfx + ".b.bias", (x / 32) * 4096);
+            st.dfn_w = take(pfx + ".dfn_w", dfn ? 16 * c : 0);
+            st.dfn_b = take(pfx + ".dfn_b", dfn ? 16 : 0);
+            st.mrg_w = take(pfx + ".mrg_w", merge_w + (merge_in ? 4 * kWidth[0] * kWidth[1] : 0));
+            st.mrg_b = take(pfx + ".mrg_b", merge_b + (merge_in ? kWidth[1] : 0));
+            st.up_w = take(pfx + ".up_w", 4 * c * cp);
+            st.up_b = take(pfx + ".up_b", cp ? 4 * c : 0);
         };
-        for (int i = 0; i < 6; ++i) bind_stage(tmp.enc[i], "enc." + std::to_string(i));
-        for (int i = 0; i < 5; ++i) bind_stage(tmp.dec0[i], "dec0." + std::to_string(i));
-        for (int i = 0; i < 5; ++i) bind_stage(tmp.dec1[i], "dec1." + std::to_string(i));
-        tmp.embed_w = take("embed_w");
-        tmp.embed_b = take("embed_b");
-        tmp.lut = take("lut");
+        for (int i = 0; i < 6; ++i) bind_stage(tmp.enc[i], "enc." + std::to_string(i), true, true, i == 1);
+        for (int i = 0; i < 5; ++i) bind_stage(tmp.dec0[i], "dec0." + std::to_string(i), false, false, false);
+        for (int i = 0; i < 5; ++i) bind_stage(tmp.dec1[i], "dec1." + std::to_string(i), false, i != 0, false);
+        tmp.embed_w = take("embed_w", 64 * 64 + 32 * 64);
+        tmp.embed_b = take("embed_b", 64 + 32);
+        tmp.lut = take("lut", 2048);
         w = std::move(tmp);
         return true;
     } catch (const std::exception& e) {
@@ -867,6 +880,11 @@ bool build_weights_with_diff(const std::wstring& dll_path,
             }
             for (size_t i = 0; i < kOnrwHeaderMetaBytes; ++i) out[i] ^= body[pos + i];
             pos += kOnrwHeaderMetaBytes;
+            for (size_t i = 0; i < kStageMetaBytes; i += sizeof(OnrwStageMeta)) {
+                const uint8_t* dims = body.data() + pos + i;
+                if (std::any_of(dims, dims + offsetof(OnrwStageMeta, ls), [](uint8_t b) { return b != 0; }))
+                    throw std::runtime_error("ONRWDIFF1 cannot change stage dimensions");
+            }
             for (size_t i = 0; i < kStageMetaBytes; ++i) out[sizeof(OnrwHeader) + i] ^= body[pos + i];
             pos += kStageMetaBytes;
         }

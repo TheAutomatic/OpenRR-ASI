@@ -89,9 +89,13 @@ static int probe_tex(Ctx& c, const std::vector<uint16_t>& img, uint32_t w, uint3
     Image im = c.dev.create_image(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, bimg);
     VkSampler sn = c.dev.sampler(true, false), su = c.dev.sampler(true, true);
     c.dev.set_texture(0, im, sn);
-    c.dev.set_texture(1, im, su);
     struct { uint64_t uv, img, m, nat, q, raw; int32_t w, h; uint32_t n; uint32_t mode; } pc{buv.addr, bimg.addr, bm.addr, bn.addr, bq.addr,
                                                                                  braw.addr, int32_t(w), int32_t(h), n, 0};
+    c.dev.begin();
+    c.dev.dispatch(c.k["probe_tex"], &pc, sizeof pc, n / 256);
+    c.dev.submit();
+    c.dev.set_texture(0, im, su);
+    pc.mode = 2;
     c.dev.begin();
     c.dev.dispatch(c.k["probe_tex"], &pc, sizeof pc, n / 256);
     c.dev.submit();
@@ -142,9 +146,8 @@ static void probe_weights(Ctx& c) {
     Buffer bm = c.dev.create(size_t(n) * 8), bn = c.dev.create(size_t(n) * 8), bq = c.dev.create(size_t(n) * 8);
     Buffer braw = c.dev.create(size_t(n) * 16);
     Image im = c.dev.create_image(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, bimg);
-    VkSampler sn = c.dev.sampler(true, false), su = c.dev.sampler(true, true);
+    VkSampler sn = c.dev.sampler(true, false);
     c.dev.set_texture(0, im, sn);
-    c.dev.set_texture(1, im, sn);   // normalized for the raw output too
     struct { uint64_t uv, img, m, nat, q, raw; int32_t w, h; uint32_t n; uint32_t mode; } pc{
         buv.addr, bimg.addr, bm.addr, bn.addr, bq.addr, braw.addr, int32_t(w), int32_t(h), n, 1};
     c.dev.begin();
@@ -172,7 +175,6 @@ static void probe_weights(Ctx& c) {
            "q - trunc histogram [-3..4]: %d %d %d %d %d %d %d %d\n", not8, n, rnd, trn, hist[0], hist[1], hist[2], hist[3],
            hist[4], hist[5], hist[6], hist[7]);
     c.dev.destroy(sn);
-    c.dev.destroy(su);
     c.dev.destroy(im);
     for (Buffer* b : {&bimg, &buv, &bm, &bn, &bq, &braw}) c.dev.destroy(*b);
 }

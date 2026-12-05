@@ -314,11 +314,13 @@ struct AllocTrack {
 };
 std::mutex g_alloc_track_m;
 std::atomic<uint64_t> g_d3d_next_epoch{1};
-std::atomic<int> g_live_d3d_devices{0};
+int g_live_d3d_devices = 0;
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12CommandAllocator*> g_list_to_alloc;
 std::unordered_map<ID3D12GraphicsCommandList*, ID3D12GraphicsCommandList*> g_list_alias;
 std::unordered_set<ID3D12GraphicsCommandList*> g_list_native_registered;
 std::unordered_map<ID3D12CommandAllocator*, AllocTrack> g_alloc_epoch;
+// A host that never calls OnrRrNotifyD3d12* (e.g. 0.1.7 hosts): slots retire by age, as 0.1.7's ring did.
+std::atomic<bool> g_d3d_tracked{false};
 
 void query_list_allocator(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator*& out_alloc, uint64_t& out_alloc_epoch) {
     out_alloc = nullptr;
@@ -358,6 +360,7 @@ bool allocator_retired(ID3D12CommandAllocator* alloc, uint64_t rec_epoch) {
 }  // namespace
 
 void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!cl) return;
     // Canonicalize wrapper/proxy command lists to a shared native key before acquiring
     // g_alloc_track_m (never call QueryInterface while holding the lock).
@@ -377,6 +380,7 @@ void d3d12_note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator
 }
 
 void d3d12_note_list_released(ID3D12GraphicsCommandList* cl) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!cl) return;
     // cl is already destroyed (refcount reached 0): never call QueryInterface here; use g_list_alias.
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
@@ -405,20 +409,36 @@ void d3d12_note_list_released(ID3D12GraphicsCommandList* cl) {
 }
 
 void d3d12_note_allocator_reset(ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!alloc) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
     g_alloc_epoch[alloc] = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), false};
 }
 
 void d3d12_note_allocator_released(ID3D12CommandAllocator* alloc) {
+    g_d3d_tracked.store(true, std::memory_order_relaxed);
     if (!alloc) return;
     std::lock_guard<std::mutex> lock(g_alloc_track_m);
-    g_alloc_epoch[alloc] = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
+    auto track = g_alloc_epoch.find(alloc);
+    if (track != g_alloc_epoch.end()) {
+        if (g_live_d3d_devices == 0) g_alloc_epoch.erase(track);
+        else track->second = AllocTrack{g_d3d_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
+    }
     for (auto it = g_list_to_alloc.begin(); it != g_list_to_alloc.end();) {
         if (it->second == alloc) it = g_list_to_alloc.erase(it);
         else ++it;
     }
 }
+
+bool d3d12_host_tracked() {
+    return g_d3d_tracked.load(std::memory_order_relaxed);
+}
+
+#ifdef OPENRR_TEST_HOOKS
+void d3d12_test_set_host_tracked(bool tracked) {
+    g_d3d_tracked.store(tracked, std::memory_order_relaxed);
+}
+#endif
 
 D3dDevice::~D3dDevice() {
     if (q_ && fence_) wait_own();
@@ -432,13 +452,9 @@ D3dDevice::~D3dDevice() {
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     if (dev_) {
         release(dev_);
-        if (--g_live_d3d_devices <= 0) {
-            std::lock_guard<std::mutex> lock(g_alloc_track_m);
-            g_list_to_alloc.clear();
-            g_list_alias.clear();
-            g_list_native_registered.clear();
-            g_alloc_epoch.clear();
-        }
+        std::lock_guard<std::mutex> lock(g_alloc_track_m);
+        if (--g_live_d3d_devices == 0)
+            std::erase_if(g_alloc_epoch, [](const auto& entry) { return entry.second.released; });
     }
 }
 
@@ -448,7 +464,10 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         aco_strict_ = true;
         dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
         if (!dev_) throw std::runtime_error("D3dDevice::init: null ID3D12Device");
-        ++g_live_d3d_devices;
+        {
+            std::lock_guard<std::mutex> lock(g_alloc_track_m);
+            ++g_live_d3d_devices;
+        }
         compiler_ = compiler;
         HMODULE umd = GetModuleHandleA("amdxc64.dll");
         auto create = umd ? reinterpret_cast<HRESULT(__cdecl*)(IUnknown*, REFIID, void**)>(GetProcAddress(umd, "AmdExtD3DCreateInterface")) : nullptr;
@@ -559,6 +578,7 @@ bool D3dDevice::slot_retired(SlotState& s, uint32_t) {
     if (s.own) return s.own_fv != 0 && fence_ && fence_->GetCompletedValue() >= s.own_fv;
     if (allocator_retired(s.alloc, s.alloc_epoch))
         return true;
+    if (!g_d3d_tracked.load(std::memory_order_relaxed) && binds_ - s.serial >= kUntrackedAge) return true;
     if (binds_ - s.serial >= kGameSlots + kOverflowDescSlots && !s.warned) {
         s.warned = true;
         OutputDebugStringA("[openrr] warning: D3D12 slot awaiting retirement proof past 127 recordings\n");
@@ -571,6 +591,7 @@ bool D3dDevice::overflow_retired(OverflowUpload& o) {
     if (dev_ && FAILED(dev_->GetDeviceRemovedReason())) return true;
     if (allocator_retired(o.alloc, o.alloc_epoch))
         return true;
+    if (!g_d3d_tracked.load(std::memory_order_relaxed) && binds_ - o.serial >= kUntrackedAge) return true;
     if (binds_ - o.serial >= kGameSlots + kOverflowDescSlots && !o.warned) {
         o.warned = true;
         OutputDebugStringA("[openrr] warning: D3D12 overflow slot awaiting retirement proof past 127 recordings\n");
@@ -629,7 +650,7 @@ void D3dDevice::reap(bool all) {
 }
 
 bool D3dDevice::all_retired() {
-    reap(false);
+    reap();
     for (uint32_t i = 0; i < kSlots; ++i)
         if (slots_[i].serial && !slot_retired(slots_[i], i)) return false;
     for (auto& o : overflow_)
@@ -654,7 +675,7 @@ void D3dDevice::bury(IUnknown* u) {
     grave_.push_back(std::move(g));
 }
 
-uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
+uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) try {
     current_serial_ = ++binds_;
     reap(false);
     // Keep the caller's command list pointer instead of unwrapping ReShade/wrapper proxies so upstream
@@ -762,6 +783,10 @@ uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     dirty_ = false;
     cl_->SetComputeRootSignature(rs_);
     return current_serial_;
+} catch (...) {
+    current_serial_ = 0;
+    cl_ = nullptr;
+    throw;
 }
 
 void D3dDevice::unbind() {
@@ -996,6 +1021,7 @@ void D3dDevice::end_batch() {
     batch_ = false;
     if (!batch_dirty_) {
         unbind();
+        slots_[kOwnSlot].serial = 0;
         own_->Close();
         own_m_.unlock();
         return;
@@ -1017,6 +1043,7 @@ void D3dDevice::fill(const Buffer& b, uint32_t value) {
             fill(b, 0, b.size, value);
         } catch (...) {
             unbind();
+            slots_[kOwnSlot].serial = 0;
             own_->Close();
             own_m_.unlock();
             throw;

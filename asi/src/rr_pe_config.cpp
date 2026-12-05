@@ -50,14 +50,14 @@ float clamp_float(const std::string& v, float lo, float hi, float def) {
     return std::isnan(x) ? def : std::clamp(x, lo, hi);
 }
 
-uint64_t stamp_of(const std::string& path) {
+std::optional<uint64_t> stamp_of(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!openrr::u8::attributes_ex(path.c_str(), &data)) return 0;
+    if (!openrr::u8::attributes_ex(path.c_str(), &data)) return std::nullopt;
     return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
 }
 
 std::mutex g_cfg_mutex;
-uint64_t g_cfg_stamp = 0;
+std::optional<uint64_t> g_cfg_stamp;
 ULONGLONG g_cfg_checked_ms = 0;
 bool g_cfg_dirty = true;
 Config g_cfg{};
@@ -135,10 +135,10 @@ const char kDefaultIni[] =
     ";CaptureRef = 1\n"
     ";CaptureHotkey = Ctrl+Shift+F9\n";
 
-Config load_file(const std::string& path) {
+std::optional<Config> load_file(const std::string& path) {
     Config c{};
     FILE* f = openrr::u8::fopen(path.c_str(), "rb");
-    if (!f) return c;
+    if (!f) return std::nullopt;
     std::string raw;
     char buf[4096];
     for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, got);
@@ -151,8 +151,7 @@ Config load_file(const std::string& path) {
         const size_t eol = raw.find('\n', at);
         std::string t = raw.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
         at = eol == std::string::npos ? raw.size() : eol + 1;
-        const auto comment = t.find_first_of(";#");
-        if (comment != std::string::npos) t = t.substr(0, comment);
+        openrr::u8::strip_ini_comment(t);
         t = trim(t);
         if (t.empty()) continue;
         if (t.front() == '[') {
@@ -256,7 +255,7 @@ const char* performance_preset_key(int level) {
 }
 
 Config load_config_file(const std::string& path) {
-    return load_file(path);
+    return load_file(path).value_or(Config{});
 }
 
 void restore_ini(const std::string& folder) {
@@ -284,9 +283,11 @@ Config current_config() {
     g_cfg_checked_ms = now;
     const std::string folder = module_folder();
     const std::string path = (folder.empty() ? std::string() : folder + "\\") + "openrr-amd.ini";
-    const uint64_t st = stamp_of(path);
+    const auto st = stamp_of(path);
     if (g_cfg_dirty || st != g_cfg_stamp) {
-        g_cfg = load_file(path);
+        auto cfg = load_file(path);
+        if (!cfg && st) return g_cfg;
+        g_cfg = std::move(cfg).value_or(Config{});
         g_cfg_stamp = st;
         g_cfg_dirty = false;
     }

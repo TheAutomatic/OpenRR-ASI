@@ -1765,6 +1765,7 @@ void teardown_ctx_resources(Ctx* c) {
 }
 
 void free_ctx(Ctx* c) {
+    InternalVkScope vk_scope;
     teardown_ctx_resources(c);
     c->dx.reset();
     VkDevice v = c->dev.vk();
@@ -1816,6 +1817,13 @@ struct RetiredCtx {
 std::mutex g_retired_m;
 std::vector<RetiredCtx> g_retired;
 
+// A host without the lifecycle calls (e.g. 0.1.7 hosts) gives no proof, and a destroyed context
+// records nothing more, so its own slots never age: it goes 2 s after Destroy, as 0.1.7 freed its
+// D3D12 device.
+bool untracked_host(const Ctx* c) {
+    return c->use_d3d ? !onr::d3d12_host_tracked() : c->vk_host && !onr::vk_host_tracked();
+}
+
 void sweep_retired(VkDevice destroyed_vk = VK_NULL_HANDLE) {
     if (destroyed_vk != VK_NULL_HANDLE) onr::vk_note_device_destroyed(destroyed_vk);
     std::vector<Ctx*> go;
@@ -1823,10 +1831,15 @@ void sweep_retired(VkDevice destroyed_vk = VK_NULL_HANDLE) {
         std::lock_guard l(g_retired_m);
         size_t keep = 0;
         for (auto& r : g_retired) {
+            ++r.sweeps;
             if (ctx_retired(r.c)) {
                 go.push_back(r.c);
+            } else if (untracked_host(r.c) && !(r.c->stats_busy && r.c->stats_busy->load()) && GetTickCount64() - r.tick >= 2000) {
+                g_log("retired context %p released by age (%llu ms after Destroy)", static_cast<void*>(r.c),
+                      (unsigned long long)(GetTickCount64() - r.tick));
+                go.push_back(r.c);
             } else {
-                if (++r.sweeps >= 64 && !r.warned) {
+                if (r.sweeps >= 64 && !r.warned && !untracked_host(r.c)) {
                     r.warned = true;
                     g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps", static_cast<void*>(r.c), r.sweeps);
                 }
@@ -1843,8 +1856,23 @@ void destroy_ctx(Ctx* c) {
     stop_ctx_threads(c);
     sweep_retired();
     if (!ctx_retired(c)) {
-        std::lock_guard l(g_retired_m);
-        g_retired.push_back({c, GetTickCount64(), 0});
+        const bool untracked = untracked_host(c);
+        {
+            std::lock_guard l(g_retired_m);
+            g_retired.push_back({c, GetTickCount64(), 0});
+        }
+        // Without proof it goes by age even when nothing records any more (pin the module meanwhile).
+        HMODULE self = nullptr;
+        if (untracked &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&destroy_ctx), &self)) {
+            HANDLE t = CreateThread(nullptr, 0, [](LPVOID m) -> DWORD {
+                Sleep(2100);
+                sweep_retired();
+                FreeLibraryAndExitThread(static_cast<HMODULE>(m), 0);
+            }, self, 0, nullptr);
+            if (t) CloseHandle(t);
+            else FreeLibrary(self);
+        }
         return;
     }
     free_ctx(c);
@@ -2011,6 +2039,12 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     }
     HostDevice h{static_cast<VkInstance>(v.instance), static_cast<VkPhysicalDevice>(v.physical_device), static_cast<VkDevice>(v.device),
                  v.queue_family, v.queue_index};
+    if (v.size >= offsetof(OnrRrVkDevice, queue_unlock) + sizeof(v.queue_unlock) && v.queue_lock && v.queue_unlock) {
+        h.queue_lock = [lock = v.queue_lock, user = v.queue_user] {
+            if (lock(user) != ONR_RR_OK) throw std::runtime_error("could not lock the host Vulkan queue");
+        };
+        h.queue_unlock = [unlock = v.queue_unlock, user = v.queue_user] { unlock(user); };
+    }
     std::string err;
     if (!c->dev.adopt(h, err)) throw std::runtime_error("Vulkan host device: " + err);
     c->vk_host = true;
@@ -2102,8 +2136,9 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
 int32_t Create(const OnrRrCreateInfo* in, void** out) {
     const OnrRrVkDevice* vkd = in && in->size >= ONR_RR_CREATE_INFO_SIZE_V3 ? in->vk_device : nullptr;
     if (!in || !out || in->size < ONR_RR_CREATE_INFO_SIZE_V1 || (!in->d3d12_device && !vkd) || !in->output_width || !in->output_height ||
-        (vkd && (vkd->size < sizeof(OnrRrVkDevice) || !vkd->device || !vkd->physical_device)))
+        (vkd && (vkd->size < ONR_RR_VK_DEVICE_SIZE_V1 || !vkd->device || !vkd->physical_device)))
         return fail(ONR_RR_INVALID_ARGUMENT, "Create: missing arguments");
+    sweep_retired();
     auto* c = new Ctx;
     try {
         const uint32_t compiler = in->size >= offsetof(OnrRrCreateInfo, compiler) + sizeof(in->compiler) ? in->compiler : 0;
@@ -4226,7 +4261,8 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         if (slot == UINT32_MAX) {
             static std::atomic<bool> said_vk_full{false};
             if (!said_vk_full.exchange(true, std::memory_order_relaxed))
-                g_log("RecordVk: all 64 Vulkan host recording slots are in flight; skipping this frame (output not written)");
+                g_log("RecordVk: all %u Vulkan host recording slots are in flight; skipping this frame (output not written)",
+                      Ctx::kHostSlots);
             return ONR_RR_BUSY;
         }
         if (!c->hqp[slot]) {

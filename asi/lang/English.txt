@@ -87,20 +87,59 @@ msgstr "Auto (D3D12 Direct preferred)"
 msgid "D3D12 Backend"
 msgstr "D3D12 Backend"
 
-msgid "Legacy"
-msgstr "Legacy"
+msgid "Legacy (Not Recommended)"
+msgstr "Legacy (Not Recommended)"
 
-msgid "New (recommended)"
-msgstr "New (recommended)"
-
-msgid "Fast (experimental)"
-msgstr "Fast (experimental)"
+msgid "Standard"
+msgstr "Standard"
 
 msgid "Network Mode"
 msgstr "Network Mode"
 
-msgid "New"
-msgstr "New"
+msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
+msgstr "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
+
+msgid "N/A (Legacy mode)"
+msgstr "N/A (Legacy mode)"
+
+msgid "Performance Preset"
+msgstr "Performance Preset"
+
+msgid "Performance presets are only available in Standard mode."
+msgstr "Performance presets are only available in Standard mode."
+
+msgid "Full"
+msgstr "Full"
+
+msgid "Quality"
+msgstr "Quality"
+
+msgid "Balanced (Default)"
+msgstr "Balanced (Default)"
+
+msgid "Performance"
+msgstr "Performance"
+
+msgid "Ultra Performance (Exp)"
+msgstr "Ultra Performance (Exp)"
+
+msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."
+msgstr "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."
+
+msgid "Some distilled presets unavailable: %s"
+msgstr "Some distilled presets unavailable: %s"
+
+msgid "Balanced"
+msgstr "Balanced"
+
+msgid "Ultra Performance"
+msgstr "Ultra Performance"
+
+msgid "Runtime: %s"
+msgstr "Runtime: %s"
+
+msgid "Legacy"
+msgstr "Legacy"
 
 msgid "Building fast kernels"
 msgstr "Building fast kernels"
@@ -108,8 +147,11 @@ msgstr "Building fast kernels"
 msgid "Fast kernels unavailable"
 msgstr "Fast kernels unavailable"
 
-msgid "Runtime: %s"
-msgstr "Runtime: %s"
+msgid "Runtime: Standard - %s (%s)"
+msgstr "Runtime: Standard - %s (%s)"
+
+msgid "Runtime: Standard - %s"
+msgstr "Runtime: Standard - %s"
 
 msgid "Auto (disable split when dlssnr-amd is present)"
 msgstr "Auto (disable split when dlssnr-amd is present)"

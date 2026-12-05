@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -117,6 +118,10 @@ std::atomic<uint64_t> g_vk_next_epoch{1};
 std::unordered_map<VkCommandBuffer, VkCmdTrack> g_cmd_track;
 std::unordered_map<VkCommandPool, VkPoolTrack> g_pool_track;
 std::unordered_set<VkDevice> g_destroyed_vk_devices;
+// A host that never calls OnrRrNotifyVk* (e.g. 0.1.7 hosts): its query pool is used as given, as in 0.1.7,
+// and recordings retire by age.
+std::atomic<bool> g_vk_tracked{false};
+constexpr uint64_t kUntrackedAge = 10;
 
 void bind_vk_cmd_epoch(VkDevice dev, VkCommandBuffer cmd, uint64_t& out_cmd_epoch, VkCommandPool& out_pool, uint64_t& out_pool_epoch) {
     out_cmd_epoch = 0;
@@ -157,6 +162,8 @@ bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool p
 }  // namespace
 
 void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    if (t_in_internal_vk) return;
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     if (dev) g_destroyed_vk_devices.erase(dev);
@@ -172,6 +179,8 @@ void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_
 }
 
 void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
+    if (t_in_internal_vk) return;
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmd) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     auto it = g_cmd_track.find(cmd);
@@ -184,6 +193,8 @@ void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
 }
 
 void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    if (t_in_internal_vk) return;
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     for (uint32_t i = 0; i < count; ++i) {
@@ -199,6 +210,8 @@ void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t co
 }
 
 void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
+    if (t_in_internal_vk) return;
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_pool_track[pool] = VkPoolTrack{dev, g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed), false};
@@ -209,6 +222,8 @@ void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
 }
 
 void vk_note_command_pool_destroyed(VkDevice dev, VkCommandPool pool) {
+    if (t_in_internal_vk) return;
+    g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_pool_track[pool] = VkPoolTrack{dev, g_vk_next_epoch.fetch_add(1, std::memory_order_relaxed), true};
@@ -224,6 +239,12 @@ std::unordered_set<VkDevice> g_pipeline_binary_devs;
 std::unordered_set<VkDevice> g_full_subgroups_devs;
 
 void vk_note_device_destroyed(VkDevice dev) {
+    g_vk_tracked.store(true, std::memory_order_relaxed);
+    vk_forget_device(dev);
+}
+
+// Our own devices too: their end says nothing of the host's lifecycle calls.
+void vk_forget_device(VkDevice dev) {
     if (!dev) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     g_destroyed_vk_devices.insert(dev);
@@ -237,6 +258,10 @@ bool vk_device_is_destroyed(VkDevice dev) {
     if (!dev) return true;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
     return g_destroyed_vk_devices.count(dev) != 0;
+}
+
+bool vk_host_tracked() {
+    return g_vk_tracked.load(std::memory_order_relaxed);
 }
 
 void vk_set_device_pipeline_binary(VkDevice dev, bool enabled) {
@@ -287,11 +312,8 @@ bool icontains(const std::string& hay, const std::string& needle) {
 }
 
 #ifdef _WIN32
-struct CachedAmdIdentity {
-    TrustedVkIdentity id;
-};
 std::mutex g_real_props_m;
-std::unordered_map<uint64_t, CachedAmdIdentity> g_real_props_cache;
+std::unordered_map<uint64_t, std::optional<TrustedVkIdentity>> g_real_props_cache;
 
 // Verified 66-word minimal Vulkan 1.3 compute shader (local_size_x = 1) used only inside direct amdvlk64.dll ICD probe
 // to extract exact LLVM EF_AMDGPU_MACH via VK_AMD_shader_info without trusting loader/layer hooks.
@@ -544,9 +566,10 @@ void collect_amd_icds(std::vector<HMODULE>& icds) {
             DWORD name_len = 2048;
             if (RegEnumValueW(kdrv, idx, name, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             std::filesystem::path jp(name);
-            std::wstring lower = jp.wstring();
+            std::wstring lower = jp.filename().wstring();
             for (auto& ch : lower) ch = wchar_t(std::towlower(ch));
-            if (lower.find(L"amd") != std::wstring::npos || lower.find(L"ati") != std::wstring::npos) {
+            if (jp.extension() == L".json" &&
+                (lower.find(L"amd") != std::wstring::npos || lower.find(L"ati") != std::wstring::npos)) {
                 push_unique_icd_module(icds, extract_icd_library_from_json(jp));
             }
         }
@@ -568,23 +591,21 @@ bool query_amd_icd_by_id(const uint8_t* luid, const uint8_t* uuid,
     if (luid && !bypass_cache) {
         std::lock_guard<std::mutex> lock(g_real_props_m);
         auto it = g_real_props_cache.find(luid_key);
-        if (it != g_real_props_cache.end() && it->second.id.arch != onr::arch::GpuArch::Unknown) {
-            out_id = it->second.id;
-            return true;
+        if (it != g_real_props_cache.end()) {
+            if (it->second) out_id = *it->second;
+            return it->second.has_value();
         }
     }
     std::vector<HMODULE> icds;
     collect_amd_icds(icds);
-    for (HMODULE icd : icds) {
-        if (ask_amd_icd(icd, luid, uuid, out_id)) {
-            if (luid && out_id.verified_icd && out_id.arch != onr::arch::GpuArch::Unknown) {
-                std::lock_guard<std::mutex> lock(g_real_props_m);
-                g_real_props_cache[luid_key] = CachedAmdIdentity{out_id};
-            }
-            return true;
-        }
+    const bool found = std::any_of(icds.begin(), icds.end(), [&](HMODULE icd) {
+        return ask_amd_icd(icd, luid, uuid, out_id);
+    });
+    if (luid && !bypass_cache) {
+        std::lock_guard<std::mutex> lock(g_real_props_m);
+        g_real_props_cache[luid_key] = found ? std::optional{out_id} : std::nullopt;
     }
-    return false;
+    return found;
 }
 #endif
 
@@ -1015,15 +1036,17 @@ void Device::ensure_own_cmd_idle() {
 void Device::submit_own() {
     ensure_own_cmd_idle();
     std::lock_guard l(g_queue_m);
-    struct UnlockScope {
-        const std::function<void()>& u;
-        ~UnlockScope() { if (u) u(); }
-    } unlock{host_queue_unlock_};
-    if (host_queue_lock_) host_queue_lock_();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
-    check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    {
+        if (host_queue_lock_) host_queue_lock_();
+        struct UnlockScope {
+            const std::function<void()>& u;
+            ~UnlockScope() { if (u) u(); }
+        } unlock{host_queue_unlock_};
+        check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    }
     own_fence_pending_ = true;
     const VkResult r = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, 10ull * 1000 * 1000 * 1000);
     if (r == VK_SUCCESS) {
@@ -1041,6 +1064,7 @@ Device::Device() = default;
 
 Device::~Device() {
     if (!dev_) return;
+    InternalVkScope vk_scope;
     aco_state_.reset();
     clear_external_fences();
     // hosted: the host's device is idle by now (the runtime's Destroy contract); everything goes at once
@@ -1073,7 +1097,7 @@ Device::~Device() {
     host_queue_lock_ = {};
     host_queue_unlock_ = {};
     if (hosted) return;
-    vk_note_device_destroyed(dev_);
+    vk_forget_device(dev_);
     vkDestroyDevice(dev_, nullptr);
     if (inst_) vkDestroyInstance(inst_, nullptr);
 }
@@ -1383,6 +1407,7 @@ void Device::sweep(bool all) {
             if (q.serial == current_serial_) return false;
             if (dev_gone) return true;
             if (vk_cmd_retired(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
+            if (!g_vk_tracked.load(std::memory_order_relaxed) && binds_ - q.serial >= kUntrackedAge) return true;
             if (binds_ - q.serial >= kViewSlots && !q.warned) {
                 q.warned = true;
             }
@@ -2408,7 +2433,7 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q) {
     try {
         if (hosted_) sweep(false);
         if (hosted_) bind_vk_cmd_epoch(dev_, c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
-        if (hosted_ && (!q || !pool_retired(q))) {
+        if (hosted_ && (!q || (g_vk_tracked.load(std::memory_order_relaxed) && !pool_retired(q)))) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qi.queryCount = kMaxQueries;

@@ -38,5 +38,5 @@
 后续每完成一个阶段（如阶段 2、阶段 3），统一通过以下脚本自动执行测试、写入 `runs/<date>-<tag>-<sha>/` 与 `history/<NN>-<sha>-<tag>.log`，并自动清理 `build/asi/` 下的临时目录：
 
 ```bash
-python3 asi/build/archive_evidence.py --tag <stage-slug>
+python3 asi/build/archive_evidence.py --tag <stage-slug> --dlssd <path-to-nvngx_dlssd.dll>
 ```

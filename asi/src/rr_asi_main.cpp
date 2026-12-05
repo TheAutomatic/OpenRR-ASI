@@ -336,12 +336,8 @@ inline bool in_openrr_or_peer_record() {
     const PeerInRecordFn fn = g_dlssnr_in_record.load(std::memory_order_acquire);
     return fn && fn() != 0;
 }
-thread_local int t_in_internal_vk = 0;
-
-struct InternalVkScope {
-    InternalVkScope() { ++t_in_internal_vk; }
-    ~InternalVkScope() { --t_in_internal_vk; }
-};
+using onr::InternalVkScope;
+using onr::t_in_internal_vk;
 
 const GUID kIID_List4 = {0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74}};
 const GUID kIID_Dev4  = {0xe865df17, 0xa9ee, 0x46f9, {0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5}};
@@ -1043,16 +1039,19 @@ std::mutex g_rt_mutex;
 OnrRrApi5 g_api5{};
 OnrRrApi4& g_api4 = g_api5.v4;
 OnrRrApi& g_api = g_api5.v4.v3.v2.v1;
-bool g_api_ready = false;
+std::atomic<bool> g_api_ready{false};
 
 std::vector<std::wstring> g_ngx_search_paths;
 std::wstring g_dlssd_path;
 std::string g_blocked_reason;
 
 bool ensure_api() {
-    if (g_api_ready) return true;
+    if (g_api_ready.load(std::memory_order_acquire)) return true;
+    static std::mutex api_init_mutex;
+    std::lock_guard lock(api_init_mutex);
+    if (g_api_ready.load(std::memory_order_relaxed)) return true;
     if (OnrRrGetApi(ONR_RR_ABI_VERSION_5, &g_api) == ONR_RR_OK && g_api.Check && g_api.Create && g_api.Destroy) {
-        g_api_ready = true;
+        g_api_ready.store(true, std::memory_order_release);
         return true;
     }
     return false;
@@ -1090,6 +1089,11 @@ std::wstring find_dlssd_locked(const char** out_source) {
         if (out_source) *out_source = "OptiScaler folder";
         return beside_host.wstring();
     }
+    const auto opti_streamline = opti_dir / L"streamline" / L"nvngx_dlssd.dll";
+    if (std::filesystem::exists(opti_streamline, ec)) {
+        if (out_source) *out_source = "OptiScaler streamline folder";
+        return opti_streamline.wstring();
+    }
 
     if (HMODULE loaded = GetModuleHandleW(L"nvngx_dlssd.dll")) {
         wchar_t path[MAX_PATH]{};
@@ -1115,12 +1119,17 @@ std::wstring find_dlssd_locked(const char** out_source) {
             if (out_source) *out_source = "beside game exe";
             return beside_exe.wstring();
         }
+        const auto exe_streamline = exe_dir / L"streamline" / L"nvngx_dlssd.dll";
+        if (std::filesystem::exists(exe_streamline, ec)) {
+            if (out_source) *out_source = "streamline folder";
+            return exe_streamline.wstring();
+        }
         // Walk up to 2 parent levels and 3 child levels (e.g. Cyberpunk bin\x64 or Streamline subfolders)
         std::filesystem::path root = exe_dir;
         for (int up = 0; up < 2; ++up) {
             for (auto it = std::filesystem::recursive_directory_iterator(
                      root, std::filesystem::directory_options::skip_permission_denied, ec);
-                 !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                 if (it.depth() > 3) {
                     it.disable_recursion_pending();
                     continue;
@@ -1555,13 +1564,14 @@ NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_optimal_settings(NVSDK_NGX_Parameter* InP
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, minH);
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
     InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
-    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, Width * Height * 31u);
+    const unsigned long long size_in_bytes = 31ULL * Width * Height;
+    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, size_in_bytes);
     InParams->Set(NVSDK_NGX_Parameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
 
     InParams->Set(NVSDK_NGX_EParameter_Scale, scale);
     InParams->Set(NVSDK_NGX_EParameter_OutWidth, OutWidth);
     InParams->Set(NVSDK_NGX_EParameter_OutHeight, OutHeight);
-    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, Width * Height * 31u);
+    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, size_in_bytes);
     InParams->Set(NVSDK_NGX_EParameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
     return NVSDK_NGX_Result_Success;
 }
@@ -1571,7 +1581,7 @@ NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_get_stats(NVSDK_NGX_Parameter* InParams) 
     unsigned int Width = 1920, Height = 1080;
     InParams->Get(NVSDK_NGX_Parameter_Width, &Width);
     InParams->Get(NVSDK_NGX_Parameter_Height, &Height);
-    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, Width * Height * 31u);
+    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, 31ULL * Width * Height);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -2347,8 +2357,7 @@ void on_d3d12_device_seen(ID3D12Device* dev) {
     }
 }
 
-NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev, const NVSDK_NGX_FeatureCommonInfo* info) {
-    note_feature_common_info(info);
+NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev) {
     on_d3d12_device_seen(dev);
     if (!dev) return NVSDK_NGX_Result_FAIL_InvalidParameter;
     const LUID luid = dev->GetAdapterLuid();
@@ -2358,15 +2367,17 @@ NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev, const NVSDK_NGX_Fea
     return NVSDK_NGX_Result_Success;
 }
 
+// Feature-DLL exports (nvngx_dlssd.dll): Init takes no FeatureCommonInfo; Init_Ext receives
+// NVSDK_NGX_Parameter* (not NVSDK_NGX_FeatureCommonInfo*) as its trailing argument on OptiScaler >= b1f7e1f.
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init(unsigned long long, const wchar_t*, ID3D12Device* dev,
-                                                  const NVSDK_NGX_FeatureCommonInfo* info, NVSDK_NGX_Version) {
-    try { return provider_d3d12_init_impl(dev, info); }
+                                                  NVSDK_NGX_Version) {
+    try { return provider_d3d12_init_impl(dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init_ext(unsigned long long, const wchar_t*, ID3D12Device* dev,
-                                                      NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_d3d12_init_impl(dev, info); }
+                                                      NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
+    try { return provider_d3d12_init_impl(dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -2532,6 +2543,17 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         }
         vkd_info = {sizeof(vkd_info), sess->api_version, sess->instance, sess->physical, sess->device,
                     sess->queue_family, sess->queue_index};
+        if (sess->own_queue) {
+            vkd_info.queue_user = sess.get();
+            vkd_info.queue_lock = [](void* user) -> int32_t {
+                auto& session = *static_cast<openrr::pe::vkd3d::InteropSession*>(user);
+                return SUCCEEDED(session.interop->LockCommandQueue(session.own_queue)) ? ONR_RR_OK : ONR_RR_FAILED;
+            };
+            vkd_info.queue_unlock = [](void* user) {
+                auto& session = *static_cast<openrr::pe::vkd3d::InteropSession*>(user);
+                session.interop->UnlockCommandQueue(session.own_queue);
+            };
+        }
         vkd3d_session = std::move(sess);
     }
 
@@ -2729,7 +2751,11 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     ID3D12GraphicsCommandList* interop_cmd = interop_resolved.state_cl;
     openrr::pe::vkd3d::ScopedCmdInterop cmd_scope(session, interop_cmd);
     if (!cmd_scope.vk_cmd) {
-        log("[openrr] vkd3d-proton: failed to obtain VkCommandBuffer for command list %p", static_cast<void*>(interop_cmd));
+        const uint64_t skip_n = ++g_d3d_skipped_frames;
+        if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
+            log("[openrr] vkd3d-proton: BeginVkCommandBufferInterop failed (count=%llu)",
+                static_cast<unsigned long long>(skip_n));
+        }
         return NVSDK_NGX_Result_Fail;
     }
 
@@ -2741,7 +2767,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_d3d_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] vkd3d-proton: all 64 recording slots in flight; skipping frame (count=%llu)",
+            log("[openrr] vkd3d-proton: all recording slots in flight; skipping frame (count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;
@@ -3077,43 +3103,42 @@ std::mutex g_vk_ngx_mutex;
 VkInstance g_ngx_vk_instance = VK_NULL_HANDLE;
 VkDevice g_ngx_vk_device = VK_NULL_HANDLE;
 
-void note_ngx_vk(VkInstance inst, VkDevice dev, const NVSDK_NGX_FeatureCommonInfo* info) {
+void note_ngx_vk(VkInstance inst, VkDevice dev) {
     ensure_deferred_init();
-    note_feature_common_info(info);
     std::lock_guard<std::mutex> lock(g_vk_ngx_mutex);
     if (inst) g_ngx_vk_instance = inst;
     if (dev) g_ngx_vk_device = dev;
 }
 
-NVSDK_NGX_Result provider_vk_init_impl(VkInstance inst, VkPhysicalDevice phys, VkDevice dev,
-                                       const NVSDK_NGX_FeatureCommonInfo* info) {
-    note_ngx_vk(inst, dev, info);
+NVSDK_NGX_Result provider_vk_init_impl(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) {
+    note_ngx_vk(inst, dev);
     if (!vk_rr_capable(phys, dev)) {
         return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     }
     return NVSDK_NGX_Result_Success;
 }
 
+// Feature-DLL exports (nvngx_dlssd.dll): Init takes no GIPA/GDPA/FeatureCommonInfo; Init_Ext and
+// Init_Ext2 receive NVSDK_NGX_Parameter* (not NVSDK_NGX_FeatureCommonInfo*) as their trailing argument.
+// OpenRR resolves Vulkan symbols via its lazy loader, so GIPA/GDPA in Init_Ext2 are unused positionals.
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init(unsigned long long, const wchar_t*, VkInstance inst,
-                                               VkPhysicalDevice phys, VkDevice dev,
-                                               PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
-                                               const NVSDK_NGX_FeatureCommonInfo* info, NVSDK_NGX_Version) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                               VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext(unsigned long long, const wchar_t*, VkInstance inst,
                                                    VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version,
-                                                   const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                                   NVSDK_NGX_Parameter*) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext2(unsigned long long, const wchar_t*, VkInstance inst,
                                                     VkPhysicalDevice phys, VkDevice dev,
                                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
-                                                    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                                    NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -3368,7 +3393,7 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_vk_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] Vulkan: all 64 recording slots in flight; skipping this frame (output not written, count=%llu)",
+            log("[openrr] Vulkan: all recording slots in flight; skipping this frame (output not written, count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;
@@ -4070,6 +4095,8 @@ HMODULE active_vk_module() {
 void hook_device_creation() {
     HMODULE m = active_vk_module();
     if (!m) return;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(m), &m)) return;
     if (g_vk_dev_hooks_done.exchange(true, std::memory_order_acq_rel)) return;
     int exp_idx = 0;
     auto try_hk = [&](const char* name, void* detour, void** orig, bool track_export = false) {
@@ -4231,6 +4258,11 @@ std::atomic<bool> g_asi_initialized{false};
 
 void initialize_asi_from(void* caller) {
     std::call_once(g_asi_init_once, [caller] {
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                reinterpret_cast<LPCWSTR>(&initialize_asi_from), &self))
+            throw std::runtime_error("could not pin openrr-amd.asi");
+
         HMODULE opti = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(caller), &opti);
@@ -4304,15 +4336,16 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH && reserved) {
         g_exiting = true;
         openrr::pe::opti_plugin::flush_pending_font();
-        if (g_asi_initialized.load(std::memory_order_relaxed))
-            log("[openrr] process is ending (ExitProcess)");
         openrr::pe::remove_crash_watch();
         if (std::unique_lock<std::mutex> lock(g_ctx_mutex, std::try_to_lock); lock.owns_lock()) {
             for (auto& [id, sess] : g_vkd3d_sessions) if (sess) sess->abandon();
             for (auto& [id, ctx] : g_d3d12_rr) (void)ctx.release();
             for (auto& [id, ctx] : g_vk_rr) (void)ctx.release();
         }
-        openrr::pe::flush_log();
+        if (g_asi_initialized.load(std::memory_order_relaxed))
+            openrr::pe::try_log("[openrr] process is ending (ExitProcess)");
+        else
+            openrr::pe::try_flush_log();
     } else if (reason == DLL_PROCESS_DETACH) {
         unregister_dll_notification();
         openrr::pe::remove_crash_watch();

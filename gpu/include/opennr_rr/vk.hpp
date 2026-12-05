@@ -17,6 +17,13 @@ namespace onr {
 
 class PipelineBinaryLoader;
 
+inline thread_local int t_in_internal_vk = 0;
+
+struct InternalVkScope {
+    InternalVkScope() { ++t_in_internal_vk; }
+    ~InternalVkScope() { --t_in_internal_vk; }
+};
+
 std::filesystem::path u8_to_path(const std::string& s);
 std::string path_to_u8(const std::filesystem::path& p);
 
@@ -358,7 +365,9 @@ void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t co
 void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool);
 void vk_note_command_pool_destroyed(VkDevice dev, VkCommandPool pool);
 void vk_note_device_destroyed(VkDevice dev);
+void vk_forget_device(VkDevice dev);
 bool vk_device_is_destroyed(VkDevice dev);
+bool vk_host_tracked();
 void vk_set_device_pipeline_binary(VkDevice dev, bool enabled);
 bool vk_device_has_pipeline_binary(VkDevice dev);
 void vk_set_device_compute_full_subgroups(VkDevice dev, bool enabled);
