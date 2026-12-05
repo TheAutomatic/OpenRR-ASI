@@ -5309,8 +5309,13 @@ static int test_stage10_final_audit() {
 static int test_stage10_r2_fixes() {
     namespace fs = std::filesystem;
     const char* spv_env = std::getenv("OPENRR_SPV_DIR");
-    const fs::path bdir = fs::path("C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR/build/v017-asi");
-    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage/openrr-amd/shaders");
+    wchar_t self_exe[MAX_PATH]{};
+    fs::path bdir = "build/asi";
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = fs::path(self_exe).parent_path();
+        if (fs::exists(exe_dir / "stage" / "openrr-amd" / "shaders")) bdir = exe_dir;
+    }
+    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage" / "openrr-amd" / "shaders");
     const fs::path stage_data = shader_dir.parent_path();
     const char* dlssd_env = std::getenv("OPENRR_DLSSD");
     const fs::path dlssd = (dlssd_env && *dlssd_env)
