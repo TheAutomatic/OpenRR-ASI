@@ -1093,6 +1093,11 @@ std::wstring find_dlssd_locked(const char** out_source) {
         if (out_source) *out_source = "OptiScaler folder";
         return beside_host.wstring();
     }
+    const auto opti_streamline = opti_dir / L"streamline" / L"nvngx_dlssd.dll";
+    if (std::filesystem::exists(opti_streamline, ec)) {
+        if (out_source) *out_source = "OptiScaler streamline folder";
+        return opti_streamline.wstring();
+    }
 
     if (HMODULE loaded = GetModuleHandleW(L"nvngx_dlssd.dll")) {
         wchar_t path[MAX_PATH]{};
@@ -1117,6 +1122,11 @@ std::wstring find_dlssd_locked(const char** out_source) {
         if (std::filesystem::exists(beside_exe, ec)) {
             if (out_source) *out_source = "beside game exe";
             return beside_exe.wstring();
+        }
+        const auto exe_streamline = exe_dir / L"streamline" / L"nvngx_dlssd.dll";
+        if (std::filesystem::exists(exe_streamline, ec)) {
+            if (out_source) *out_source = "streamline folder";
+            return exe_streamline.wstring();
         }
         // Walk up to 2 parent levels and 3 child levels (e.g. Cyberpunk bin\x64 or Streamline subfolders)
         std::filesystem::path root = exe_dir;
@@ -2351,8 +2361,7 @@ void on_d3d12_device_seen(ID3D12Device* dev) {
     }
 }
 
-NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev, const NVSDK_NGX_FeatureCommonInfo* info) {
-    note_feature_common_info(info);
+NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev) {
     on_d3d12_device_seen(dev);
     if (!dev) return NVSDK_NGX_Result_FAIL_InvalidParameter;
     const LUID luid = dev->GetAdapterLuid();
@@ -2362,15 +2371,17 @@ NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev, const NVSDK_NGX_Fea
     return NVSDK_NGX_Result_Success;
 }
 
+// Feature-DLL exports (nvngx_dlssd.dll): Init takes no FeatureCommonInfo; Init_Ext receives
+// NVSDK_NGX_Parameter* (not NVSDK_NGX_FeatureCommonInfo*) as its trailing argument on OptiScaler >= b1f7e1f.
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init(unsigned long long, const wchar_t*, ID3D12Device* dev,
-                                                  const NVSDK_NGX_FeatureCommonInfo* info, NVSDK_NGX_Version) {
-    try { return provider_d3d12_init_impl(dev, info); }
+                                                  NVSDK_NGX_Version) {
+    try { return provider_d3d12_init_impl(dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init_ext(unsigned long long, const wchar_t*, ID3D12Device* dev,
-                                                      NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_d3d12_init_impl(dev, info); }
+                                                      NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
+    try { return provider_d3d12_init_impl(dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -3096,43 +3107,42 @@ std::mutex g_vk_ngx_mutex;
 VkInstance g_ngx_vk_instance = VK_NULL_HANDLE;
 VkDevice g_ngx_vk_device = VK_NULL_HANDLE;
 
-void note_ngx_vk(VkInstance inst, VkDevice dev, const NVSDK_NGX_FeatureCommonInfo* info) {
+void note_ngx_vk(VkInstance inst, VkDevice dev) {
     ensure_deferred_init();
-    note_feature_common_info(info);
     std::lock_guard<std::mutex> lock(g_vk_ngx_mutex);
     if (inst) g_ngx_vk_instance = inst;
     if (dev) g_ngx_vk_device = dev;
 }
 
-NVSDK_NGX_Result provider_vk_init_impl(VkInstance inst, VkPhysicalDevice phys, VkDevice dev,
-                                       const NVSDK_NGX_FeatureCommonInfo* info) {
-    note_ngx_vk(inst, dev, info);
+NVSDK_NGX_Result provider_vk_init_impl(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) {
+    note_ngx_vk(inst, dev);
     if (!vk_rr_capable(phys, dev)) {
         return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     }
     return NVSDK_NGX_Result_Success;
 }
 
+// Feature-DLL exports (nvngx_dlssd.dll): Init takes no GIPA/GDPA/FeatureCommonInfo; Init_Ext and
+// Init_Ext2 receive NVSDK_NGX_Parameter* (not NVSDK_NGX_FeatureCommonInfo*) as their trailing argument.
+// OpenRR resolves Vulkan symbols via its lazy loader, so GIPA/GDPA in Init_Ext2 are unused positionals.
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init(unsigned long long, const wchar_t*, VkInstance inst,
-                                               VkPhysicalDevice phys, VkDevice dev,
-                                               PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
-                                               const NVSDK_NGX_FeatureCommonInfo* info, NVSDK_NGX_Version) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                               VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext(unsigned long long, const wchar_t*, VkInstance inst,
                                                    VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version,
-                                                   const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                                   NVSDK_NGX_Parameter*) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext2(unsigned long long, const wchar_t*, VkInstance inst,
                                                     VkPhysicalDevice phys, VkDevice dev,
                                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
-                                                    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo* info) {
-    try { return provider_vk_init_impl(inst, phys, dev, info); }
+                                                    NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
+    try { return provider_vk_init_impl(inst, phys, dev); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
