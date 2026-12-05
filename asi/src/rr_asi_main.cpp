@@ -336,12 +336,8 @@ inline bool in_openrr_or_peer_record() {
     const PeerInRecordFn fn = g_dlssnr_in_record.load(std::memory_order_acquire);
     return fn && fn() != 0;
 }
-thread_local int t_in_internal_vk = 0;
-
-struct InternalVkScope {
-    InternalVkScope() { ++t_in_internal_vk; }
-    ~InternalVkScope() { --t_in_internal_vk; }
-};
+using onr::InternalVkScope;
+using onr::t_in_internal_vk;
 
 const GUID kIID_List4 = {0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74}};
 const GUID kIID_Dev4  = {0xe865df17, 0xa9ee, 0x46f9, {0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5}};

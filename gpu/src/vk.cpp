@@ -162,6 +162,7 @@ bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool p
 }  // namespace
 
 void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    if (t_in_internal_vk) return;
     g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
@@ -178,6 +179,7 @@ void vk_note_command_buffers_allocated(VkDevice dev, VkCommandPool pool, uint32_
 }
 
 void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
+    if (t_in_internal_vk) return;
     g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmd) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
@@ -191,6 +193,7 @@ void vk_note_command_buffer_reset(VkCommandBuffer cmd) {
 }
 
 void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer* cmds) {
+    if (t_in_internal_vk) return;
     g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!cmds || !count) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
@@ -207,6 +210,7 @@ void vk_note_command_buffers_freed(VkDevice dev, VkCommandPool pool, uint32_t co
 }
 
 void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
+    if (t_in_internal_vk) return;
     g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
@@ -218,6 +222,7 @@ void vk_note_command_pool_reset(VkDevice dev, VkCommandPool pool) {
 }
 
 void vk_note_command_pool_destroyed(VkDevice dev, VkCommandPool pool) {
+    if (t_in_internal_vk) return;
     g_vk_tracked.store(true, std::memory_order_relaxed);
     if (!pool) return;
     std::lock_guard<std::mutex> lock(g_vk_track_m);
@@ -1059,6 +1064,7 @@ Device::Device() = default;
 
 Device::~Device() {
     if (!dev_) return;
+    InternalVkScope vk_scope;
     aco_state_.reset();
     clear_external_fences();
     // hosted: the host's device is idle by now (the runtime's Destroy contract); everything goes at once

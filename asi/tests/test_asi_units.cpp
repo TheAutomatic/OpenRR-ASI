@@ -111,6 +111,27 @@ static int test_installed_data_paths() {
     return 0;
 }
 
+static int test_internal_vk_notifications() {
+    auto dev = reinterpret_cast<VkDevice>(uintptr_t{1});
+    auto pool = reinterpret_cast<VkCommandPool>(uintptr_t{2});
+    void* cmd = reinterpret_cast<void*>(uintptr_t{3});
+    const bool before = onr::vk_host_tracked();
+    {
+        onr::InternalVkScope scope;
+        OnrRrNotifyVkCommandBuffersAllocated(dev, pool, 1, &cmd);
+        OnrRrNotifyVkCommandBufferReset(cmd);
+        OnrRrNotifyVkCommandBuffersFreed(dev, pool, 1, &cmd);
+        OnrRrNotifyVkCommandPoolReset(dev, pool);
+        OnrRrNotifyVkCommandPoolDestroyed(dev, pool);
+    }
+    if (before || onr::vk_host_tracked()) {
+        std::fprintf(stderr, "FAIL: internal Vulkan lifecycle calls enabled host tracking\n");
+        return 1;
+    }
+    std::printf("[PASS] internal Vulkan lifecycle calls leave host tracking disabled\n");
+    return 0;
+}
+
 static int test_key_parsing() {
     // ---- R7 & R8: UTF-8 BOM + missing trailing newline in INI parser & editor ----
     {
@@ -8441,6 +8462,7 @@ int main() {
         return 1;
     }
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
+    if (test_internal_vk_notifications() != 0) return 1;
     if (test_installed_data_paths() != 0) return 1;
     if (test_key_parsing() != 0) return 1;
     if (test_ini_comment_and_edit_failure() != 0) return 1;

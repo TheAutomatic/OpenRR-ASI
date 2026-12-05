@@ -17,6 +17,13 @@ namespace onr {
 
 class PipelineBinaryLoader;
 
+inline thread_local int t_in_internal_vk = 0;
+
+struct InternalVkScope {
+    InternalVkScope() { ++t_in_internal_vk; }
+    ~InternalVkScope() { --t_in_internal_vk; }
+};
+
 std::filesystem::path u8_to_path(const std::string& s);
 std::string path_to_u8(const std::filesystem::path& p);
 

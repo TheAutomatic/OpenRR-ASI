@@ -1765,6 +1765,7 @@ void teardown_ctx_resources(Ctx* c) {
 }
 
 void free_ctx(Ctx* c) {
+    InternalVkScope vk_scope;
     teardown_ctx_resources(c);
     c->dx.reset();
     VkDevice v = c->dev.vk();
