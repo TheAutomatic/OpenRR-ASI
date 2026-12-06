@@ -302,7 +302,10 @@ void main() {
         QC8 f0 = fb0, f1 = fb1; \
         MMA(f0, fw00, g0_) MMA(f1, fw10, g0_) MMA(f0, fw01, g1_) MMA(f1, fw11, g1_) \
         MMA(f0, fw02, g2_) MMA(f1, fw12, g2_) MMA(f0, fw03, g3_) MMA(f1, fw13, g3_) \
-        xa = MH(f0), xb = MH(f1); }
+        [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
+            f16vec2 a_ = unpackFloat2x16(packHalf2x16(vec2(f0[2 * k_], f0[2 * k_ + 1]))); \
+            f16vec2 b_ = unpackFloat2x16(packHalf2x16(vec2(f1[2 * k_], f1[2 * k_ + 1]))); \
+            xa[2 * k_] = a_.x; xa[2 * k_ + 1] = a_.y; xb[2 * k_] = b_.x; xb[2 * k_ + 1] = b_.y; } }
 #else
 #if FRAG_ROWS
 #define EMB_B(b, d0, d1, j) MB b; { float16_t t_[8]; UNREC(t_, d0, d1, pl_, j) PUTB(b, t_) }

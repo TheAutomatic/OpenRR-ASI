@@ -462,15 +462,16 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U32x4View {
             RT(xa)[2 * k_] = a_.x, RT(xa)[2 * k_ + 1] = a_.y, RT(xb)[2 * k_] = b_.x, RT(xb)[2 * k_ + 1] = b_.y; } ROWB(xa) ROWB(xb) }
 
 #if defined(LT_E8RAW) && (!defined(ONR_GFX11) || !ONR_GFX11)
-// LT_E8RAW (RDNA4 hardware path): 3 instructions per pair (v_cvt_pk_f32_fp8_e32 v[2:3], w.{l,h}
-// + two v_cvt_f16_f32_e32 directly into v.l/v.h); bytes (0, 1) -> lo, bytes (2, 3) -> hi.
+// LT_E8RAW (RDNA4 hardware path): 2 instructions per pair (v_cvt_pk_f32_fp8_e32 + v_cvt_pkrtz_f16_f32;
+// every finite OCP e4m3 value is exact in fp16, so RTZ is bit-identical to RNE and keeps the pair packed);
+// bytes (0, 1) -> lo, bytes (2, 3) -> hi.
 uint e4m3_lo(uint w) {
     u8vec4 u = unpack8(w);
-    return packFloat2x16(f16vec2(vec2(fe4m3vec2(uintBitsToFloate4m3EXT(u.x), uintBitsToFloate4m3EXT(u.y)))));
+    return packHalf2x16(vec2(fe4m3vec2(uintBitsToFloate4m3EXT(u.x), uintBitsToFloate4m3EXT(u.y))));
 }
 uint e4m3_hi(uint w) {
     u8vec4 u = unpack8(w);
-    return packFloat2x16(f16vec2(vec2(fe4m3vec2(uintBitsToFloate4m3EXT(u.z), uintBitsToFloate4m3EXT(u.w)))));
+    return packHalf2x16(vec2(fe4m3vec2(uintBitsToFloate4m3EXT(u.z), uintBitsToFloate4m3EXT(u.w))));
 }
 uint e4m3x4(f16vec2 a, f16vec2 b) {
     return qe4_pack2(qe4_pair32(vec2(a)), qe4_pair32(vec2(b)));

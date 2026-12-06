@@ -160,10 +160,18 @@ foreach(src ${SHADERS})
         if(ONR_F_SYM AND name MATCHES "^(enc0_stage_32_64|dec_up_32_64_64|dec_head_32_64)$")
             set(fsym -DLT_SYM=1)
         endif()
+        set(fe8)
+        set(femb)
+        if(NOT ONR_FP16_ONLY)
+            set(fe8 -DLT_E8RAW=1)
+            if(name STREQUAL "enc0_stage_32_64")
+                set(femb -DLT_EMB8=1)
+            endif()
+        endif()
         set(spvf ${SPV_DIR}/${name}_f.spv)
         add_custom_command(OUTPUT ${spvf}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
-            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 ${fsym} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvf} ${src}
+            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 ${fsym} ${fe8} ${femb} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvf} ${src}
             DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
         list(APPEND SPVS ${spvf})
         if(NOT name MATCHES "^enc_block_")
@@ -181,7 +189,7 @@ foreach(src ${SHADERS})
             set(spvl ${SPV_DIR}/${name}_fl.spv)
             add_custom_command(OUTPUT ${spvl}
                 COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
-                COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 -DFLOW=1 -DFLOW_SLOT=${slot} -DFLOW_WAIT=${fw} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvl} ${src}
+                COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 -DFLOW=1 -DFLOW_SLOT=${slot} -DFLOW_WAIT=${fw} ${fe8} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvl} ${src}
                 DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
             list(APPEND SPVS ${spvl})
             list(APPEND RUNTIME_SPVS ${spvl})
@@ -226,13 +234,19 @@ foreach(src ${SHADERS})
     # guide or a responsivity mask, whose attributes 32 / 33 the 48-byte record has no room for
     if(name MATCHES "^(enc0_attr|enc0_stage_32_64)$")
         set(fsymw)
-        if(ONR_F_SYM AND name STREQUAL "enc0_stage_32_64")
-            set(fsymw -DLT_SYM=1)
+        set(fe8w)
+        if(name STREQUAL "enc0_stage_32_64")
+            if(ONR_F_SYM)
+                set(fsymw -DLT_SYM=1)
+            endif()
+            if(NOT ONR_FP16_ONLY)
+                set(fe8w -DLT_E8RAW=1 -DLT_EMB8=1)
+            endif()
         endif()
         set(spvw ${SPV_DIR}/${name}_f_w.spv)
         add_custom_command(OUTPUT ${spvw}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
-            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 -DATTR_WIDE=1 ${fsymw} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvw} ${src}
+            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${GLSL_EXTRA} -DENC_F32=1 -DATTR_WIDE=1 ${fsymw} ${fe8w} -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spvw} ${src}
             DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
         list(APPEND SPVS ${spvw})
         list(APPEND RUNTIME_SPVS ${spvw})
