@@ -31,6 +31,7 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
     (stage / "openrr-amd" / "shaders-gfx11").mkdir(parents=True)
     (stage / "openrr-amd" / "lang" / "fonts").mkdir(parents=True)
     (stage / "openrr-amd" / "patches").mkdir(parents=True)
+    (stage / "openrr-amd" / "tools").mkdir(parents=True)
 
     (stage / "OptiScaler" / "plugins" / "openrr-amd.asi").write_bytes(
         _make_pe64(b"\0InitializeASI\0OptiPluginInit\0")
@@ -45,6 +46,14 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         (stage / "openrr-amd" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
     for pname in package_release.PATCH_FILES:
         (stage / "openrr-amd" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
+    for tname in package_release.TOOL_FILES:
+        if tname.endswith(".exe"):
+            (stage / "openrr-amd" / "tools" / tname).write_bytes(_make_pe64(b"\0openrr-cap-check\0"))
+        else:
+            (stage / "openrr-amd" / "tools" / tname).write_text(
+                "#!/usr/bin/env python3\n\"\"\"OpenRR capture checker test stub.\"\"\"\nprint('ok')\n",
+                encoding="utf-8",
+            )
 
     records_by_hash = {}
     for idx in range(shader_count):
@@ -116,16 +125,22 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OpenRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OpenRR-test")
-            expected_count = 392 + len(package_release.PATCH_FILES)
+            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
             self.assertEqual(s1.read_text(encoding="utf-8"), f"{h1}  OpenRR-test.zip\n")
             with zipfile.ZipFile(z1, "r") as zf:
                 names = zf.namelist()
+                tool_info = zf.getinfo("openrr-amd/tools/openrr-cap-check.exe")
+                self.assertEqual((tool_info.external_attr >> 16) & 0o777, 0o755)
+                py_tool_info = zf.getinfo("openrr-amd/tools/openrr-cap-check.py")
+                self.assertEqual((py_tool_info.external_attr >> 16) & 0o777, 0o755)
             self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "0.1.8plus2")
             self.assertEqual(len(names), expected_count)
             self.assertIn("OptiScaler/plugins/openrr-amd.asi", names)
+            self.assertIn("openrr-amd/tools/openrr-cap-check.exe", names)
+            self.assertIn("openrr-amd/tools/openrr-cap-check.py", names)
             self.assertIn("openrr-amd/OpenRR_LICENSE.txt", names)
             self.assertIn("openrr-amd/OpenRR_NOTICE.txt", names)
             self.assertIn("openrr-amd/OpenRR_THIRD_PARTY.md", names)
@@ -200,6 +215,31 @@ class PackageReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "NRPAL002"):
                 package_release.validate_stage(stage)
 
+    def test_rejects_corrupt_or_missing_tool_pe(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_valid_stage(Path(td))
+            tool = stage / "openrr-amd" / "tools" / "openrr-cap-check.exe"
+            tool.write_bytes(b"not a PE binary")
+            with self.assertRaisesRegex(RuntimeError, "Invalid DOS header"):
+                package_release.validate_stage(stage)
+            tool.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing required file"):
+                package_release.validate_stage(stage)
+
+    def test_rejects_corrupt_or_missing_script_tool(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_valid_stage(Path(td))
+            py_tool = stage / "openrr-amd" / "tools" / "openrr-cap-check.py"
+            py_tool.write_bytes(b"no shebang here" + b"x" * 64)
+            with self.assertRaisesRegex(RuntimeError, "Invalid script tool asset"):
+                package_release.validate_stage(stage)
+            py_tool.write_bytes(b"#!/usr/bin/env python3\n" + b"\xff" * 64)
+            with self.assertRaisesRegex(RuntimeError, "Invalid UTF-8 in script tool asset"):
+                package_release.validate_stage(stage)
+            py_tool.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing required file"):
+                package_release.validate_stage(stage)
+
     def test_parallel_zip_matches_stdlib_zipfile_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -212,7 +252,7 @@ class PackageReleaseTests(unittest.TestCase):
                     zi = zipfile.ZipInfo(filename=rel_posix, date_time=(2026, 1, 1, 0, 0, 0))
                     zi.compress_type = zipfile.ZIP_DEFLATED
                     zi.create_system = 3
-                    mode = 0o100755 if src.suffix.lower() in (".asi", ".dll") else 0o100644
+                    mode = 0o100755 if src.suffix.lower() in (".asi", ".dll", ".exe", ".py") else 0o100644
                     zi.external_attr = mode << 16
                     zf.writestr(zi, src.read_bytes())
             ref_bytes = z_ref.read_bytes()
@@ -235,7 +275,7 @@ class PackageReleaseTests(unittest.TestCase):
                     self.assertFalse(info.filename.startswith("./"))
                     self.assertNotIn("\\", info.filename)
                     self.assertEqual(info.date_time, (2026, 1, 1, 0, 0, 0))
-                    expected_mode = 0o100755 if info.filename.endswith((".asi", ".dll")) else 0o100644
+                    expected_mode = 0o100755 if info.filename.endswith((".asi", ".dll", ".exe", ".py")) else 0o100644
                     self.assertEqual(info.external_attr >> 16, expected_mode)
 
     def test_deduplicated_spv_records_validate_by_hash_set(self):

@@ -50,10 +50,11 @@
 
 ### 3. 与 [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD) 无缝共存
 - 当 `OptiScaler\plugins\` 目录下同时存在 [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD) 与 `openrr-amd.asi` 时，无需修改任何一方配置：OpenRR 会自动检测共存并启用 D3D12 Direct 模式（不叠加第二层命令列表 vtable hook），自动识别并追踪切分后的 continuation 命令列表。
+- 在 D3D12 游戏中，DLSS 5 NR 直接叠加在 OpenRR 去噪后的图像上运行并维护独立历史，不会污染 OpenRR 网络自身的历史帧（Vulkan 游戏暂不支持在 OpenRR 输出上叠加 NR）。
 
 ### 4. 原生集成 OptiScaler `PLUGINS -> OpenRR` 标签页
 - 通过 `OptiPluginInit` + `RegisterTab` 直接嵌入 OptiScaler 主菜单左侧 `PLUGINS` 栏，跟随 OptiScaler 的快捷键（默认 `Insert`）、主题与 DPI 缩放，彻底消除独立叠加层的 DX11/DX12/Vulkan/HDR 合成与按键冲突。
-- 支持游戏内实时查看状态/双轨 GPU 耗时、切换 `New` / `Fast` / `Legacy` 网络模式、D3D12 后端、深度类型、各项附加引导图（Guides），点击 `Re-init Upscaler` 即刻触发 `ReInitUpscalers` 使后端/深度变更免重启生效；所有配置依然独立保存在 `openrr-amd.ini`。
+- 支持游戏内实时查看状态/双轨 GPU 耗时、切换 **Network Mode**（`Standard` / `Legacy`）与 **Performance Preset**（`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`）、D3D12 后端、深度类型、各项附加引导图（Guides），点击 `Re-init Upscaler` 即刻触发 `ReInitUpscalers` 使后端/深度/预设变更免重启生效；所有配置依然独立保存在 `openrr-amd.ini`。
 - **零 Hook 多语言（含简中/日文/韩文）**：依托 OptiScaler nightly 的动态字形后端，在 `Language` 卡片中选择中文/日文/韩文后，可一键点击 `Configure CJK Font in OptiScaler.ini` 自动写入 `OptiScaler.ini` 的 `[Menu] UseHQFont=true` 与 `TTFFontPath`（优先指向随包附带的 `openrr-amd\lang\fonts\NotoSansCJKsc-Regular.ttf`，未找到时回退系统字体）；重启游戏后即正常显示 CJK 文字，配置生效前安全回退英文避免方块乱码。
 
 ### 5. 底层 `gpu/` 与 `runtime/` 修复（已独立提交，便于上游合入）
@@ -85,7 +86,7 @@
 
 > 从旧版本（`<= v0.1.7plus6`）升级前，请先删除游戏目录下旧版遗留的 `openrr-ngx-host.dll`（如曾安装），并清理 `OptiScaler.ini` 中手动设置的 `[Libraries] NvngxPath` 覆盖项；建议使用新版 `openrr-amd.ini`。
 
-将构建产物（共 `434` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
+将构建产物（共 `436` 个文件的通用 `stage/` 包，或直接解压 `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`）放入游戏目录（即 OptiScaler 的 `dxgi.dll` / `OptiScaler.ini` 所在目录）：
 
 | 文件 / 目录 | 放置位置（相对于 `OptiScaler.ini` 所在目录） |
 |---|---|
@@ -95,6 +96,7 @@
 | `openrr-amd\shaders-gfx11\*.spv` | `openrr-amd\shaders-gfx11\*.spv`（共 `109` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
 | `openrr-amd\aco\gfx1201\openrr-d3d12-v1\`、`openrr-amd\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含 `96` 份去重 `.nrp`（覆盖全部 `113` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
 | `openrr-amd\patches\*.onrwdiff` | `openrr-amd\patches\*.onrwdiff`（4 个 `ONRWDIFF1` 预设增量补丁，用于 `Quality` / `Balanced` / `Performance` / `Ultra Performance`） |
+| `openrr-amd\tools\openrr-cap-check.{exe,py}` | `openrr-amd\tools\`（Windows 零依赖单文件 `openrr-cap-check.exe` 约 `548 KB` + Linux / 跨平台纯标准库 Python 3 脚本 `openrr-cap-check.py`） |
 | `openrr-amd\lang\`、`openrr-amd\OpenRR_*.{txt,md}` | `openrr-amd\lang\`（多语言与 `fonts\`），以及包内随附的 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt`、`OpenRR_THIRD_PARTY.md` |
 | `nvngx_dlssd.dll`（**310.9.1 / 310.9.16**） | 游戏目录或 `openrr-amd\nvngx_dlssd.dll` |
 
@@ -114,6 +116,33 @@ LoadAsiPlugins=true
 > **重要提示**：
 > 1. **切勿将插件改名为 `*-loadlate.asi`**：OptiScaler 会将 `loadlate` 插件放到独立线程并延迟 `LateAsiPluginsDelay`（默认 30 秒）再加载。届时游戏早已完成 NGX 能力查询与 `vkCreateDevice`，OpenRR 无法注册为 DLSSD 提供者或准备 Vulkan 设备。
 > 2. **与 [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD) 共存**：将 `dlssnr-amd.asi` 与 `openrr-amd.asi` 直接同放在 `OptiScaler\plugins\` 下即可（均不要加 `loadlate`）。OpenRR 通过 OptiScaler 原生提供者通道接入并自动切换 D3D12 Direct 模式，无需改动 `dlssnr-amd` 的任何配置。
+> 3. **已知边界**：本插件面向**官方原版 OptiScaler v0.10 nightly**（若使用上游 OpenNR 定制版 OptiScaler，其本身已内置 OpenRR，更多背景与通用限制请参阅 [上游 README](https://github.com/OpenNeuralRendering/OpenRR)）；网络在启动后台线程构建，就绪前画面按缩放直通；已实测游戏包括《赛博朋克 2077》《传送门 RTX》《生化危机 9 (`re9.exe`)》《007 First Light》《影之刃零》《夺宝奇兵：古老之圈 (Vulkan)》等。
+
+---
+
+## 诊断、协助测试与离线采集指南（现版内置，无需重编）
+
+### 1. 性能排查与诊断日志（`openrr-amd.log`）
+遇到异常变慢、显存异常、画面伪影或崩溃时，**无需等待重编测试包**，按以下三步即可定位：
+
+1. **先看默认日志自查**：首帧及每 600 帧默认自动输出以下关键行：
+   - **运行后端与回退原因**：确认是否走 `D3D12 Direct` / `Vulkan (the game's device)`，或意外退回 `Vulkan Bridge`；
+   - **零拷贝直通状态**：`runtime paths (...): direct_guides=1 direct_output=1`（任一项为 `0` 表示输入或输出退回了拷贝路径）；
+   - **三段耗时与显存拆账**：`ingest / network / pack` 毫秒数（正常零拷贝时 `ingest` 与 `pack` 接近 `0`）以及 `VRAM:` 待回收上下文统计。
+2. **D3D12 深度诊断与 DRED（空文件触发）**：
+   - 在**游戏 `.exe` 同目录**下新建一个空文件 **`openrr-amd.dred`** 后重启游戏（排查完删掉即可）；
+   - 日志会自动输出 `[d3d12 diag]`（含 `color=view/copy`、`output=view/copy`、各路导图纹理状态/屏障）以及 D3D12 DRED 设备移除崩溃面包屑。
+3. **逐 Kernel GPU 耗时拆账（环境变量触发）**：
+   - 启动游戏前设置环境变量 **`ONR_RR_STAMPS=1`**（Windows Steam 启动项：`cmd /c "set ONR_RR_STAMPS=1 && %command%"`；Linux / Proton Steam 启动项：`ONR_RR_STAMPS=1 %command%`；排查完请**移除**该环境变量，不要只设为 `0`）；
+   - 日志每 600 帧将额外打印 `timestamp intervals` 与 `stamped dispatches`，精准定位耗时落在哪个内核或拷贝阶段。
+
+### 2. 协助测速与离线采集训练素材（含一键自检工具）
+1. **档位铁律**：协助做**基准测速对比**或**采集训练素材**时，请务必将模式设为 **`Mode = standard` + `Preset = full`**（在 OptiScaler `PLUGINS -> OpenRR` 修改后点击 **`Re-init Upscaler`**，或手动改完 `openrr-amd.ini` 后**重启游戏**生效；若仅反馈画面 Bug，保持出问题的档位即可）。
+2. **开启抓帧与修改快捷键（Windows / Linux Proton 均可用）**：打开 `openrr-amd.ini` 末尾 `[Debug]` 段，去掉分号注释并设置 `CaptureEnabled = true`、`CaptureDir`（留空默认 `%LOCALAPPDATA%\OpenRR\captures\<游戏名>`；Linux Wine/Proton 玩家可直接设为 `CaptureDir = Z:\home\<用户名>\openrr_captures` 落盘到原生 Linux 目录）与 `CaptureFrames`（默认 `36`）；如默认快捷键 `Ctrl+Shift+F9` 冲突，可改 `CaptureHotkey` 为单键（如 `F11`、`Pause`、`ScrollLock`）或 2–4 键组合（如 `Alt+F10`；若 Wayland 拦截热键，也可用 `CaptureStartFrame` 定时自动触发）。
+3. **录完一键自检（Windows `openrr-cap-check.exe` / Linux `openrr-cap-check.py`）**：
+   - **Windows**：无需安装 Python，将 `openrr-amd\tools\openrr-cap-check.exe` 复制到采集文件夹直接双击（或把采集目录/单个 `.onrcap` 拖到 `.exe` 上，或原地双击弹窗手选目录）；
+   - **Linux / 跨平台**：直接运行 `python3 openrr-amd/tools/openrr-cap-check.py <采集目录>`（或复制到采集目录无参运行；零第三方依赖，装有 `numpy` 时自动向量化加速）；
+   - 两者功能完全一致，几秒钟即在采集目录自动输出 **`CAPTURE_CHECK_SUMMARY_CN.txt`**、**`CAPTURE_CHECK_SUMMARY_EN.txt`**（逐段标明分辨率档位、模式与 `[合格 / OK]` / `[不合格 / NO]` 及原因）以及详细体检单 **`CAPTURE_CHECK_DETAIL.json`**；确认全部 `[合格 / OK]` 后再打包发回即可。
 
 ---
 

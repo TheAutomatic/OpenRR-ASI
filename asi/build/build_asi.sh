@@ -204,16 +204,21 @@ link_test_units() {
 }
 
 echo "[4/4] Linking binaries, building runtime SPIR-V shaders & staging package..."
-mkdir -p -- "$stage/openrr-amd/lang/fonts"
+mkdir -p -- "$stage/openrr-amd/lang/fonts" "$stage/openrr-amd/tools"
 pool_run link_and_strip_asi
 pool_run link_test_units
 pool_run "$cxx" -std=c++20 -O2 "$out/openrr_bench.o" \
     -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ -o "$out/openrr_bench.exe"
+pool_run "$cxx" -std=c++17 -Os -s -municode -DUNICODE -D_UNICODE -Wall -Wextra -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -static -static-libgcc -static-libstdc++ \
+    asi/tools/openrr_cap_check.cpp -lole32 -lshell32 -luuid -o "$stage/openrr-amd/tools/openrr-cap-check.exe"
 pool_run python3 asi/build/make_lang.py "$stage/openrr-amd/lang/English.txt" asi/src/rr_opti_plugin.cpp
 pool_wait
 
 python3 asi/build/build_shaders.py "$glslang" gpu "$stage/openrr-amd/shaders" --jobs "$jobs"
 python3 asi/build/build_shaders.py "$glslang" gpu "$stage/openrr-amd/shaders-gfx11" --gfx11 --jobs "$jobs"
+cp -- asi/tools/openrr-cap-check.py "$stage/openrr-amd/tools/openrr-cap-check.py"
+chmod 755 "$stage/openrr-amd/tools/openrr-cap-check.py"
 cp asi/openrr-amd.ini "$stage/openrr-amd.ini"
 cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt "$stage/openrr-amd/lang/"
 cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/openrr-amd/lang/fonts/"

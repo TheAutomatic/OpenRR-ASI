@@ -53,11 +53,12 @@ Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` 
 ### 3. Coexistence with [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD)
 
 - When `dlssnr-amd.asi` and `openrr-amd.asi` are both in `OptiScaler/plugins/`, no configuration changes are required for either plugin. OpenRR automatically detects coexistence, selects D3D12 Direct without adding another command-list vtable hook, and recognizes continuation command lists after splitting.
+- In D3D12 games, DLSS 5 NR runs on OpenRR's denoised image using its own separate history so OpenRR's temporal network history stays clean (running NR on OpenRR's image is not yet supported in Vulkan games).
 
 ### 4. Native OptiScaler `PLUGINS -> OpenRR` tab
 
 - Registered via `OptiPluginInit` + `RegisterTab`, inheriting OptiScaler's menu shortcut (`Insert` by default), theme, HDR rendering, and scaling without any separate SwapChain or input hooks.
-- Displays live status and dual-track GPU timings, switches `New` / `Fast` / `Legacy` network modes, D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend or depth changes take effect without restarting. Settings stay in `openrr-amd.ini`.
+- Displays live status and dual-track GPU timings, switches **Network Mode** (`Standard` / `Legacy`) and **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend, depth, or preset changes take effect without restarting. Settings stay in `openrr-amd.ini`.
 - **Zero-hook CJK localization**: leverages OptiScaler nightly's dynamic font backend. Selecting `zh-CN`, `ja`, or `ko` offers a one-click `Configure CJK Font in OptiScaler.ini` button that sets `[Menu] UseHQFont=true` and `TTFFontPath` (preferring bundled `openrr-amd/lang/fonts/NotoSansCJKsc-Regular.ttf`, then Windows system fonts); until configured and restarted, the tab safely stays in English so missing-glyph boxes never appear.
 
 ### 5. Fixes in `gpu/` and `runtime/`
@@ -92,7 +93,7 @@ Use the **[dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-projec
 
 > When upgrading from `<= v0.1.7plus6`, remove any leftover `openrr-ngx-host.dll` from the game directory, clear any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`, and replace `openrr-amd.ini` with the new file from the archive.
 
-Place the build artifacts (the 434-file unified `stage/` package, or extract `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
+Place the build artifacts (the 436-file unified `stage/` package, or extract `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
 
 | File / directory | Destination relative to `OptiScaler.ini` |
 |---|---|
@@ -102,6 +103,7 @@ Place the build artifacts (the 434-file unified `stage/` package, or extract `di
 | `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
 | `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `96` deduplicated `.nrp` files (covering all `113` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
 | `openrr-amd/patches/*.onrwdiff` | `openrr-amd/patches/*.onrwdiff` (`4` `ONRWDIFF1` delta patches for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
+| `openrr-amd/tools/openrr-cap-check.{exe,py}` | `openrr-amd/tools/` (zero-dependency Windows `openrr-cap-check.exe` `~548 KB` + Linux / cross-platform stdlib Python 3 `openrr-cap-check.py`) |
 | `openrr-amd/lang/`, `openrr-amd/OpenRR_*.{txt,md}` | `openrr-amd/lang/` (translations & `fonts/`) plus `OpenRR_LICENSE.txt`, `OpenRR_NOTICE.txt`, and `OpenRR_THIRD_PARTY.md` inside `openrr-amd/` |
 | `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
 
@@ -121,6 +123,33 @@ LoadAsiPlugins=true
 > **Important:**
 > 1. **Do not rename the plugin to `*-loadlate.asi`.** OptiScaler loads `loadlate` plugins on a separate thread after `LateAsiPluginsDelay` (30 seconds by default). By then, the game has already queried NGX capabilities and called `vkCreateDevice`, so OpenRR cannot register its DLSSD provider or prepare the Vulkan device.
 > 2. **Coexistence with [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD):** place both plugins directly in `OptiScaler/plugins/`, without `loadlate` in either name. OpenRR registers through OptiScaler's native provider API and automatically selects D3D12 Direct mode; no changes to the `dlssnr-amd` configuration are needed.
+> 3. **Scope & known limits:** This plugin targets **official OptiScaler v0.10 nightly** (upstream OpenNR's OptiScaler fork already includes OpenRR built in; see the [upstream README](https://github.com/OpenNeuralRendering/OpenRR) for shared background and general limits). The network compiles on a background thread at startup while frames pass through scaled. Tested titles include *Cyberpunk 2077*, *Portal with RTX*, *Resident Evil Requiem (`re9.exe`)*, *007 First Light*, *Phantom Blade Zero*, and *Indiana Jones and the Great Circle* (Vulkan).
+
+---
+
+## Diagnostics, Testing & Offline Capture Guide (Built-In, No Rebuild Needed)
+
+### 1. Performance & Crash Diagnostics (`openrr-amd.log`)
+If you run into unexpected slowdowns, VRAM anomalies, visual artifacts, or device removal, the release binary already includes full diagnostics — no special debug build is needed:
+
+1. **Default log quick check** (printed on frame 1 and every 600 frames):
+   - **Active backend & fallback reason**: verify `D3D12 Direct` / `Vulkan (the game's device)` vs an unintended `Vulkan Bridge` fallback.
+   - **Zero-copy pass-through status**: `runtime paths (...): direct_guides=1 direct_output=1` (`0` indicates a copy fallback on inputs or output).
+   - **Stage timing & VRAM breakdown**: `ingest / network / pack` times in ms (`ingest` and `pack` stay near `0` when zero-copy is active) plus pending-retire `VRAM:` stats.
+2. **D3D12 deep diagnostics & DRED (sentinel file trigger)**:
+   - Create an empty file named **`openrr-amd.dred`** in the **same directory as the game `.exe`** and relaunch the game (delete the file once finished).
+   - Logs detailed `[d3d12 diag]` lines (`color=view/copy`, `output=view/copy`, per-guide texture/barrier states) and enables D3D12 DRED auto-breadcrumbs on device removal.
+3. **Per-kernel GPU timestamp breakdown (environment variable trigger)**:
+   - Set **`ONR_RR_STAMPS=1`** before launching the game (Windows Steam launch option: `cmd /c "set ONR_RR_STAMPS=1 && %command%"`; Linux / Proton Steam launch option: `ONR_RR_STAMPS=1 %command%`; **unset/remove** the variable when done rather than setting `0`).
+   - Appends `timestamp intervals` and `stamped dispatches` every 600 frames to pinpoint exactly which kernel or copy stage dominates frame time.
+
+### 2. Contributing Benchmarks & Training Captures (With One-Click Self-Check)
+1. **Required mode for benchmarks & training**: Always use **`Mode = standard` + `Preset = full`** when running baseline speed tests or recording training captures (click **`Re-init Upscaler`** in OptiScaler's `PLUGINS -> OpenRR` tab, or **restart the game** after editing `openrr-amd.ini`; for bug reports, keep the failing preset).
+2. **Enabling capture & changing the hotkey (Windows & Linux Wine / Proton)**: Uncomment `[Debug]` at the bottom of `openrr-amd.ini` and set `CaptureEnabled = true`, optional `CaptureDir` (default `%LOCALAPPDATA%\OpenRR\captures\<ExeStem>`; on Linux Wine/Proton you can point directly to a native Linux path such as `CaptureDir = Z:\home\<user>\openrr_captures`), and `CaptureFrames` (default `36`). If `Ctrl+Shift+F9` conflicts with another overlay, set `CaptureHotkey` to any single key (e.g. `F11`, `Pause`, `ScrollLock`) or 2–4 key chord (e.g. `Alt+F10`; or use `CaptureStartFrame` if a Wayland compositor intercepts hotkeys).
+3. **One-click self-check (`openrr-cap-check.exe` on Windows / `openrr-cap-check.py` on Linux)**:
+   - **Windows**: No Python required — copy `openrr-amd/tools/openrr-cap-check.exe` into your capture folder and double-click it (or drag-and-drop the capture folder / a single `.onrcap` file onto the `.exe`, or double-click anywhere to pick a folder via the Windows dialog).
+   - **Linux / cross-platform**: Run `python3 openrr-amd/tools/openrr-cap-check.py <capture_folder>` (or copy into the capture folder and run with no arguments; pure Python 3 stdlib, auto-accelerated when `numpy` is installed).
+   - Both tools produce identical reports directly inside the capture folder: **`CAPTURE_CHECK_SUMMARY_CN.txt`**, **`CAPTURE_CHECK_SUMMARY_EN.txt`** (clear per-clip resolution tier, active mode, `[OK]` / `[NO]` status, and failure reasons), and **`CAPTURE_CHECK_DETAIL.json`**. Share clips marked `[OK]` along with the summary!
 
 ---
 

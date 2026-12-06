@@ -28,6 +28,7 @@ FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
 ROOT_FILES = ("openrr-amd.ini",)
 DATA_DOC_FILES = ("OpenRR_LICENSE.txt", "OpenRR_NOTICE.txt", "OpenRR_THIRD_PARTY.md")
 PATCH_FILES = ("q3c.onrwdiff", "p3_1.onrwdiff", "q4a_v2.onrwdiff", "q6b.onrwdiff")
+TOOL_FILES = ("openrr-cap-check.exe", "openrr-cap-check.py")
 
 _FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 _ZIP_CD_STRUCT = struct.Struct("<4s4B4HL2L5H2L")
@@ -286,6 +287,22 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         prefetched[pf] = pbytes
         expected.add(pf.relative_to(stage).as_posix())
 
+    tools_dir = _require_exact_child(data_dir, "tools", expect_dir=True, dir_cache=dir_cache)
+    for tname in TOOL_FILES:
+        tf = _require_exact_child(tools_dir, tname, expect_dir=False, dir_cache=dir_cache)
+        if tf.suffix.lower() == ".exe":
+            tbytes = _verify_pe64(tf)
+        else:
+            tbytes = tf.read_bytes()
+            if not tbytes.startswith(b"#!") or len(tbytes) < 64:
+                raise RuntimeError(f"Invalid script tool asset: {tf}")
+            try:
+                tbytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RuntimeError(f"Invalid UTF-8 in script tool asset: {tf}") from exc
+        prefetched[tf] = tbytes
+        expected.add(tf.relative_to(stage).as_posix())
+
     actual_set = set(actual_rel.keys())
     if actual_set != expected:
         diff = sorted(actual_set ^ expected)
@@ -309,7 +326,7 @@ def _write_deterministic_zip_stdlib(entries: list[tuple[str, Path]], tmp_path: P
             zi.create_system = 3
             if compresslevel is not None:
                 zi.compress_level = compresslevel
-            mode = 0o100755 if src.suffix.lower() in (".asi", ".dll") else 0o100644
+            mode = 0o100755 if src.suffix.lower() in (".asi", ".dll", ".exe", ".py") else 0o100644
             zi.external_attr = mode << 16
             zf.writestr(zi, src.read_bytes())
     return _sha256(tmp_path.read_bytes())
@@ -387,7 +404,7 @@ def write_deterministic_zip(
         zi = zipfile.ZipInfo(filename=rel_posix, date_time=_FIXED_DATE_TIME)
         zi.compress_type = zipfile.ZIP_DEFLATED
         zi.create_system = 3
-        mode = 0o100755 if suffix in (".asi", ".dll") else 0o100644
+        mode = 0o100755 if suffix in (".asi", ".dll", ".exe", ".py") else 0o100644
         zi.external_attr = mode << 16
         try:
             fname_bytes = rel_posix.encode("ascii")
