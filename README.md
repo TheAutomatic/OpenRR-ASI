@@ -30,7 +30,7 @@
 
 #### 三档网络模式与实测表现（RX 9070 XT，`v0.1.7plus`）
 
-可在 OptiScaler 主菜单 `PLUGINS -> OpenRR` 标签页或 `openrr-amd.ini` 的 `[OpenRR] Mode`（`standard` / `legacy`）+ `Preset`（`full` / `quality` / `balanced` / `performance` / `ultra_performance`）中切换（`v0.1.8plus` 默认 `Standard + Balanced`；旧配置 `Mode = fast` 将自动平滑迁移为 `Standard + Performance`）。下表保留 `v0.1.7plus` 时代基准作历史对照：
+可在 OptiScaler 主菜单 `PLUGINS -> OpenRR` 标签页或 `openrr-amd.ini` 的 `[OpenRR] Mode`（`standard` / `legacy`）+ `Preset`（`full` / `quality` / `balanced` / `performance` / `ultra_performance`）中切换（`v0.1.8plus` 默认 `Standard + Balanced`；旧配置 `Mode = fast` 将自动平滑迁移为 `Standard + Performance`；在菜单中切换会自动触发 `Re-init Upscaler`，手动编辑 `openrr-amd.ini` 修改 `Preset` 后需点击 `Re-init Upscaler` 或重启游戏生效）。下表保留 `v0.1.7plus` 时代基准作历史对照：
 
 | 模式 | 1080p Quality | 1440p Quality | 4K Quality | 相对官方 `v0.1.7` 提速（`3×ABBA`） | 相对 RTX 5090 画质（47 帧均值 `PSNR_01` / Reinhard） |
 |---|---|---|---|---|---|

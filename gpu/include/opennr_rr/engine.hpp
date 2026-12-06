@@ -129,18 +129,21 @@ constexpr uint32_t kCapMetaPatchBit       = 1u << 9;
 constexpr uint32_t kCapMetaHeadFaBit      = 1u << 10;
 constexpr uint32_t kCapMetaDeepModeShift  = 11u;   // 4 bits (0..15)
 constexpr uint32_t kCapMetaDeepLevelShift = 15u;   // 4 bits (0..15)
-constexpr uint32_t kCapMetaStandardBit    = 1u << 19; // 1 = Standard (_lt active), 0 = Legacy
-constexpr uint32_t kCapMetaLxBit          = 1u << 20; // 1 = Experimental _lx active
+constexpr uint32_t kCapMetaStandardBit      = 1u << 19; // 1 = Standard (_lt active), 0 = Legacy
+constexpr uint32_t kCapMetaLxBit            = 1u << 20; // 1 = Experimental _lx active
+constexpr uint32_t kCapMetaCustomWeightsBit = 1u << 21; // 1 = External custom weights (ONR_WEIGHTS_PATH / direct ONRW01)
 
 inline uint32_t pack_capture_meta(uint32_t active_preset, bool patch_applied, bool headfa_active,
-                                  uint32_t deep_mode, uint32_t deep_level, bool standard_mode, bool lx_mode) {
+                                  uint32_t deep_mode, uint32_t deep_level, bool standard_mode, bool lx_mode,
+                                  bool custom_weights = false) {
     return (active_preset & kCapMetaPresetMask) | kCapMetaValidBit |
            (patch_applied ? kCapMetaPatchBit : 0u) |
            (headfa_active ? kCapMetaHeadFaBit : 0u) |
            ((deep_mode & 0xFu) << kCapMetaDeepModeShift) |
            ((deep_level & 0xFu) << kCapMetaDeepLevelShift) |
            (standard_mode ? kCapMetaStandardBit : 0u) |
-           (lx_mode ? kCapMetaLxBit : 0u);
+           (lx_mode ? kCapMetaLxBit : 0u) |
+           (custom_weights ? kCapMetaCustomWeightsBit : 0u);
 }
 
 inline bool capture_meta_is_clean_training(uint32_t meta) {
@@ -149,6 +152,7 @@ inline bool capture_meta_is_clean_training(uint32_t meta) {
     const uint32_t dmode = (meta >> kCapMetaDeepModeShift) & 0xFu;
     return (meta & kCapMetaStandardBit) != 0u &&
            (meta & kCapMetaLxBit) == 0u &&
+           (meta & kCapMetaCustomWeightsBit) == 0u &&
            preset == 0u &&
            (meta & kCapMetaPatchBit) == 0u &&
            (meta & kCapMetaHeadFaBit) == 0u &&
@@ -253,10 +257,11 @@ public:
     // LT_ENGINE_DEEP belongs to the experimental level: off until the runtime asks (ONR_RR_DEEP turns it on by itself)
     void set_deep_on(bool on) { deep_on_ = on; }
     void set_headfa_4dec(bool on) { headfa_4dec_ = on; }
-    void set_capture_runtime_meta(uint32_t active_preset, bool patch_applied, bool lx_active) {
+    void set_capture_runtime_meta(uint32_t active_preset, bool patch_applied, bool lx_active, bool custom_weights = false) {
         cap_.meta_preset = active_preset;
         cap_.meta_patch = patch_applied;
         cap_.meta_lx = lx_active;
+        cap_.meta_custom_weights = custom_weights;
     }
     int deep_mode() const { return deep_mode_; }
     int deep_level() const { return deep_level_; }
@@ -414,6 +419,7 @@ private:
         uint32_t meta_preset = 0;
         bool meta_patch = false;
         bool meta_lx = false;
+        bool meta_custom_weights = false;
         int active_slot = -1;
         CapSlot ring[kCapRing];
         std::unique_ptr<CapIo> io;

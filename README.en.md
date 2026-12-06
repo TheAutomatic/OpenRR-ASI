@@ -31,7 +31,7 @@ Upstream OpenRR builds as an external `OpenNrRrRuntime.dll` by default and requi
 
 #### Network modes, performance, and VRAM overview (RX 9070 XT, `v0.1.7plus`)
 
-Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` / `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `openrr-amd.ini` (`v0.1.8plus` defaults to `Standard + Balanced`; legacy `Mode = fast` auto-migrates to `Standard + Performance`). Historical `v0.1.7plus` reference baselines:
+Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` / `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `openrr-amd.ini` (`v0.1.8plus` defaults to `Standard + Balanced`; legacy `Mode = fast` auto-migrates to `Standard + Performance`; menu switches auto-trigger `Re-init Upscaler`, while manual `Preset` edits in `openrr-amd.ini` take effect on `Re-init Upscaler` or game restart). Historical `v0.1.7plus` reference baselines:
 
 | Mode | 1080p Quality | 1440p Quality | 4K Quality | Speedup vs Official `v0.1.7` (`3×ABBA`) | Quality vs RTX 5090 (47-Frame Mean `PSNR_01` / Reinhard) |
 |---|---|---|---|---|---|

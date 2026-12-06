@@ -452,6 +452,7 @@ struct Ctx {
     bool hfa4_ok = false;
     bool headfa_want = false;
     bool patch_applied = false;
+    bool custom_weights = false;
     std::string preset_note;
     int preset_logged = -1;
     std::atomic<bool> built{false};
@@ -764,17 +765,20 @@ void build_network(Ctx* c) {
                     }
                 }
             }
+            const bool resolved_custom_weights = (c->w.from_onrw && !resolved_patch);
             {
                 std::lock_guard l(c->m);
                 c->active_preset = resolved_preset;
                 c->patch_applied = resolved_patch;
+                c->custom_weights = resolved_custom_weights;
                 c->headfa_want = resolved_hfa;
                 c->preset_note = resolved_note;
             }
             c->weights_ok = true;
-            g_log("weights rebuilt from %s (version %s, preset=%s, patch=%s%s%s) in %.0f ms",
+            g_log("weights rebuilt from %s (version %s, preset=%s, patch=%s%s%s%s) in %.0f ms",
                   c->weights_source.c_str(), c->w.version.c_str(), preset_name(resolved_preset),
                   resolved_patch ? "on" : "off",
+                  resolved_custom_weights ? ", custom_weights=on" : "",
                   resolved_note.empty() ? "" : ", ",
                   resolved_note.c_str(),
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -844,6 +848,7 @@ void build_network(Ctx* c) {
             {
                 std::lock_guard l(c->m);
                 c->patch_applied = false;
+                c->custom_weights = c->w.from_onrw;
                 c->headfa_want = false;
                 if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
                     c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
@@ -1551,7 +1556,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
         c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat);
         c->engine.set_fp8_ok(c->dev.info().fp8_coopmat);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false, c->custom_weights);
         if (getenv("ONR_RR_NO_SAMPLER")) c->engine.set_history_sampler(false);   // measurements
         c->engine_ready = true;
         c->gpu_hist.clear();
@@ -1587,7 +1592,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
         c->engine.set_lite_on(use_lite);
         c->engine.set_headfa_4dec(use_hfa4);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx, c->custom_weights);
         const bool env_deep_override = (getenv("ONR_RR_DEEP") != nullptr);
         if (!env_deep_override) {
             if (lx) {
@@ -1615,9 +1620,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
                   c->preset_note.empty() ? "" : ", ",
                   c->preset_note.c_str(),
                   (unsigned long long)c->frames);
-            if (get_capture_config().enabled && (c->active_preset != ONR_RR_PRESET_FULL || c->patch_applied)) {
-                g_log("[openrr capture] note: active preset=%s (for clean training captures, set Mode = standard and Preset = full; keep current preset only for bug reproduction)",
-                      preset_name(c->active_preset));
+            if (get_capture_config().enabled && (c->active_preset != ONR_RR_PRESET_FULL || c->patch_applied || c->custom_weights)) {
+                g_log("[openrr capture] note: active preset=%s custom_weights=%d (for clean training captures, set Mode = standard, Preset = full, and unset ONR_WEIGHTS_PATH; keep current settings only for bug reproduction)",
+                      preset_name(c->active_preset), c->custom_weights ? 1 : 0);
             }
         }
         if (c->lite_want && c->lx_logged != int(lx)) {

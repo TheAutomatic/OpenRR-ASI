@@ -34,8 +34,9 @@ constexpr uint32_t kCapMetaPatchBit       = 1u << 9;
 constexpr uint32_t kCapMetaHeadFaBit      = 1u << 10;
 constexpr uint32_t kCapMetaDeepModeShift  = 11u;
 constexpr uint32_t kCapMetaDeepLevelShift = 15u;
-constexpr uint32_t kCapMetaStandardBit    = 1u << 19;
-constexpr uint32_t kCapMetaLxBit          = 1u << 20;
+constexpr uint32_t kCapMetaStandardBit      = 1u << 19;
+constexpr uint32_t kCapMetaLxBit            = 1u << 20;
+constexpr uint32_t kCapMetaCustomWeightsBit = 1u << 21;
 
 constexpr uint32_t kCapFlagReset     = 1u << 0;
 constexpr uint32_t kCapFlagFast      = 1u << 1;
@@ -98,6 +99,7 @@ inline bool meta_is_clean_training(uint32_t meta) {
     const uint32_t dmode = (meta >> kCapMetaDeepModeShift) & 0xFu;
     return (meta & kCapMetaStandardBit) != 0u &&
            (meta & kCapMetaLxBit) == 0u &&
+           (meta & kCapMetaCustomWeightsBit) == 0u &&
            preset == 0u &&
            (meta & kCapMetaPatchBit) == 0u &&
            (meta & kCapMetaHeadFaBit) == 0u &&
@@ -264,6 +266,7 @@ struct ClipReport {
     uint32_t capture_meta = 0;
     bool meta_valid = false;
     bool meta_clean = false;
+    bool meta_custom_weights = false;
     bool meta_consistent = true;
     bool res_consistent = true;
     bool clip_frames_contiguous = true;
@@ -323,10 +326,11 @@ std::string format_mode_label(uint32_t meta, uint32_t flags) {
         const bool patch = (meta & kCapMetaPatchBit) != 0u;
         const bool hfa = (meta & kCapMetaHeadFaBit) != 0u;
         const uint32_t dmode = (meta >> kCapMetaDeepModeShift) & 0xFu;
+        const bool custom_w = (meta & kCapMetaCustomWeightsBit) != 0u;
         std::string s = is_std ? (is_lx ? "Fast(_lx)" : "Standard") : "Legacy";
         s += " + ";
         s += preset_name(preset);
-        if (patch || hfa || dmode != 0u) {
+        if (patch || hfa || dmode != 0u || custom_w) {
             s += " [";
             bool first = true;
             auto add = [&](const char* t) {
@@ -337,6 +341,7 @@ std::string format_mode_label(uint32_t meta, uint32_t flags) {
             if (patch) add("patch");
             if (hfa) add("HeadFA");
             if (dmode != 0u) add("Mode5");
+            if (custom_w) add("custom-weights");
             s += "]";
         }
         return s;
@@ -562,6 +567,7 @@ ClipReport audit_clip(const std::wstring& root, const std::wstring& clip_dir, in
             rep.capture_meta = first_meta;
             rep.meta_valid = (first_meta & kCapMetaValidBit) != 0u;
             rep.meta_clean = meta_is_clean_training(first_meta);
+            rep.meta_custom_weights = rep.meta_valid && (first_meta & kCapMetaCustomWeightsBit) != 0u;
             rep.mode_label = format_mode_label(first_meta, first_flags);
             prev_eng = fe.hdr.engine_frame;
             if (fe.hdr.clip_frame != 0u) rep.clip_frames_contiguous = false;
@@ -750,7 +756,12 @@ ClipReport audit_clip(const std::wstring& root, const std::wstring& clip_dir, in
     }
     if (have_first) {
         if (rep.meta_valid) {
-            if (!rep.meta_clean) {
+            if (rep.meta_custom_weights) {
+                add_fail("CUSTOM_WEIGHTS",
+                         "\u4F7F\u7528\u4E86\u5916\u90E8\u81EA\u5B9A\u4E49\u6743\u91CD ONR_WEIGHTS_PATH (" + rep.mode_label + "\uFF0C\u8BAD\u7EC3\u91C7\u96C6\u5FC5\u987B\u4F7F\u7528\u539F\u7248 DLL \u6743\u91CD\uFF0C\u8BF7\u6E05\u9664 ONR_WEIGHTS_PATH \u5E76\u91CD\u542F\u6E38\u620F)",
+                         "External custom weights loaded via ONR_WEIGHTS_PATH (" + rep.mode_label + "; unset ONR_WEIGHTS_PATH and restart game for clean training captures)");
+            }
+            if (!meta_is_clean_training(first_meta & ~kCapMetaCustomWeightsBit)) {
                 add_fail("NOT_STANDARD_FULL",
                          "\u975E Standard + Full \u6863\u4F4D (" + rep.mode_label + "\uFF0C\u8BF7\u5207\u56DE Standard + Full \u5E76 Re-init/\u91CD\u542F\u6E38\u620F\u540E\u91CD\u5F55)",
                          "Not Standard + Full (" + rep.mode_label + "; switch to Standard + Full and Re-init/restart game)");
@@ -988,7 +999,7 @@ std::string build_detail_json(const std::string& root_u8, const std::vector<Clip
         std::snprintf(buf, sizeof(buf),
                       "      \"render_w\": %d, \"render_h\": %d, \"output_w\": %d, \"output_h\": %d,\n"
                       "      \"frames\": %d, \"total_bytes\": %llu,\n"
-                      "      \"capture_meta_hex\": \"0x%08x\", \"meta_valid\": %s, \"meta_clean_training\": %s, \"meta_consistent\": %s,\n"
+                      "      \"capture_meta_hex\": \"0x%08x\", \"meta_valid\": %s, \"meta_clean_training\": %s, \"meta_custom_weights\": %s, \"meta_consistent\": %s,\n"
                       "      \"res_consistent\": %s, \"clip_frames_contiguous\": %s, \"engine_frame_gaps\": %d,\n"
                       "      \"reset_f0\": %d, \"mid_resets\": %d, \"corrupt_files\": %d,\n"
                       "      \"non_finite_img\": %llu, \"non_finite_mv\": %llu,\n"
@@ -999,6 +1010,7 @@ std::string build_detail_json(const std::string& root_u8, const std::vector<Clip
                       r.capture_meta,
                       r.meta_valid ? "true" : "false",
                       r.meta_clean ? "true" : "false",
+                      r.meta_custom_weights ? "true" : "false",
                       r.meta_consistent ? "true" : "false",
                       r.res_consistent ? "true" : "false",
                       r.clip_frames_contiguous ? "true" : "false",

@@ -35,8 +35,9 @@ CAP_META_VALID_BIT       = 1 << 8
 CAP_META_PATCH_BIT       = 1 << 9
 CAP_META_HEADFA_BIT      = 1 << 10
 CAP_META_DEEP_MODE_SHIFT = 11
-CAP_META_STANDARD_BIT    = 1 << 19
-CAP_META_LX_BIT          = 1 << 20
+CAP_META_STANDARD_BIT       = 1 << 19
+CAP_META_LX_BIT             = 1 << 20
+CAP_META_CUSTOM_WEIGHTS_BIT = 1 << 21
 
 CAP_FLAG_RESET      = 1 << 0
 CAP_FLAG_FAST       = 1 << 1
@@ -74,6 +75,7 @@ def meta_is_clean_training(meta: int) -> bool:
     return (
         (meta & CAP_META_STANDARD_BIT) != 0
         and (meta & CAP_META_LX_BIT) == 0
+        and (meta & CAP_META_CUSTOM_WEIGHTS_BIT) == 0
         and preset == 0
         and (meta & CAP_META_PATCH_BIT) == 0
         and (meta & CAP_META_HEADFA_BIT) == 0
@@ -119,6 +121,7 @@ def format_mode_label(meta: int, flags: int) -> str:
         patch = (meta & CAP_META_PATCH_BIT) != 0
         hfa = (meta & CAP_META_HEADFA_BIT) != 0
         dmode = (meta >> CAP_META_DEEP_MODE_SHIFT) & 0xF
+        custom_w = (meta & CAP_META_CUSTOM_WEIGHTS_BIT) != 0
         s = ("Fast(_lx)" if is_lx else "Standard") if is_std else "Legacy"
         s += f" + {preset_name(preset)}"
         tags = []
@@ -128,6 +131,8 @@ def format_mode_label(meta: int, flags: int) -> str:
             tags.append("HeadFA")
         if dmode != 0:
             tags.append("Mode5")
+        if custom_w:
+            tags.append("custom-weights")
         if tags:
             s += " [" + ",".join(tags) + "]"
         return s
@@ -371,6 +376,7 @@ def audit_clip(root: Path, clip_dir: Path, min_frames: int, *, use_numpy: bool =
         "capture_meta": 0,
         "meta_valid": False,
         "meta_clean_training": False,
+        "meta_custom_weights": False,
         "meta_consistent": True,
         "res_consistent": True,
         "clip_frames_contiguous": True,
@@ -497,6 +503,7 @@ def audit_clip(root: Path, clip_dir: Path, min_frames: int, *, use_numpy: bool =
             rep["capture_meta"] = first_meta
             rep["meta_valid"] = (first_meta & CAP_META_VALID_BIT) != 0
             rep["meta_clean_training"] = meta_is_clean_training(first_meta)
+            rep["meta_custom_weights"] = rep["meta_valid"] and (first_meta & CAP_META_CUSTOM_WEIGHTS_BIT) != 0
             rep["mode"] = format_mode_label(first_meta, first_flags)
             prev_eng = fe["engine_frame"]
             if fe["clip_frame"] != 0:
@@ -628,7 +635,13 @@ def audit_clip(root: Path, clip_dir: Path, min_frames: int, *, use_numpy: bool =
         )
     if have_first:
         if rep["meta_valid"]:
-            if not rep["meta_clean_training"]:
+            if rep["meta_custom_weights"]:
+                add_fail(
+                    "CUSTOM_WEIGHTS",
+                    f"使用了外部自定义权重 ONR_WEIGHTS_PATH ({rep['mode']}，训练采集必须使用原版 DLL 权重，请清除 ONR_WEIGHTS_PATH 并重启游戏)",
+                    f"External custom weights loaded via ONR_WEIGHTS_PATH ({rep['mode']}; unset ONR_WEIGHTS_PATH and restart game for clean training captures)",
+                )
+            if not meta_is_clean_training(first_meta & ~CAP_META_CUSTOM_WEIGHTS_BIT):
                 add_fail(
                     "NOT_STANDARD_FULL",
                     f"非 Standard + Full 档位 ({rep['mode']}，请切回 Standard + Full 并 Re-init/重启游戏后重录)",
@@ -777,6 +790,7 @@ def build_detail_json(root_str: str, reps: list[dict], min_frames: int) -> str:
             "capture_meta_hex": f"0x{r['capture_meta']:08x}",
             "meta_valid": r["meta_valid"],
             "meta_clean_training": r["meta_clean_training"],
+            "meta_custom_weights": r["meta_custom_weights"],
             "meta_consistent": r["meta_consistent"],
             "res_consistent": r["res_consistent"],
             "clip_frames_contiguous": r["clip_frames_contiguous"],
