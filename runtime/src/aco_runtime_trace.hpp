@@ -14,14 +14,14 @@ static_assert(offsetof(onr::PostDltPC,dh_in)==184 && offsetof(onr::AePC,exposure
 namespace onr {
 struct EngineRuntimeTraceAccess {
     static uint64_t phase(const Engine& e) { return e.frame_; }
-    static bool fresh(const Engine& e) { return e.fresh_; }
+    static bool fresh(const Engine& e) { return e.fresh_net_ || e.fresh_post_; }
     static bool sampled(const Engine& e) {return e.fast_ && e.sampler_ && e.hist_img_[0].img && e.hist_img_[1].img;}
     static bool flow(const Engine& e) {
         bool on=e.flow_on_ && e.fast_ && (e.pad_.y>>2)/8+1<=240;
         for(const auto& n:Engine::flow_kernel_names())on=on && e.k_->has(n);
         return on;
     }
-    static void align_phase(Engine& e) {e.frame_=0;e.fresh_=true;}
+    static void align_phase(Engine& e) {e.frame_=0;e.fresh_net_=e.fresh_post_=true;}
     static std::vector<Buffer> roots(const Engine& e) {
         auto v=e.sized_; v.insert(v.end(),e.fixed_.begin(),e.fixed_.end());
         for (auto b:e.hist_) if(b.addr) v.push_back(b);

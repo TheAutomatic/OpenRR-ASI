@@ -2301,6 +2301,297 @@ static int test_d3d12_gpu_and_engine() {
                 return 1;
             }
 
+            // ---- WP-B4 Phase 1: Preserve post-stage 1.5x history, exposure, delta/transparency history & matrices across in-range DRS (f.reset=false) ----
+            {
+                std::string wp_smp_why;
+                if (!d3d.init_sampler(wp_smp_why)) {
+                    std::fprintf(stderr, "FAIL: WP-B4 d3d.init_sampler failed: %s\n", wp_smp_why.c_str());
+                    k_lite.unload(d3d);
+                    k_fast.unload(d3d);
+                    dev->Release();
+                    return 1;
+                }
+
+                const onr::I2 r_a{320, 180};
+                const onr::I2 r_b{256, 144};
+                const onr::I2 r_big{384, 216};
+                const onr::I2 wp_out{480, 270};
+                const size_t max_rpx = size_t(r_big.x) * r_big.y;
+                const size_t wp_opx = size_t(wp_out.x) * wp_out.y;
+
+                onr::Buffer w_col = d3d.create_unzeroed(max_rpx * 8);
+                onr::Buffer w_alb = d3d.create_unzeroed(max_rpx * 4);
+                onr::Buffer w_spc = d3d.create_unzeroed(max_rpx * 4);
+                onr::Buffer w_nrm = d3d.create_unzeroed(max_rpx * 8);
+                onr::Buffer w_rgh = d3d.create_unzeroed(max_rpx * 2);
+                onr::Buffer w_dep = d3d.create_unzeroed(max_rpx * 4);
+                onr::Buffer w_mv  = d3d.create_unzeroed(max_rpx * 4);
+                onr::Buffer w_hit = d3d.create_unzeroed(max_rpx * 2);
+                onr::Buffer w_tl  = d3d.create_unzeroed(max_rpx * 8);
+                onr::Buffer w_to  = d3d.create_unzeroed(max_rpx * 8);
+                onr::Buffer w_dfn = d3d.create_unzeroed(max_rpx * 8);
+                onr::Buffer w_out = d3d.create_unzeroed(wp_opx * 8);
+
+                auto cleanup_wp_bufs = [&] {
+                    for (onr::Buffer* b : {&w_col, &w_alb, &w_spc, &w_nrm, &w_rgh, &w_dep, &w_mv, &w_hit, &w_tl, &w_to, &w_dfn, &w_out})
+                        d3d.destroy(*b);
+                };
+
+                d3d.begin_batch();
+                d3d.fill(w_alb, 0x80808080u);
+                d3d.fill(w_spc, 0x20202020u);
+                d3d.fill(w_nrm, 0x00003C00u);
+                d3d.fill(w_rgh, 0x38003800u);
+                d3d.fill(w_dep, 0x3F800000u);
+                d3d.fill(w_hit, 0x3C003C00u);
+                d3d.fill(w_out, 0u);
+                d3d.end_batch();
+
+                auto upload_scene = [&](onr::I2 r, float base_hi, float base_lo, float mvx, float mvy) {
+                    const size_t px = size_t(r.x) * r.y;
+                    std::vector<uint16_t> col(px * 4), mv(px * 2), tl(px * 4), to(px * 4), dfn(px * 4);
+                    const uint16_t mvx_h = _cvtss_sh(mvx, 0), mvy_h = _cvtss_sh(mvy, 0);
+                    const uint16_t tl_rgb_h = _cvtss_sh(0.05f, 0), tl_a_h = _cvtss_sh(0.15f, 0);
+                    const uint16_t to_h = _cvtss_sh(0.25f, 0);
+                    for (int y = 0; y < r.y; ++y) {
+                        for (int x = 0; x < r.x; ++x) {
+                            const size_t i = size_t(y) * size_t(r.x) + size_t(x);
+                            const bool chk = (((x >> 3) + (y >> 3)) & 1) != 0;
+                            const float grad = 0.04f * float(x) / float(r.x);
+                            const float v = (chk ? base_hi : base_lo) + grad;
+                            col[4 * i + 0] = _cvtss_sh(v, 0);
+                            col[4 * i + 1] = _cvtss_sh(v * 0.92f, 0);
+                            col[4 * i + 2] = _cvtss_sh(v * 0.84f, 0);
+                            col[4 * i + 3] = 0x3C00u;
+                            mv[2 * i + 0] = mvx_h;
+                            mv[2 * i + 1] = mvy_h;
+                            tl[4 * i + 0] = tl_rgb_h;
+                            tl[4 * i + 1] = tl_rgb_h;
+                            tl[4 * i + 2] = tl_rgb_h;
+                            tl[4 * i + 3] = tl_a_h;
+                            to[4 * i + 0] = to_h;
+                            to[4 * i + 1] = to_h;
+                            to[4 * i + 2] = to_h;
+                            to[4 * i + 3] = 0x3C00u;
+                            dfn[4 * i + 0] = _cvtss_sh(v * 1.05f, 0);
+                            dfn[4 * i + 1] = _cvtss_sh(v * 0.95f, 0);
+                            dfn[4 * i + 2] = _cvtss_sh(v * 0.85f, 0);
+                            dfn[4 * i + 3] = 0x3C00u;
+                        }
+                    }
+                    d3d.upload(w_col, col.data(), col.size() * 2);
+                    d3d.upload(w_mv, mv.data(), mv.size() * 2);
+                    d3d.upload(w_tl, tl.data(), tl.size() * 2);
+                    d3d.upload(w_to, to.data(), to.size() * 2);
+                    d3d.upload(w_dfn, dfn.data(), dfn.size() * 2);
+                };
+
+                onr::Engine eng_keep, eng_reset;
+                for (onr::Engine* e : {&eng_keep, &eng_reset}) {
+                    e->init(d3d, k_fast, w);
+                    e->set_fast(true);
+                    e->set_fp8_ok(vk.info().fp8_coopmat);
+                    e->set_lite(&k_lite);
+                    e->set_lite_on(true);
+                    e->resize(r_a, wp_out);
+                }
+
+                bool wpb4_ok = true;
+                auto fail_wpb4 = [&](const char* msg) {
+                    std::fprintf(stderr, "FAIL: WP-B4 %s\n", msg);
+                    wpb4_ok = false;
+                };
+
+                // 1. Initial resize checks
+                if (!eng_keep.last_resize_allocated() ||
+                    !onr::EngineTestAccess::fresh_net(eng_keep) ||
+                    !onr::EngineTestAccess::fresh_post(eng_keep) ||
+                    !eng_keep.history_sampler_active()) {
+                    fail_wpb4("initial resize state mismatch or sampler inactive");
+                }
+
+                onr::Guides wg{w_col.addr, w_alb.addr, w_spc.addr, w_nrm.addr, w_rgh.addr, w_dep.addr, w_mv.addr, w_hit.addr};
+                onr::EngineFrame wef{};
+                wef.render = r_a;
+                wef.output = wp_out;
+                wef.mv_jittered = true;
+                wef.transparency = w_tl.addr;
+                wef.transparency_opacity = w_to.addr;
+                for (int i = 0; i < 16; ++i) {
+                    wef.world_to_view[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+                    wef.view_to_clip[i]  = (i % 5 == 0) ? 1.0f : 0.0f;
+                }
+
+                // 2. Warm up frames 0..5 on both engines identically (bright ~0.60/0.40 checkerboard, f=4,5 with DfnEdit::display)
+                upload_scene(r_a, 0.60f, 0.40f, 0.25f, -0.15f);
+                for (int f = 0; f < 6 && wpb4_ok; ++f) {
+                    wef.reset = (f == 0);
+                    wef.jitter[0] = (f & 1) ? 0.25f : -0.25f;
+                    wef.jitter[1] = (f & 2) ? 0.25f : -0.25f;
+                    const bool use_dlt = (f >= 4);
+                    const onr::DfnEdit edit = use_dlt ? onr::DfnEdit::display : onr::DfnEdit::none;
+                    const onr::DfnImport imp = use_dlt ? onr::DfnImport{w_dfn.addr, uint32_t(r_a.x) * 8u, 1u} : onr::DfnImport{};
+                    for (onr::Engine* e : {&eng_keep, &eng_reset}) {
+                        d3d.begin_own();
+                        e->record_net(wef, wg, use_dlt ? w_dfn.addr : 0, use_dlt ? uint32_t(r_a.x) * 8u : 0u, edit, true);
+                        e->record_post(wef, w_out.addr, edit, imp);
+                        d3d.submit_own();
+                    }
+                }
+                std::vector<uint16_t> out_steady(wp_opx * 4);
+                d3d.download(w_out, out_steady.data(), out_steady.size() * 2);
+
+                if (wpb4_ok && (onr::EngineTestAccess::fresh_net(eng_keep) ||
+                                onr::EngineTestAccess::fresh_post(eng_keep) ||
+                                !onr::EngineTestAccess::last_ds2_ran(eng_keep) ||
+                                !onr::EngineTestAccess::tl_last(eng_keep) ||
+                                !onr::EngineTestAccess::to_last(eng_keep) ||
+                                onr::EngineTestAccess::nr_frame(eng_keep) != 5ull)) {
+                    fail_wpb4("steady f=5 postconditions mismatch");
+                }
+
+                // 3. In-range DRS downscale resize(r_b, wp_out): fresh_net=true, fresh_post=false, tl_last/to_last/nr_frame preserved
+                eng_keep.resize(r_b, wp_out);
+                eng_reset.resize(r_b, wp_out);
+                if (wpb4_ok && (eng_keep.last_resize_allocated() ||
+                                !onr::EngineTestAccess::fresh_net(eng_keep) ||
+                                onr::EngineTestAccess::fresh_post(eng_keep) ||
+                                !onr::EngineTestAccess::tl_last(eng_keep) ||
+                                !onr::EngineTestAccess::to_last(eng_keep) ||
+                                onr::EngineTestAccess::nr_frame(eng_keep) != 5ull)) {
+                    fail_wpb4("in-range DRS resize(r_b) altered post/delta/tl state");
+                }
+
+                // 4. Frame 6 at r_b (~0.20/0.10 darker scene): compare eng_keep(f.reset=false) vs eng_reset(f.reset=true)
+                upload_scene(r_b, 0.20f, 0.10f, 0.25f, -0.15f);
+                wef.render = r_b;
+                wef.jitter[0] = -0.25f;
+                wef.jitter[1] = 0.25f;
+                const onr::DfnImport imp_b{w_dfn.addr, uint32_t(r_b.x) * 8u, 1u};
+
+                auto run_f6 = [&](onr::Engine& e, bool do_reset, float blk[4], std::vector<uint16_t>& out) {
+                    wef.reset = do_reset;
+                    d3d.begin_own();
+                    e.record_net(wef, wg, w_dfn.addr, uint32_t(r_b.x) * 8u, onr::DfnEdit::display, true);
+                    e.record_post(wef, w_out.addr, onr::DfnEdit::display, imp_b);
+                    d3d.submit_own();
+                    d3d.download(onr::EngineTestAccess::exposure_block(e), blk, 16);
+                    out.resize(wp_opx * 4);
+                    d3d.download(w_out, out.data(), out.size() * 2);
+                };
+                float blk_keep[4]{}, blk_reset[4]{};
+                std::vector<uint16_t> out_keep, out_reset;
+                if (wpb4_ok) {
+                    run_f6(eng_keep, false, blk_keep, out_keep);
+                    run_f6(eng_reset, true, blk_reset, out_reset);
+                }
+
+                size_t keep_nf = 0, keep_nz = 0;
+                double diff_keep_steady = 0.0, diff_reset_steady = 0.0, diff_keep_reset = 0.0, max_abs_diff = 0.0;
+                if (wpb4_ok) {
+                    if (onr::EngineTestAccess::last_ds2_ran(eng_keep) ||
+                        onr::EngineTestAccess::fresh_net(eng_keep) ||
+                        onr::EngineTestAccess::fresh_post(eng_keep) ||
+                        onr::EngineTestAccess::nr_frame(eng_keep) != 6ull) {
+                        fail_wpb4("frame 6 eng_keep state mismatch (ds2/fresh/nr_frame)");
+                    }
+                    if (blk_reset[3] != 0.0f || std::fabs(blk_keep[3]) <= 0.05f) {
+                        std::fprintf(stderr, "FAIL: WP-B4 blk[3] mismatch keep=%g reset=%g\n", blk_keep[3], blk_reset[3]);
+                        wpb4_ok = false;
+                    }
+                    for (size_t i = 0; i < out_keep.size(); ++i) {
+                        if ((out_keep[i] & 0x7C00u) == 0x7C00u) ++keep_nf;
+                        if ((out_keep[i] & 0x7FFFu) != 0u) ++keep_nz;
+                        if ((i & 3u) < 3u) {
+                            const double vk_f = double(_cvtsh_ss(out_keep[i]));
+                            const double vr_f = double(_cvtsh_ss(out_reset[i]));
+                            const double vs_f = double(_cvtsh_ss(out_steady[i]));
+                            diff_keep_steady += std::fabs(vk_f - vs_f);
+                            diff_reset_steady += std::fabs(vr_f - vs_f);
+                            diff_keep_reset += std::fabs(vk_f - vr_f);
+                            max_abs_diff = std::max(max_abs_diff, std::fabs(vk_f - vs_f));
+                        }
+                    }
+                    const double norm = double(wp_opx) * 3.0;
+                    diff_keep_steady /= norm;
+                    diff_reset_steady /= norm;
+                    diff_keep_reset /= norm;
+                    if (keep_nf != 0 || keep_nz == 0 || diff_keep_reset <= 1e-3 ||
+                        !(diff_keep_steady < diff_reset_steady) || max_abs_diff >= 2.0) {
+                        std::fprintf(stderr,
+                                     "FAIL: WP-B4 DRS continuity check failed (nf=%zu nz=%zu keep_vs_reset=%g keep_vs_steady=%g reset_vs_steady=%g max=%g)\n",
+                                     keep_nf, keep_nz, diff_keep_reset, diff_keep_steady, diff_reset_steady, max_abs_diff);
+                        wpb4_ok = false;
+                    }
+                }
+
+                // 5. Mode 5 (5,4,2,4) across 7 frames with f.reset=false (reach half_active + toggle r_b->r_a)
+                if (wpb4_ok) {
+                    eng_keep.set_deep(5, 4, 2, 4);
+                    eng_keep.set_deep_on(true);
+                    wef.reset = false;
+                    for (int m = 0; m < 7; ++m) {
+                        const onr::I2 nr = (m >= 5) ? r_a : r_b;
+                        if (nr.x != wef.render.x || nr.y != wef.render.y) {
+                            eng_keep.resize(nr, wp_out);
+                            wef.render = nr;
+                            upload_scene(nr, 0.20f, 0.10f, 0.25f, -0.15f);
+                        }
+                        d3d.begin_own();
+                        eng_keep.record(wef, wg, w_out.addr);
+                        d3d.submit_own();
+                    }
+                    std::vector<uint16_t> out_m5(wp_opx * 4);
+                    d3d.download(w_out, out_m5.data(), out_m5.size() * 2);
+                    size_t m5_nf = 0, m5_nz = 0;
+                    for (uint16_t h : out_m5) {
+                        if ((h & 0x7C00u) == 0x7C00u) ++m5_nf;
+                        if ((h & 0x7FFFu) != 0u) ++m5_nz;
+                    }
+                    if (m5_nf != 0 || m5_nz == 0) {
+                        std::fprintf(stderr, "FAIL: WP-B4 Mode 5 DRS sequence nf=%zu nz=%zu\n", m5_nf, m5_nz);
+                        wpb4_ok = false;
+                    }
+                    eng_keep.set_deep_on(false);
+                }
+
+                // 6 & 7. Need-alloc resize(r_big) clears active post/tl/nr, and subsequent non-alloc resize(r_b) preserves fresh_post=true
+                if (wpb4_ok) {
+                    if (!onr::EngineTestAccess::tl_last(eng_keep) ||
+                        !onr::EngineTestAccess::to_last(eng_keep) ||
+                        onr::EngineTestAccess::nr_frame(eng_keep) == ~0ull) {
+                        fail_wpb4("pre-alloc tl_last/to_last/nr_frame unexpectedly inactive before resize(r_big)");
+                    }
+                    eng_keep.resize(r_big, wp_out);
+                    if (!eng_keep.last_resize_allocated() ||
+                        !onr::EngineTestAccess::fresh_net(eng_keep) ||
+                        !onr::EngineTestAccess::fresh_post(eng_keep) ||
+                        onr::EngineTestAccess::tl_last(eng_keep) ||
+                        onr::EngineTestAccess::to_last(eng_keep) ||
+                        onr::EngineTestAccess::nr_frame(eng_keep) != ~0ull) {
+                        fail_wpb4("allocating resize(r_big) did not reset post/tl/nr state");
+                    }
+                    eng_keep.resize(r_b, wp_out);
+                    if (eng_keep.last_resize_allocated() ||
+                        !onr::EngineTestAccess::fresh_net(eng_keep) ||
+                        !onr::EngineTestAccess::fresh_post(eng_keep)) {
+                        fail_wpb4("double-resize monotonicity violated (fresh_post cleared before record)");
+                    }
+                }
+
+                eng_keep.destroy();
+                eng_reset.destroy();
+                cleanup_wp_bufs();
+                if (!wpb4_ok) {
+                    k_lite.unload(d3d);
+                    k_fast.unload(d3d);
+                    dev->Release();
+                    return 1;
+                }
+                std::printf("[PASS] WP-B4 in-range DRS (f.reset=false): blk[3]=%.4f vs reset %.4f, keep_vs_steady=%.4f < reset_vs_steady=%.4f (max=%.4f, nf=0, Mode5+double-resize OK)\n",
+                            blk_keep[3], blk_reset[3], diff_keep_steady, diff_reset_steady, max_abs_diff);
+            }
+
             // ---- Async capture writer thread lifecycle, .onrcap integrity, non-replacing rename, resize/destroy drain & OnrRrIsCaptureBusy ----
             {
                 namespace fs = std::filesystem;

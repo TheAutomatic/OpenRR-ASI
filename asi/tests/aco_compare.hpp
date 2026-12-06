@@ -39,6 +39,12 @@ struct EngineTestAccess {
     static const std::vector<Buffer>& fixed(const Engine& e) { return e.fixed_; }
     static size_t attr_wide_size(const Engine& e) { return e.attr_wide_.size; }
     static bool last_ds2_ran(const Engine& e) { return e.last_ds2_ran_; }
+    static bool fresh_net(const Engine& e) { return e.fresh_net_; }
+    static bool fresh_post(const Engine& e) { return e.fresh_post_; }
+    static uint64_t nr_frame(const Engine& e) { return e.nr_frame_; }
+    static bool tl_last(const Engine& e) { return e.tl_last_; }
+    static bool to_last(const Engine& e) { return e.to_last_; }
+    static const Buffer& exposure_block(const Engine& e) { return e.blk_; }
     static void set_no_ds2(Kernels& k, const std::string& name, bool v) { k.k_.at(name).no_ds2 = v; }
     static bool cap_has_io(const Engine& e) { return e.cap_.io != nullptr; }
     static bool cap_has_writer_thread(const Engine& e) { return e.cap_has_writer_thread(); }

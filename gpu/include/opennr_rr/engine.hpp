@@ -302,10 +302,12 @@ private:
     uint64_t frame_ = 0;
     uint64_t nr_frame_ = ~0ull;   // frame_ of the last post that wrote the delta history
     float dh_alpha_ = 0.05f;
-    bool fresh_ = true;
+    bool fresh_net_ = true;    // enc0_attr render-space history (pmv2_/hidden_) and pooled_history2
+    bool fresh_post_ = true;   // output/internal-space temporal history (hist_/expo_/dh_/tlh_/toh_, prev matrices)
     bool tile_late_ = false;   // record_post builds the post tile (post_tile) instead of the dec0_1 head
     bool sampler_ = true;
     float prev_jitter_[2] = {};
+    I2 prev_render_{};
     float prev_w2v_[16] = {}, prev_v2c_[16] = {};
 
     // per-size buffers

@@ -625,7 +625,7 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
     if (out_changed) {
         drop_display_history();
         drop_transparency_history();
-    } else {
+    } else if (need_alloc) {
         nr_frame_ = ~0ull;
         tl_last_ = to_last_ = false;
     }
@@ -758,7 +758,8 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
             cap_maybe_report_clip();
         }
     }
-    fresh_ = true;
+    fresh_net_ = true;
+    if (need_alloc || out_changed || frame_ == 0) fresh_post_ = true;
 }
 
 EncBlockPC Engine::block_pc(const StageWeights& s, const StageBufs& b, uint64_t x, uint64_t y, I2 size, I2 shift) const {
@@ -777,15 +778,18 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     Gpu& d = *dev_;
     const Kernels& K = *k_;
     const Weights& W = *w_;
-    const bool reset = f.reset || fresh_;
+    const bool reset_net = f.reset || fresh_net_;
+    const bool reset_post = f.reset || fresh_post_;
+    const bool clear_post_state = fresh_post_ || (fresh_net_ && f.reset);
     const int cur = int(frame_ & 1), old = cur ^ 1;
     const bool odd = (frame_ & 1) != 0;
     frame_lite_ = lite_on_ && lk_ && fast_;
     const I2 sh_enc = odd ? I2{6, 2} : I2{2, 6}, sh_a = odd ? I2{0, 4} : I2{4, 0}, sh_b = odd ? I2{4, 0} : I2{0, 4};
-    if (fresh_) {
+    if (clear_post_state) {
         memcpy(prev_w2v_, f.world_to_view, sizeof prev_w2v_);
         memcpy(prev_v2c_, f.view_to_clip, sizeof prev_v2c_);
         prev_jitter_[0] = prev_jitter_[1] = 0;
+        prev_render_ = f.render;
     }
     // without matrices: identity view and a plain perspective, so the reflection vectors stay finite
     const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -794,13 +798,19 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const float* pw2v = zero_matrix(prev_w2v_) ? ident : prev_w2v_;
     const float* v2c = zero_matrix(f.view_to_clip) ? persp : f.view_to_clip;
     const float* pv2c = zero_matrix(prev_v2c_) ? persp : prev_v2c_;
+    float pj[2] = {prev_jitter_[0], prev_jitter_[1]};
+    if (!clear_post_state && prev_render_.x > 0 && prev_render_.y > 0 &&
+        (prev_render_.x != f.render.x || prev_render_.y != f.render.y)) {
+        pj[0] *= float(f.render.x) / float(prev_render_.x);
+        pj[1] *= float(f.render.y) / float(prev_render_.y);
+    }
     float mvo[2] = {0, 0};
-    for (int i = 0; i < 2 && f.mv_jittered && !reset; ++i)
-        if (f.mv_scale[i] != 0.0f) mvo[i] = (f.jitter[i] - prev_jitter_[i]) / f.mv_scale[i];
-    Enc0BlockInput bi{f.render, internal_, ds_, {f.jitter[0], f.jitter[1]}, {prev_jitter_[0], prev_jitter_[1]},
+    for (int i = 0; i < 2 && f.mv_jittered && !reset_post; ++i)
+        if (f.mv_scale[i] != 0.0f) mvo[i] = (f.jitter[i] - pj[i]) / f.mv_scale[i];
+    Enc0BlockInput bi{f.render, internal_, ds_, {f.jitter[0], f.jitter[1]}, {pj[0], pj[1]},
                       {f.mv_scale[0], f.mv_scale[1]}, {mvo[0], mvo[1]}, w2v, v2c, pw2v, pv2c, W.enc0_scalars, f.depth_sign};
     auto blk = enc0_block(bi);
-    if (fresh_) d.fill(expo_[old], 0, 4, 0);
+    if (clear_post_state) d.fill(expo_[old], 0, 4, 0);
     d.update(prm_, 0, kBlockBytes, blk.data());
     const bool dg = g.direct && direct_guides_ok();
     if (dg) d.update(gtab_, 0, sizeof(GuideTable), g.direct);
@@ -845,8 +855,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                 deep_wrote_ = ~0ull;
             }
         }
-        if (reset) deep_since_ = 0;
-        const bool can = deep_wrote_ != ~0ull && !reset && deep_since_ >= uint64_t(deep_guard_);
+        if (reset_net) deep_since_ = 0;
+        const bool can = deep_wrote_ != ~0ull && !reset_net && deep_since_ >= uint64_t(deep_guard_);
         if (deep_mode_ == 1) {
             reuse = can && frame_ - deep_wrote_ < uint64_t(deep_period_);
         } else if (deep_mode_ == 2) {
@@ -854,7 +864,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         } else if (deep_mode_ == 3) {
             // two frames run, then each of the next two reads the one two frames before it (same window shifts)
             dw = dr = cur;
-            reuse = !reset && deep_since_ >= uint64_t(deep_guard_) && ((frame_ >> 1) & 1) && deep_wb_[cur] == frame_ - 2;
+            reuse = !reset_net && deep_since_ >= uint64_t(deep_guard_) && ((frame_ >> 1) & 1) && deep_wb_[cur] == frame_ - 2;
             if (!reuse) deep_wb_[cur] = frame_;
         } else if (deep_mode_ == 5) {
             // Half-Band alternating top/bottom refresh on levels DL..5 (0-ULP neutral when !half_active)
@@ -898,10 +908,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     // Skip pooled_history2 only when the selected enc0_attr kernel object was compiled with LT_ATTR_NODS2
     // (never reads pc.ds2). Default New=1 (_lt) and _lt-backfilled sets keep attr_kernel.no_ds2 == false.
     const bool ds2 = !attr_kernel.no_ds2;
-    last_ds2_ran_ = !fresh_ && ds2;
+    last_ds2_ran_ = !fresh_net_ && ds2;
     if (last_ds2_ran_) (frame_lite_ && lk_ && lk_->has("pooled_history2") ? *lk_ : K).pooled_history2(d, PooledHistory2PC{down_[old].addr, pdst_.addr, ds_, ds2_});
     AePC ae{dg ? gtab_.addr : g.color, acc_.addr, f.render, {0, 0}, {f.render.x - 1, f.render.y - 1}, expo_[cur].addr, expo_[old].addr, blk_.addr,
-            float(1.0 / (429496.71875 * double(f.render.x) * double(f.render.y))), reset ? 1u : 0u,
+            float(1.0 / (429496.71875 * double(f.render.x) * double(f.render.y))), reset_post ? 1u : 0u,
             uint32_t(div_up(f.render.x, 16) * div_up(f.render.y, 16))};
     d.dispatch(K[dg ? "d3d_ae" : "ae"], &ae, sizeof ae, div_up(f.render.x, 16), div_up(f.render.y, 16));
     d.barrier();
@@ -910,7 +920,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     auto dims = [](const BlockWeights& b) { return std::to_string(b.C) + "_" + std::to_string(b.X); };
     Enc0AttrPC a{g.color, g.albedo, g.spec, g.normals, g.rough, g.depth, g.mv, g.hit, pmv2_[old].addr, hidden_[old].addr,
                  down_[old].addr, pdst_.addr, blk_.addr, prm_.addr, tab_.addr, attr_.addr, pmv2_[cur].addr, ero_.addr, nond_.addr,
-                 img_.addr, f.render, ds_, ds2_, reset ? 1u : 0u, pad_, internal_, f.disocclusion, f.sss, lut_.addr, uint32_t(frame_ % 8)};
+                 img_.addr, f.render, ds_, ds2_, reset_net ? 1u : 0u, pad_, internal_, f.disocclusion, f.sss, lut_.addr, uint32_t(frame_ % 8)};
     if (dg) {
         // d3d_enc0_attr_f: dwords 0..3 unused, the guide table in place of spec
         a.color = a.albedo = a.normals = a.rough = a.depth = a.mv = a.hit = 0;
@@ -936,7 +946,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         }
     }
     const std::string k32_k = "enc0_stage_32_64_k32" + fx;
-    const bool reset_k32 = reset && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
+    const bool reset_k32 = reset_net && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
     if (reset_k32) a.hist_off |= 4u;
     const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
     d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
@@ -947,7 +957,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         const uint32_t cap_attr_bytes = pair_e8 ? uint32_t(size_t(pad_.x) * pad_.y * (reset_k32 ? 32u : 48u))
                                                 : (fast_ ? uint32_t(size_t(pad_.x) * pad_.y * (wide ? 64u : 48u))
                                                          : uint32_t(size_t(f.render.x) * f.render.y * 96u));
-        cap_begin_frame(f, reset, pair_e8, wide, reset_k32, cap_attr_src, cap_attr_stride, cap_attr_bytes, cur, old);
+        cap_begin_frame(f, reset_post, pair_e8, wide, reset_k32, cap_attr_src, cap_attr_stride, cap_attr_bytes, cur, old);
     }
     {
         const StageWeights& s = W.enc[0];
@@ -1105,7 +1115,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     Gpu& d = *dev_;
     const Kernels& K = *k_;
     const Weights& W = *w_;
-    const bool reset = f.reset || fresh_;
+    const bool reset_post = f.reset || fresh_post_;
     const int cur = int(frame_ & 1), old = cur ^ 1;
     if (!in.src) edit = DfnEdit::none;
     // loop: the edit goes into the DFN itself, then the tile is built from it; display: into the tile's three free
@@ -1134,7 +1144,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     pp.inv_size[0] = 1.0f / float(internal_.x), pp.inv_size[1] = 1.0f / float(internal_.y);
     pp.lr_inv_size[0] = 1.0f / float(f.render.x), pp.lr_inv_size[1] = 1.0f / float(f.render.y);
     pp.size = internal_, pp.lr_size = f.render, pp.origin = {0, 0}, pp.end = internal_, pp.slice = internal_;
-    pp.reset = reset ? 1u : 0u;
+    pp.reset = reset_post ? 1u : 0u;
     // fast post: the history taps on the sampler (the same values as its hand blend)
     if (fast_ && sampler_ && hist_img_[0].img && hist_img_[1].img) pp.reset |= 16u | uint32_t(old) << 5;
     // the mode's post has no hand blend of the history (LT_POST_HW) and keeps its group's tile texels in 16 x 26 of
@@ -1173,7 +1183,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
             p.scale[i] = r[i] / o[i], p.offset[i] = f.jitter[i], p.offset_out[i] = f.jitter[i] * (o[i] / r[i]);
             p.mv_scale[i] = o[i] / ir[i];
         }
-        p.weight = 0.25f, p.reset = reset || !tl_last_ ? 1u : 0u;
+        p.weight = 0.25f, p.reset = reset_post || !tl_last_ ? 1u : 0u;
         if (img) p.tl_view = f.transparency_view, p.tl_origin = f.transparency_origin;
         if (f.transparency_motion) {
             p.tlmv = f.transparency_motion, p.tlmv_size = f.transparency_motion_size;
@@ -1198,7 +1208,9 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     memcpy(prev_w2v_, f.world_to_view, sizeof prev_w2v_);
     memcpy(prev_v2c_, f.view_to_clip, sizeof prev_v2c_);
     prev_jitter_[0] = f.jitter[0], prev_jitter_[1] = f.jitter[1];
-    fresh_ = false;
+    prev_render_ = f.render;
+    fresh_net_ = false;
+    fresh_post_ = false;
     ++frame_;
 }
 
