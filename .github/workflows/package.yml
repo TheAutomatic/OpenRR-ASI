@@ -158,7 +158,7 @@ jobs:
             dist/*.zip
             dist/*.sha256
           generate_release_notes: true
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
       - name: Notify RedOtter manifest sync
         continue-on-error: true

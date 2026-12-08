@@ -11,14 +11,14 @@ For details about the original OpenRR network reimplementation and clean-room va
 
 ---
 
-This release (**v1.0.0-beta1**, prerelease) marks the evolution of `OpenRR-ASI` into **OtterRR**, building on **v0.1.8plus2** with unified branding, major RDNA4 post-processing & VRAM optimizations, modernized `Fidelity` mode, and stability improvements:
+This release (**v1.0.0**) marks the evolution of `OpenRR-ASI` into **OtterRR**, building on **v0.1.8plus2** with unified branding, major RDNA4 post-processing & VRAM optimizations, modernized `Fidelity` mode, upgraded `Balanced` & RDNA4 `Ultra Performance` presets, automatic `OtterRR.ini` hot-reload, and stability improvements:
 - **Unified `OtterRR` user-facing layout (with seamless backward compatibility)**: renames user-facing assets to `OptiScaler/plugins/OtterRR.asi`, `OtterRR.ini` (`[OtterRR]`), `OtterRR.log` (banner: `OtterRR <ver> (reborn from openrr-asi)`), `OtterRR.dred`, `OtterRR/`, and `OtterRR/tools/otterrr-cap-check.{exe,py}`; silently falls back to reading legacy `openrr-amd.ini` / `[OpenRR]` and migrates `[OtterRR]`, `[Log]`, and `[Debug]` on first UI save, while warning clearly if legacy `openrr-amd.asi` or `openrr-amd/` remains installed.
 - **Post-processing & history buffer optimizations across all five Standard presets**:
   - Packs the lite `dec_head` / `post` tile buffer to `16 B/px` (`0-ULP`);
   - Uses 1-tap hardware bilinear sampling for secondary motion-vector candidates in `post` while keeping full 5-tap bicubic on the primary candidate;
   - Stores lite history in an `OPTIMAL` 2D `R9G9B9E5` texture with hardware DCC compression on GPUs/drivers reporting typed UAV store support (automatic fallback to linear `RGBA16F` on unsupported RDNA3/older drivers), cutting another **`~165 µs`** and **`~138 MB` permanent VRAM** at 4K Quality while preserving **`0-ULP` Fidelity parity**.
 - **Modernized `Fidelity` mode & in-capacity DRS history retention**: renames `Legacy` to **`Fidelity`** (keeping `Mode = legacy` backward compatibility), enables RDNA4 OCP E4M3 and seven lossless speedups (`~0.39 ms` faster with substantially higher precision), and preserves `1.5×` internal history and exposure across in-capacity dynamic resolution (DRS) changes.
-- **Bundled capture self-check tool & extensible loader**: includes `OtterRR/tools/otterrr-cap-check.{exe,py}` and integrates the fail-closed `ONRSLIM1` loader foundation alongside the five Standard presets (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`).
+- **Upgraded presets, `OtterRR.ini` hot-reload & capture self-check tool**: ships the updated `Balanced` preset patch (`p3_1.onrwdiff`), enables the bundled RDNA4 `Ultra Performance` L1 slim model (`ultra_perf_l1.onrslim1`, automatically paired with Mode 5 L345 on RDNA4 while keeping the Mode 5 L2 fallback on RDNA3), adds lightweight automatic `OtterRR.ini` hot-reload on external edits, and includes `OtterRR/tools/otterrr-cap-check.{exe,py}`.
 - **Carries forward platform foundations**: keeps `ReShade Full Add-on` hardware sampler restoration, default Vulkan host `both-direct` zero-copy pass-through, native **OptiScaler v0.10 nightly** integration (`OptiProvider_Dlssd` + `PLUGINS -> OtterRR` + zero-hook CJK fonts), and `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` support. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates.
 
 It continues to integrate upstream **v0.1.7** (including fixed RDNA4 ACO routing, RX 7000 / RDNA3 `shaders-gfx11` support, and a unified Windows + Linux Wine / Proton Mesa RADV >= 26.3 release), while retaining GPU resource lifetime protections and performance/VRAM optimizations. See **[v017plus-speed-quality-eval.en.md](docs/test-evidence/v017plus-speed-quality-eval.en.md)** ([简体中文](docs/test-evidence/v017plus-speed-quality-eval.md)) for the full v0.1.7plus speed, image quality, and VRAM evaluation, and [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md) for Stage 10 validation evidence; historical figures for earlier versions are retained at the bottom.
@@ -34,7 +34,7 @@ Upstream OpenRR builds as an external `OpenNrRrRuntime.dll` by default and requi
 
 #### Network modes, performance, and VRAM overview (RX 9070 XT, `v0.1.7plus`)
 
-Switch from OptiScaler's `PLUGINS -> OtterRR` tab or `[OtterRR] Mode` (`standard` / `fidelity`, alias `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `OtterRR.ini` (defaults to `Standard + Balanced`; when `OtterRR.ini` is absent, legacy `openrr-amd.ini` / `[OpenRR]` is read automatically; legacy `Mode = fast` auto-migrates to `Standard + Performance`; menu switches auto-trigger `Re-init Upscaler`, while manual `Preset` edits in `OtterRR.ini` take effect on `Re-init Upscaler` or game restart). Historical `v0.1.7plus` reference baselines:
+Switch from OptiScaler's `PLUGINS -> OtterRR` tab or `[OtterRR] Mode` (`standard` / `fidelity`, alias `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `OtterRR.ini` (defaults to `Standard + Balanced`; when `OtterRR.ini` is absent, legacy `openrr-amd.ini` / `[OpenRR]` is read automatically; legacy `Mode = fast` auto-migrates to `Standard + Performance`; both menu switches and external `OtterRR.ini` edits auto-reload and trigger `Re-init Upscaler`). Historical `v0.1.7plus` reference baselines:
 
 | Mode | 1080p Quality | 1440p Quality | 4K Quality | Speedup vs Official `v0.1.7` (`3×ABBA`) | Quality vs RTX 5090 (47-Frame Mean `PSNR_01` / Reinhard) |
 |---|---|---|---|---|---|
@@ -61,7 +61,7 @@ Switch from OptiScaler's `PLUGINS -> OtterRR` tab or `[OtterRR] Mode` (`standard
 ### 4. Native OptiScaler `PLUGINS -> OtterRR` tab
 
 - Registered via `OptiPluginInit` + `RegisterTab`, inheriting OptiScaler's menu shortcut (`Insert` by default), theme, HDR rendering, and scaling without any separate SwapChain or input hooks.
-- Displays live status and dual-track GPU timings, switches **Network Mode** (`Standard` / `Fidelity`) and **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend, depth, or preset changes take effect without restarting. Settings stay in `OtterRR.ini`.
+- Displays live status and dual-track GPU timings, switches **Network Mode** (`Standard` / `Fidelity`) and **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance`), D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend, depth, or preset changes take effect without restarting. Settings stay in `OtterRR.ini` (external edits auto-reload within ~0.5 s).
 - **Zero-hook CJK localization**: leverages OptiScaler nightly's dynamic font backend. Selecting `zh-CN`, `ja`, or `ko` offers a one-click `Configure CJK Font in OptiScaler.ini` button that sets `[Menu] UseHQFont=true` and `TTFFontPath` (preferring bundled `OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf`, then Windows system fonts); until configured and restarted, the tab safely stays in English so missing-glyph boxes never appear.
 
 ### 5. Fixes in `gpu/` and `runtime/`
@@ -102,10 +102,10 @@ Place the build artifacts (the unified `stage/` package, or extract `dist/OtterR
 |---|---|
 | `OtterRR.asi` | `OptiScaler/plugins/OtterRR.asi` |
 | `OtterRR.ini` | `OtterRR.ini` |
-| `OtterRR/shaders/*.spv` | `OtterRR/shaders/*.spv` (`115` `.spv` files, including `4` RDNA4 HeadFA + `2` RDNA4 ArmE-1P kernels) |
+| `OtterRR/shaders/*.spv` | `OtterRR/shaders/*.spv` (`115` `.spv` files, including `4` RDNA4 HeadFA + `2` RDNA4 L1 slim kernels) |
 | `OtterRR/shaders-gfx11/*.spv` | `OtterRR/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
 | `OtterRR/aco/gfx1201/openrr-d3d12-v1/`, `OtterRR/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; deduplicated `.nrp` files (covering all `115` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
-| `OtterRR/patches/*.onrwdiff` | `OtterRR/patches/*.onrwdiff` (`4` `ONRWDIFF1` delta patches for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
+| `OtterRR/patches/*.onrwdiff`, `*.onrslim1` | `OtterRR/patches/` (`4` `ONRWDIFF1` delta patches + `1` RDNA4 `ONRSLIM1` L1 slim model for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
 | `OtterRR/tools/otterrr-cap-check.{exe,py}` | `OtterRR/tools/` (zero-dependency Windows `otterrr-cap-check.exe` `~548 KB` + Linux / cross-platform stdlib Python 3 `otterrr-cap-check.py`) |
 | `OtterRR/lang/`, `OtterRR/OtterRR_*.{txt,md}` | `OtterRR/lang/` (translations & `fonts/`) plus `OtterRR_LICENSE.txt`, `OtterRR_NOTICE.txt`, and `OtterRR_THIRD_PARTY.md` inside `OtterRR/` |
 | `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `OtterRR/nvngx_dlssd.dll` |

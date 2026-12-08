@@ -138,7 +138,7 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual((tool_info.external_attr >> 16) & 0o777, 0o755)
                 py_tool_info = zf.getinfo("OtterRR/tools/otterrr-cap-check.py")
                 self.assertEqual((py_tool_info.external_attr >> 16) & 0o777, 0o755)
-            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "1.0.0-beta1")
+            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "1.0.0")
             self.assertEqual(len(names), expected_count)
             self.assertIn("OptiScaler/plugins/OtterRR.asi", names)
             self.assertIn("OtterRR.ini", names)

@@ -11,14 +11,14 @@
 
 ---
 
-当前发行版本 **v1.0.0-beta1**（非商用 ASI 独立公测版）标志着插件从 `OpenRR-ASI` 正式独立演进为 **OtterRR**，在 `v0.1.8plus2` 基础上带来**品牌与文件路径统一、RDNA4 性能与显存大幅优化、`Fidelity` 模式画质与速度升级**及多项稳定性增强：
+当前发行版本 **v1.0.0**（非商用 ASI 独立版）标志着插件从 `OpenRR-ASI` 正式独立演进为 **OtterRR**，在 `v0.1.8plus2` 基础上带来**品牌与文件路径统一、RDNA4 性能与显存大幅优化、`Fidelity` 模式画质与速度升级、新版 `Balanced` 与 RDNA4 `Ultra Performance` 预设、`OtterRR.ini` 热重载**及多项稳定性增强：
 - **全面统一为 `OtterRR`（含无痛向后兼容）**：用户侧文件统一更名为 `OptiScaler/plugins/OtterRR.asi`、`OtterRR.ini`（节名 `[OtterRR]`）、`OtterRR.log`（首行保留 `OtterRR <ver> (reborn from openrr-asi)` 溯源标识）、`OtterRR.dred`、`OtterRR/` 与 `OtterRR/tools/otterrr-cap-check.{exe,py}`；配置读取自动兼容旧版 `openrr-amd.ini` / `[OpenRR]` 并在首次保存时完整迁移 `[OtterRR]`、`[Log]`、`[Debug]`，同时对残留旧版 `openrr-amd.asi` / `openrr-amd/` 提供清晰防双加载与防旧着色器错配告警。
 - **后处理与历史缓冲全系提速 + 永久显存直降（全 5 档 Standard 预设通吃）**：
   - 将轻量 `dec_head` / `post` tile 缓冲无损压缩至 `16 B/px`（`0-ULP`）；
   - `post` 历史次要运动矢量候选切换为硬件 1-tap 双线性采样（主候选保留 5-tap 双三次）；
   - RDNA4 等支持 `R9G9B9E5` Typed UAV Store 的显卡启用 `OPTIMAL` 2D 纹理历史缓冲与硬件 DCC 压缩（不支持的 RDNA3 / 旧驱动自动回退 `RGBA16F` 线性缓冲），4K Quality 累计再省 **`~165 µs`** 并永久释放 **`~138 MB` 物理显存**（`Fidelity` 高保真模式保持 `0-ULP` 与原生 `RGBA16F`）。
 - **`Fidelity` 模式现代化升级与容内 DRS 历史保留**：原 `Legacy` 模式更名为 **`Fidelity`**（自动兼容旧 INI `Mode = legacy`）；在 RDNA4 上启用 OCP E4M3 编码与 7 项无损提速，大幅提升高保真精度并提速 `~0.39 ms`；动态分辨率（DRS）在已分配容量内切换时自动保留 `1.5×` 内部历史与曝光，消除切分辨率瞬闪。
-- **内置采集自检工具与扩展加载器就绪**：随包附带离线采集自检工具 `OtterRR/tools/otterrr-cap-check.{exe,py}`，并完成下一代轻量内核与 `ONRSLIM1` 校验加载器底座集成（当前默认 5 档 `Full / Quality / Balanced / Performance / Ultra Performance (Exp)` 保持稳定兼容）。
+- **全新 `Balanced` / RDNA4 `Ultra Performance` 预设、`OtterRR.ini` 外部热重载与采集自检工具**：升级内置 `Balanced` 补丁（`p3_1.onrwdiff`）；在 RDNA4 上为 `Ultra Performance` 自动启用内置 L1 轻量模型（`ultra_perf_l1.onrslim1` + Mode 5 L345，RDNA3 自动保持 Mode 5 L2 回退）；支持外部编辑 `OtterRR.ini` 后约 0.5 秒内自动热重载生效；随包附带离线采集自检工具 `OtterRR/tools/otterrr-cap-check.{exe,py}`。
 - **沿用核心平台能力**：继续保留 `ReShade Full Add-on` 硬件采样器恢复、默认 Vulkan Host `both-direct` 零拷贝直通、**OptiScaler v0.10 nightly** 原生集成（`OptiProvider_Dlssd` + `PLUGINS -> OtterRR` + 零 Hook CJK 字体）及 `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` 支持。注：运行期实机验签覆盖 RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。
 
 同时继续完整整合上游 **v0.1.7**（含 RDNA4 固定 ACO 路线、RX 7000 / RDNA3 `shaders-gfx11` 路径，以及通用 Windows + Linux Wine / Proton 系统 Mesa RADV >= 26.3 原生支持），并保留本分支的 GPU 资源生命周期保护与性能/显存优化。v0.1.7plus 完整速度、画质与显存实测对比见 **[v017plus-speed-quality-eval.md](docs/test-evidence/v017plus-speed-quality-eval.md)**（[English](docs/test-evidence/v017plus-speed-quality-eval.en.md)），Stage 10 审计与复测证据见 [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md)，旧版本历史验证记录保留于文末表格。
@@ -33,7 +33,7 @@
 
 #### 三档网络模式与实测表现（RX 9070 XT，`v0.1.7plus`）
 
-可在 OptiScaler 主菜单 `PLUGINS -> OtterRR` 标签页或 `OtterRR.ini` 的 `[OtterRR] Mode`（`standard` / `fidelity`，兼容旧值 `legacy`）+ `Preset`（`full` / `quality` / `balanced` / `performance` / `ultra_performance`）中切换（默认 `Standard + Balanced`；若尚未生成 `OtterRR.ini`，会自动向后兼容读取旧版 `openrr-amd.ini` / `[OpenRR]`；旧配置 `Mode = fast` 将自动平滑迁移为 `Standard + Performance`；在菜单中切换会自动触发 `Re-init Upscaler`，手动编辑 `OtterRR.ini` 修改 `Preset` 后需点击 `Re-init Upscaler` 或重启游戏生效）。下表保留 `v0.1.7plus` 时代基准作历史对照：
+可在 OptiScaler 主菜单 `PLUGINS -> OtterRR` 标签页或 `OtterRR.ini` 的 `[OtterRR] Mode`（`standard` / `fidelity`，兼容旧值 `legacy`）+ `Preset`（`full` / `quality` / `balanced` / `performance` / `ultra_performance`）中切换（默认 `Standard + Balanced`；若尚未生成 `OtterRR.ini`，会自动向后兼容读取旧版 `openrr-amd.ini` / `[OpenRR]`；旧配置 `Mode = fast` 将自动平滑迁移为 `Standard + Performance`；菜单切换与外部编辑 `OtterRR.ini` 均会自动热重载并触发 `Re-init Upscaler`）。下表保留 `v0.1.7plus` 时代基准作历史对照：
 
 | 模式 | 1080p Quality | 1440p Quality | 4K Quality | 相对官方 `v0.1.7` 提速（`3×ABBA`） | 相对 RTX 5090 画质（47 帧均值 `PSNR_01` / Reinhard） |
 |---|---|---|---|---|---|
@@ -57,7 +57,7 @@
 
 ### 4. 原生集成 OptiScaler `PLUGINS -> OtterRR` 标签页
 - 通过 `OptiPluginInit` + `RegisterTab` 直接嵌入 OptiScaler 主菜单左侧 `PLUGINS` 栏，跟随 OptiScaler 的快捷键（默认 `Insert`）、主题与 DPI 缩放，彻底消除独立叠加层的 DX11/DX12/Vulkan/HDR 合成与按键冲突。
-- 支持游戏内实时查看状态/双轨 GPU 耗时、切换 **Network Mode**（`Standard` / `Fidelity`）与 **Performance Preset**（`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`）、D3D12 后端、深度类型、各项附加引导图（Guides），点击 `Re-init Upscaler` 即刻触发 `ReInitUpscalers` 使后端/深度/预设变更免重启生效；所有配置依然独立保存在 `OtterRR.ini`。
+- 支持游戏内实时查看状态/双轨 GPU 耗时、切换 **Network Mode**（`Standard` / `Fidelity`）与 **Performance Preset**（`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance`）、D3D12 后端、深度类型、各项附加引导图（Guides），点击 `Re-init Upscaler` 即刻触发 `ReInitUpscalers` 使后端/深度/预设变更免重启生效；所有配置依然独立保存在 `OtterRR.ini`（支持外部编辑约 0.5 秒自动热重载）。
 - **零 Hook 多语言（含简中/日文/韩文）**：依托 OptiScaler nightly 的动态字形后端，在 `Language` 卡片中选择中文/日文/韩文后，可一键点击 `Configure CJK Font in OptiScaler.ini` 自动写入 `OptiScaler.ini` 的 `[Menu] UseHQFont=true` 与 `TTFFontPath`（优先指向随包附带的 `OtterRR\lang\fonts\NotoSansCJKsc-Regular.ttf`，未找到时回退系统字体）；重启游戏后即正常显示 CJK 文字，配置生效前安全回退英文避免方块乱码。
 
 ### 5. 底层 `gpu/` 与 `runtime/` 修复（已独立提交，便于上游合入）
@@ -95,10 +95,10 @@
 |---|---|
 | `OtterRR.asi` | `OptiScaler\plugins\OtterRR.asi` |
 | `OtterRR.ini` | `OtterRR.ini` |
-| `OtterRR\shaders\*.spv` | `OtterRR\shaders\*.spv`（共 `115` 个 `.spv`，含 `4` 个 RDNA4 HeadFA 与 `2` 个 RDNA4 ArmE-1P 核） |
+| `OtterRR\shaders\*.spv` | `OtterRR\shaders\*.spv`（共 `115` 个 `.spv`，含 `4` 个 RDNA4 HeadFA 与 `2` 个 RDNA4 L1 轻量核） |
 | `OtterRR\shaders-gfx11\*.spv` | `OtterRR\shaders-gfx11\*.spv`（共 `109` 个 `.spv`，RDNA3 / RDNA3.5 必需） |
 | `OtterRR\aco\gfx1201\openrr-d3d12-v1\`、`OtterRR\aco\gfx1200\openrr-d3d12-v1\` | 保持相同目录结构，每目标含去重 `.nrp`（覆盖全部 `115` 个 `.spv`）、`manifest.json` 和 `manifest.msgpack`；Windows RDNA4 严格 ACO 必需，Linux Mesa RADV 自动忽略 |
-| `OtterRR\patches\*.onrwdiff` | `OtterRR\patches\*.onrwdiff`（4 个 `ONRWDIFF1` 预设增量补丁，用于 `Quality` / `Balanced` / `Performance` / `Ultra Performance`） |
+| `OtterRR\patches\*.onrwdiff`、`*.onrslim1` | `OtterRR\patches\`（4 个 `ONRWDIFF1` 预设增量补丁 + 1 个 RDNA4 `ONRSLIM1` L1 轻量模型，用于 `Quality` / `Balanced` / `Performance` / `Ultra Performance`） |
 | `OtterRR\tools\otterrr-cap-check.{exe,py}` | `OtterRR\tools\`（Windows 零依赖单文件 `otterrr-cap-check.exe` 约 `548 KB` + Linux / 跨平台纯标准库 Python 3 脚本 `otterrr-cap-check.py`） |
 | `OtterRR\lang\`、`OtterRR\OtterRR_*.{txt,md}` | `OtterRR\lang\`（多语言与 `fonts\`），以及包内随附的 `OtterRR_LICENSE.txt`、`OtterRR_NOTICE.txt`、`OtterRR_THIRD_PARTY.md` |
 | `nvngx_dlssd.dll`（**310.9.1 / 310.9.16**） | 游戏目录或 `OtterRR\nvngx_dlssd.dll` |
