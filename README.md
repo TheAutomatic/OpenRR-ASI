@@ -11,7 +11,7 @@
 
 ---
 
-当前发行版本 **v1.0.1**（非商用 ASI 独立版）标志着插件从 `OpenRR-ASI` 正式独立演进为 **OtterRR**，在 `v0.1.8plus2` 基础上带来**品牌与文件路径统一、RDNA4 性能与显存大幅优化、`Fidelity` 模式画质与速度升级、新版 `Balanced` 与 RDNA4 `Ultra Performance` 预设、`OtterRR.ini` 热重载、sigmoid 溢出防爆修复**及多项稳定性增强：
+当前发行版本 **v1.0.2**（非商用 ASI 独立版）标志着插件从 `OpenRR-ASI` 正式独立演进为 **OtterRR**，在 `v0.1.8plus2` 基础上带来**品牌与文件路径统一、RDNA4 性能与显存大幅优化、`Fidelity` 模式画质与速度升级、新版 `Balanced` 与 RDNA4 `Ultra Performance` 预设、`OtterRR.ini` 热重载、sigmoid 溢出防爆与预设菜单探测修复**及多项稳定性增强：
 - **全面统一为 `OtterRR`（含无痛向后兼容）**：用户侧文件统一更名为 `OptiScaler/plugins/OtterRR.asi`、`OtterRR.ini`（节名 `[OtterRR]`）、`OtterRR.log`（首行保留 `OtterRR <ver> (reborn from openrr-asi)` 溯源标识）、`OtterRR.dred`、`OtterRR/` 与 `OtterRR/tools/otterrr-cap-check.{exe,py}`；配置读取自动兼容旧版 `openrr-amd.ini` / `[OpenRR]` 并在首次保存时完整迁移 `[OtterRR]`、`[Log]`、`[Debug]`，同时对残留旧版 `openrr-amd.asi` / `openrr-amd/` 提供清晰防双加载与防旧着色器错配告警。
 - **后处理与历史缓冲全系提速 + 永久显存直降（全 5 档 Standard 预设通吃）**：
   - 将轻量 `dec_head` / `post` tile 缓冲无损压缩至 `16 B/px`（`0-ULP`）；
