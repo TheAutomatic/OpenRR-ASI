@@ -128,11 +128,11 @@ const char kDefaultIni[] =
     ";   fidelity = Full unpruned reference kernels (highest quality, slower; disables Performance Preset; alias: legacy)\n"
     "Mode = standard\n\n"
     "; Standard-mode performance preset (ignored in Fidelity mode; external OtterRR.ini edits auto-reload within ~0.5 s):\n"
-    ";   full              = Stock DLL weights, full spatial execution (~9.48 ms @ 4KQ, +0 MB)\n"
-    ";   quality           = Distilled Q3c + Mode 5 L4+L5 (~9.36 ms, +0 MB; 0-step fallback if patch missing)\n"
-    ";   balanced          = Distilled P3-1 + 4-Dec HeadFA + Mode 5 L4+L5 (~9.06 ms, +0 MB, default)\n"
-    ";   performance       = Distilled Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (~8.80 ms, +22 MB)\n"
-    ";   ultra_performance = RDNA4 L1 slim model + Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (~7.7 ms, +22 MB; Mode 5 L2 fallback on RDNA3)\n"
+    ";   full              = Baseline full spatial execution (+0 MB VRAM, highest fidelity)\n"
+    ";   quality           = Minor speedup (+0 MB VRAM)\n"
+    ";   balanced          = Recommended balance of quality & speed (+0 MB VRAM, default)\n"
+    ";   performance       = Higher speedup (+22 MB VRAM)\n"
+    ";   ultra_performance = Maximum speed & lower VRAM on RDNA4 (compatible fallback on RDNA3)\n"
     "Preset = balanced\n\n"
     "; Vulkan host input layout (shader_read or general)\n"
     "VkInputLayout = shader_read\n\n"
@@ -516,6 +516,31 @@ Config current_config() {
         }
     }
     return g_cfg;
+}
+
+std::string strip_weights_source_version(const std::string& raw) {
+    if (raw.size() < 4 || raw.back() != ')') return raw;
+    const size_t pos = raw.rfind(" (");
+    if (pos == std::string::npos || pos < 4) return raw;
+    const std::string inner = raw.substr(pos + 2, raw.size() - pos - 3);
+    if (inner.empty() || inner.find('\\') != std::string::npos || inner.find('/') != std::string::npos) return raw;
+    const std::string base = raw.substr(0, pos);
+    const std::string low = lower(base);
+    const bool known_ext =
+        (low.size() >= 4 && low.compare(low.size() - 4, 4, ".dll") == 0) ||
+        (low.size() >= 5 && low.compare(low.size() - 5, 5, ".onrw") == 0);
+    return known_ext ? base : raw;
+}
+
+bool is_preset_fallback_note(const char* note) {
+    if (!note || !note[0]) return false;
+    const std::string low = lower(note);
+    return low.find("fallback") != std::string::npos ||
+           low.find("unavailable") != std::string::npos ||
+           low.find("failed") != std::string::npos ||
+           low.find("mismatch") != std::string::npos ||
+           low.find("disabled") != std::string::npos ||
+           low.find("0-step") != std::string::npos;
 }
 
 } // namespace openrr::pe

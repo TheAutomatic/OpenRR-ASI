@@ -398,9 +398,15 @@ struct TabState {
         bool dll_checked = false;
         bool dll_supported = true;
         if (!cur_dlssd.empty()) {
-            dll_checked = true;
-            dll_supported = onr::probe_dll_base_fingerprint(
-                openrr::u8::path(cur_dlssd).wstring(), dll_base_sha, dll_pe_ver, dll_err);
+            const std::string clean_weights = openrr::pe::strip_weights_source_version(cur_dlssd);
+            const std::string low_weights = lower(clean_weights);
+            const bool is_dll = low_weights.size() >= 4 &&
+                                low_weights.compare(low_weights.size() - 4, 4, ".dll") == 0;
+            if (is_dll) {
+                dll_checked = true;
+                dll_supported = onr::probe_dll_base_fingerprint(
+                    openrr::u8::path(clean_weights).wstring(), dll_base_sha, dll_pe_ver, dll_err);
+            }
         }
 
         const auto check_patch = [&](const wchar_t* fname, std::string& out_why) -> bool {
@@ -627,9 +633,9 @@ struct TabState {
                 set_opt("Preset", openrr::pe::performance_preset_key(clamped));
                 trigger_reinit = true;
             }
-            g_api->ItemTooltip(tr("Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance: RDNA4 L1 slim + L3-L5 (+22 MB; L2-L5 fallback on RDNA3)."));
+            g_api->ItemTooltip(tr("Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."));
             if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
-                g_api->TextDisabled(fmt(tr("Some distilled presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
+                g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
             }
         }
 
@@ -657,7 +663,7 @@ struct TabState {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fast kernels unavailable")).c_str());
             } else {
                 const uint32_t ap = st.active_preset < 5 ? st.active_preset : 0;
-                if (st.preset_note[0]) {
+                if (openrr::pe::is_preset_fallback_note(st.preset_note)) {
                     g_api->TextDisabled(fmt(tr("Runtime: Standard - %s (%s)"), active_presets[ap], st.preset_note).c_str());
                 } else {
                     g_api->TextDisabled(fmt(tr("Runtime: Standard - %s"), active_presets[ap]).c_str());

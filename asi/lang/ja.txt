@@ -134,11 +134,11 @@ msgstr "ウルトラパフォーマンス（実験的）"
 msgid "Ultra Performance"
 msgstr "ウルトラパフォーマンス"
 
-msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance: RDNA4 L1 slim + L3-L5 (+22 MB; L2-L5 fallback on RDNA3)."
-msgstr "フル：標準 DLL 重み・最高忠実度。クオリティ：蒸留 L4+L5。バランス（デフォルト）：蒸留 4-Dec HeadFA + L4+L5（VRAM +0 MB）。パフォーマンス：蒸留 4-Dec HeadFA + L3-L5（+22 MB）。ウルトラパフォーマンス：RDNA4 L1 軽量モデル + L3-L5（+22 MB、RDNA3 では L2-L5 へ自動フォールバック）。"
+msgid "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
+msgstr "フル：標準画質・最高忠実度。クオリティ：軽度高速化（VRAM +0 MB）。バランス（デフォルト）：画質と速度の推奨バランス（VRAM +0 MB）。パフォーマンス：さらなる高速化（+22 MB）。ウルトラパフォーマンス：RDNA4 最高速度と省 VRAM。"
 
-msgid "Some distilled presets unavailable: %s"
-msgstr "一部の蒸留プリセットが利用不可：%s"
+msgid "Some performance presets unavailable: %s"
+msgstr "一部のパフォーマンスプリセットが利用不可：%s"
 
 msgid "Building fast kernels"
 msgstr "高速カーネルを構築中"

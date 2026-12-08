@@ -9718,6 +9718,31 @@ int main() {
     if (test_debug_capture_config() != 0) return 1;
     if (test_capture_stale_history_suppression() != 0) return 1;
     if (test_luid_fallback_and_sampler_status() != 0) return 1;
+    {
+        // Regression test: weights_source display suffix " (310.9.1.0)" must be stripped before DLL probing
+        // without corrupting paths that contain "(x86)" or lack a suffix.
+        const auto s1 = openrr::pe::strip_weights_source_version("D:\\GAME\\down\\XD191\\bin\\x64\\nvngx_dlssd.dll (310.9.1.0)");
+        const auto s2 = openrr::pe::strip_weights_source_version("C:\\Program Files (x86)\\Game\\nvngx_dlssd.dll (310.9.16.0)");
+        const auto s3 = openrr::pe::strip_weights_source_version("C:\\Program Files (x86)\\Game\\nvngx_dlssd.dll");
+        const auto s4 = openrr::pe::strip_weights_source_version("C:\\Games\\My Mod (v2)\\weights.onrw (310.9.1.0)");
+        const auto s5 = openrr::pe::strip_weights_source_version("D:\\custom\\nvngx_dlssd (1).dll");
+        if (s1 != "D:\\GAME\\down\\XD191\\bin\\x64\\nvngx_dlssd.dll" ||
+            s2 != "C:\\Program Files (x86)\\Game\\nvngx_dlssd.dll" ||
+            s3 != "C:\\Program Files (x86)\\Game\\nvngx_dlssd.dll" ||
+            s4 != "C:\\Games\\My Mod (v2)\\weights.onrw" ||
+            s5 != "D:\\custom\\nvngx_dlssd (1).dll") {
+            std::fprintf(stderr, "FAIL: strip_weights_source_version mismatch\n");
+            return 1;
+        }
+        if (openrr::pe::is_preset_fallback_note("p3_1_1205_w1_s0") ||
+            openrr::pe::is_preset_fallback_note("q4a_v2") ||
+            !openrr::pe::is_preset_fallback_note("fallback to Full (HeadFA build failed)") ||
+            !openrr::pe::is_preset_fallback_note("0-step Mode 5 L2 (HeadFA kernels unavailable)")) {
+            std::fprintf(stderr, "FAIL: is_preset_fallback_note classification mismatch\n");
+            return 1;
+        }
+        std::printf("[PASS] weights_source version suffix stripping and preset fallback note classification\n");
+    }
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

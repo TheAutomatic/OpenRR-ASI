@@ -39,6 +39,10 @@ struct Config {
 int network_mode_level(const std::string& value);
 int performance_preset_level(const std::string& value);
 const char* performance_preset_key(int level);
+// Strip trailing display version suffix " (<ver>)" from OnrRrDirectStatus::weights_source when it follows a .dll/.onrw path.
+std::string strip_weights_source_version(const std::string& raw);
+// Return true when preset_note describes a fallback/warning rather than an internal profile identifier.
+bool is_preset_fallback_note(const char* note);
 
 // Ensure OtterRR.ini exists in folder (writes default template if neither OtterRR.ini nor legacy openrr-amd.ini exists).
 void restore_ini(const std::string& folder);

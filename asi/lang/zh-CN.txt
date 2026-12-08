@@ -135,11 +135,11 @@ msgstr "超性能（实验性）"
 msgid "Ultra Performance"
 msgstr "超性能"
 
-msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance: RDNA4 L1 slim + L3-L5 (+22 MB; L2-L5 fallback on RDNA3)."
-msgstr "完整：原生 DLL 权重，最高保真。质量：蒸馏 L4+L5。平衡（默认）：蒸馏 4-Dec HeadFA + L4+L5（+0 MB 显存）。性能：蒸馏 4-Dec HeadFA + L3-L5（+22 MB）。超性能：RDNA4 L1 轻量模型 + L3-L5（+22 MB；RDNA3 自动回退 L2-L5）。"
+msgid "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
+msgstr "完整：基准画质，最高保真。质量：轻度提速（+0 MB 显存）。平衡（默认）：推荐的画质与速度平衡（+0 MB 显存）。性能：更高提速（+22 MB 显存）。超性能：RDNA4 最高速度与更低显存占用。"
 
-msgid "Some distilled presets unavailable: %s"
-msgstr "部分蒸馏预设不可用：%s"
+msgid "Some performance presets unavailable: %s"
+msgstr "部分性能预设不可用：%s"
 
 msgid "Building fast kernels"
 msgstr "正在构建加速内核"

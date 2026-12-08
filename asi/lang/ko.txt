@@ -134,11 +134,11 @@ msgstr "초고성능 (실험적)"
 msgid "Ultra Performance"
 msgstr "초고성능"
 
-msgid "Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance: RDNA4 L1 slim + L3-L5 (+22 MB; L2-L5 fallback on RDNA3)."
-msgstr "전체: 원본 DLL 가중치, 최고 화질. 품질: 증류 L4+L5. 균형(기본값): 증류 4-Dec HeadFA + L4+L5(+0 MB VRAM). 성능: 증류 4-Dec HeadFA + L3-L5(+22 MB). 초고성능: RDNA4 L1 경량 모델 + L3-L5(+22 MB, RDNA3에서는 L2-L5로 자동 폴백)."
+msgid "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
+msgstr "전체: 기준 화질, 최고 충실도. 품질: 소폭 속도 향상(+0 MB VRAM). 균형(기본값): 화질과 속도의 권장 균형(+0 MB VRAM). 성능: 더 높은 속도 향상(+22 MB). 초고성능: RDNA4 최고 속도 및 VRAM 절감."
 
-msgid "Some distilled presets unavailable: %s"
-msgstr "일부 증류 프리셋을 사용할 수 없음: %s"
+msgid "Some performance presets unavailable: %s"
+msgstr "일부 성능 프리셋을 사용할 수 없음: %s"
 
 msgid "Building fast kernels"
 msgstr "고속 커널 빌드 중"
