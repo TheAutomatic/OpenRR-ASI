@@ -1934,7 +1934,7 @@ void main() {
             float16_t sd = uint16BitsToFloat16(uint16_t(pc.s_dfn));
             f16vec4 im = F16x4Buf(uint64_t(pc.dfn_in)).v[pi];
             for (int c = 0; c < 3; ++c) {
-                precise float e = exp2(float(lds[pr + ln * 16u + uint(c)]) * uintBitsToFloat(0xbfb8aa3bu));
+                precise float e = exp2(max(float(lds[pr + ln * 16u + uint(c)]), -80.0) * uintBitsToFloat(0xbfb8aa3bu));
 #ifdef ENC_DFN_SIG_RCP
                 float16_t g = float16_t(SIG_RCP(e + 1.0));
 #else
