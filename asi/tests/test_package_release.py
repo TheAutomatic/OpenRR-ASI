@@ -46,6 +46,8 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         (stage / "OtterRR" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
     for pname in package_release.PATCH_FILES:
         (stage / "OtterRR" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
+    for sname in package_release.SLIM_FILES:
+        (stage / "OtterRR" / "patches" / sname).write_bytes(b"ONRSLIM1" + b"\x00" * 2040)
     for tname in package_release.TOOL_FILES:
         if tname.endswith(".exe"):
             (stage / "OtterRR" / "tools" / tname).write_bytes(_make_pe64(b"\0otterrr-cap-check\0"))
@@ -125,7 +127,7 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OtterRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OtterRR-test")
-            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.TOOL_FILES)
+            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
@@ -145,6 +147,7 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertIn("OtterRR/OtterRR_LICENSE.txt", names)
             self.assertIn("OtterRR/OtterRR_NOTICE.txt", names)
             self.assertIn("OtterRR/OtterRR_THIRD_PARTY.md", names)
+            self.assertIn("OtterRR/patches/ultra_perf_l1.onrslim1", names)
             self.assertNotIn("openrr-ngx-host.dll", names)
             self.assertNotIn("LICENSE", names)
             self.assertNotIn("NOTICE", names)
@@ -239,6 +242,17 @@ class PackageReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Invalid UTF-8 in script tool asset"):
                 package_release.validate_stage(stage)
             py_tool.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing required file"):
+                package_release.validate_stage(stage)
+
+    def test_rejects_corrupt_or_missing_slim_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_valid_stage(Path(td))
+            slim = stage / "OtterRR" / "patches" / "ultra_perf_l1.onrslim1"
+            slim.write_bytes(b"BADMAGIC" + b"\x00" * 2040)
+            with self.assertRaisesRegex(RuntimeError, "Invalid ONRSLIM1 model asset"):
+                package_release.validate_stage(stage)
+            slim.unlink()
             with self.assertRaisesRegex(RuntimeError, "Missing required file"):
                 package_release.validate_stage(stage)
 

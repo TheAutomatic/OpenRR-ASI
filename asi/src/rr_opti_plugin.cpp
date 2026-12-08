@@ -613,7 +613,7 @@ struct TabState {
                 tr("Quality"),
                 tr("Balanced (Default)"),
                 tr("Performance"),
-                tr("Ultra Performance (Exp)"),
+                tr("Ultra Performance"),
             };
             const bool preset_disabled[] = {
                 false,
@@ -627,7 +627,7 @@ struct TabState {
                 set_opt("Preset", openrr::pe::performance_preset_key(clamped));
                 trigger_reinit = true;
             }
-            g_api->ItemTooltip(tr("Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."));
+            g_api->ItemTooltip(tr("Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance: RDNA4 L1 slim + L3-L5 (+22 MB; L2-L5 fallback on RDNA3)."));
             if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
                 g_api->TextDisabled(fmt(tr("Some distilled presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
             }

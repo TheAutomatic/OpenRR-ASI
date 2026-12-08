@@ -90,7 +90,7 @@ enum OnrRrPreset {
     ONR_RR_PRESET_QUALITY = 1,           // Quality: Q3c patch + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
     ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): P3-1 patch + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
     ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: Q4a_v2 patch + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
-    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance (Exp): Q6b patch + 4-Dec HeadFA + Mode 5 L2 (falls back to 0-step L2)
+    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: RDNA4 L1 slim + Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (RDNA3 fallback: Q6b / 0-step Mode 5 L2)
 };
 
 enum OnrRrState {

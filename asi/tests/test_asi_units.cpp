@@ -9257,6 +9257,52 @@ static int test_onrslim1_loader() {
                     real_w.payload.size(), real_w.file_sha256_hex.c_str());
     }
 
+    // Verify bundled v1.0.0 patches (ultra_perf_l1.onrslim1 & p3_1.onrwdiff) when present beside test stage/repo.
+    {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> patch_dirs;
+        if (const wchar_t* spv_dir = _wgetenv(L"OPENRR_SPV_DIR"); spv_dir && *spv_dir) {
+            patch_dirs.push_back(fs::path(spv_dir).parent_path() / L"patches");
+        }
+        const fs::path mod_dir = openrr::u8::path(openrr::pe::module_folder());
+        patch_dirs.push_back(mod_dir / L"stage" / L"OtterRR" / L"patches");
+        patch_dirs.push_back(mod_dir / L"OtterRR" / L"patches");
+        patch_dirs.push_back(fs::path(L"asi") / L"data" / L"patches");
+        fs::path found_dir;
+        std::error_code ec;
+        for (const auto& d : patch_dirs) {
+            if (fs::is_regular_file(d / L"ultra_perf_l1.onrslim1", ec)) {
+                found_dir = d;
+                break;
+            }
+        }
+        if (!found_dir.empty()) {
+            onr::OnrSlimWeights bw{};
+            std::string berr;
+            const auto slim_file = found_dir / L"ultra_perf_l1.onrslim1";
+            if (!onr::load_onrslim1(slim_file.wstring(), bw, berr, kStockBaseSha)) {
+                std::fprintf(stderr, "FAIL: bundled ultra_perf_l1.onrslim1 failed validation: %s\n", berr.c_str());
+                return 1;
+            }
+            if (!bw.base_sha_checked || bw.header.c_dim != 64 || bw.header.num_heads != 2 || bw.header.mlp_hid != 96 ||
+                bw.lf_on || (bw.header.flags & onr::kSlimFlagOnePass) == 0u ||
+                bw.header.shift_dec_even != 0 || bw.header.shift_dec_odd != 0 ||
+                bw.file_sha256_hex != "1a003411cea9b4e585d544a0327312a4ef293956660dd6a10da20735c5611fdd") {
+                std::fprintf(stderr, "FAIL: bundled ultra_perf_l1.onrslim1 metadata/SHA-256 mismatch (sha=%s)\n",
+                             bw.file_sha256_hex.c_str());
+                return 1;
+            }
+            const auto p31_probe = onr::probe_onrwdiff_header((found_dir / L"p3_1.onrwdiff").wstring());
+            if (!p31_probe.valid ||
+                p31_probe.base_payload_sha256 != "f0791e4269f2165075f9129aab09d07303b6a3238db6333ab04b70f92e58f660") {
+                std::fprintf(stderr, "FAIL: bundled p3_1.onrwdiff header probe failed: %s\n", p31_probe.error.c_str());
+                return 1;
+            }
+            std::printf("[PASS] Bundled v1.0.0 patches verified (ultra_perf_l1.onrslim1 sha=%.12s, p3_1.onrwdiff profile=%s)\n",
+                        bw.file_sha256_hex.c_str(), p31_probe.profile_tag.c_str());
+        }
+    }
+
     auto expect_fail = [&](const char* label, const std::vector<uint8_t>& bad, const uint8_t* exp_base = nullptr) -> bool {
         const uint8_t* base_chk = exp_base ? exp_base : kStockBaseSha;
         onr::OnrSlimWeights sentinel = w_lfoff;

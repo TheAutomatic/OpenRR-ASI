@@ -394,7 +394,7 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
                             const fs::path& outDir, uint32_t maxRenderW, uint32_t maxRenderH, uint32_t outW, uint32_t outH,
                             uint32_t warmupFrames, uint32_t steadyFrames, uint32_t drsFrames, const std::wstring& backendStr = L"d3d12",
                             int32_t fastMode = 0, bool optionalGuides = false, const CompilerSpec& compilerSpec = {}, bool parityAllFrames = false,
-                            int32_t traceFrame = -1, bool alignPhase = false)
+                            int32_t traceFrame = -1, bool alignPhase = false, uint32_t preset = ONR_RR_PRESET_FULL)
 {
     const fs::path absDllPath = fs::absolute(dllPath);
     HMODULE mod = LoadLibraryExW(absDllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -509,6 +509,7 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
     ci.log_path = logPath.c_str();
     const bool wantVulkan = backendStr == L"vulkan";
     ci.backend = wantVulkan ? ONR_RR_BACKEND_CHOICE_VULKAN : ONR_RR_BACKEND_CHOICE_D3D12;
+    ci.preset = preset;
 
     void* ctx = nullptr;
     uint32_t passedCompiler = ci.compiler;
@@ -781,10 +782,25 @@ try
     uint32_t warmup = 32, steady = 120, drs = 64;
     std::wstring backendStr = L"d3d12";
     int32_t fastMode = 1;
+    uint32_t preset = ONR_RR_PRESET_FULL;
+    std::string presetName = "full";
     bool optionalGuides = false;
     bool parityAllFrames = false;
     int32_t traceFrame=-1;bool alignPhase=false;
     CompilerSpec baselineCompiler{0, "auto"}, candidateCompiler{0, "auto"};
+    auto parsePreset = [](const std::wstring& value, std::string& outName) -> uint32_t {
+        std::wstring low = value;
+        for (wchar_t& ch : low) ch = wchar_t(std::towlower(ch));
+        if (low == L"full" || low == L"0") { outName = "full"; return ONR_RR_PRESET_FULL; }
+        if (low == L"quality" || low == L"1") { outName = "quality"; return ONR_RR_PRESET_QUALITY; }
+        if (low == L"balanced" || low == L"2") { outName = "balanced"; return ONR_RR_PRESET_BALANCED; }
+        if (low == L"performance" || low == L"perf" || low == L"3") { outName = "performance"; return ONR_RR_PRESET_PERFORMANCE; }
+        if (low == L"ultra_performance" || low == L"ultra-performance" || low == L"ultra" || low == L"4") {
+            outName = "ultra_performance";
+            return ONR_RR_PRESET_ULTRA_PERFORMANCE;
+        }
+        throw std::runtime_error("Preset must be full, quality, balanced, performance, or ultra_performance");
+    };
     auto parseCompiler = [](const std::wstring& value) -> CompilerSpec {
         if (value == L"env" || value == L"auto") return {0, "auto"};
         if (value == L"llpc") return {1, "llpc"};
@@ -814,6 +830,7 @@ try
         else if (arg == L"--drs-frames") drs = std::stoul(argv[++i]);
         else if (arg == L"--backend") backendStr = argv[++i];
         else if (arg == L"--fast-mode") fastMode = std::stol(argv[++i]);
+        else if (arg == L"--preset") preset = parsePreset(argv[++i], presetName);
         else if (arg == L"--optional-guides") optionalGuides = std::stol(argv[++i]) != 0;
         else if (arg == L"--parity-all-frames") parityAllFrames = std::stol(argv[++i]) != 0;
         else if (arg == L"--trace-frame") traceFrame = std::stol(argv[++i]);
@@ -833,15 +850,15 @@ try
     Require(fs::exists(runtimePath), "Candidate runtime module not found: " + runtimePath.string());
     fs::create_directories(outDir);
 
-    std::printf("=== OpenRR Offline Benchmark (%ux%u -> %ux%u, warmup=%u, steady=%u, drs=%u, fast_mode=%d, opt_guides=%d) ===\n",
-                rw, rh, ow, oh, warmup, steady, drs, fastMode, optionalGuides ? 1 : 0);
+    std::printf("=== OpenRR Offline Benchmark (%ux%u -> %ux%u, warmup=%u, steady=%u, drs=%u, fast_mode=%d, preset=%s, opt_guides=%d) ===\n",
+                rw, rh, ow, oh, warmup, steady, drs, fastMode, presetName.c_str(), optionalGuides ? 1 : 0);
 
     BenchResult baseRes {};
     bool hasBase = !baselinePath.empty();
     if (hasBase)
     {
         Require(fs::exists(baselinePath), "Baseline runtime module not found: " + baselinePath.string());
-        baseRes = RunRuntimeBench("baseline", baselinePath, baselineDataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, baselineCompiler, parityAllFrames, traceFrame, alignPhase);
+        baseRes = RunRuntimeBench("baseline", baselinePath, baselineDataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, baselineCompiler, parityAllFrames, traceFrame, alignPhase, preset);
         std::printf("[baseline] compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
                     baseRes.compilerRequested.c_str(), baseRes.compilerPassed, baseRes.compilerActualRoute.c_str(),
                     baseRes.steadyGpuMs.mean, baseRes.steadyGpuMs.median, baseRes.steadyGpuMs.p95, baseRes.steadyGpuMs.max,
@@ -849,7 +866,7 @@ try
                     baseRes.featureSelfMbSteady, baseRes.featureSelfMbDrs, baseRes.processVramDeltaMbSteady);
     }
 
-    BenchResult candRes = RunRuntimeBench("candidate", runtimePath, dataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, candidateCompiler, parityAllFrames, traceFrame, alignPhase);
+    BenchResult candRes = RunRuntimeBench("candidate", runtimePath, dataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, candidateCompiler, parityAllFrames, traceFrame, alignPhase, preset);
     std::printf("[candidate] compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
                 candRes.compilerRequested.c_str(), candRes.compilerPassed, candRes.compilerActualRoute.c_str(),
                 candRes.steadyGpuMs.mean, candRes.steadyGpuMs.median, candRes.steadyGpuMs.p95, candRes.steadyGpuMs.max,
@@ -952,6 +969,7 @@ try
             << "  \"candidate_compiler_enum\": " << candRes.compilerPassed << ",\n"
             << "  \"candidate_compiler_route\": \"" << candRes.compilerActualRoute << "\",\n"
             << "  \"fast_mode\": " << fastMode << ",\n"
+            << "  \"preset\": \"" << presetName << "\",\n"
             << "  \"parity_coverage\": \"" << (parityAllFrames?"all_measured_frames":"phase_last_frame") << "\",\n"
             << "  \"warmup\": " << warmup << ", \"frames\": " << steady << ", \"drs_frames\": " << drs << ",\n"
             << "  \"parity_passed\": " << (parityPassed ? "true" : "false") << ",\n"

@@ -232,9 +232,14 @@ fi
 cp -- LICENSE "$stage/OtterRR/OtterRR_LICENSE.txt"
 cp -- NOTICE "$stage/OtterRR/OtterRR_NOTICE.txt"
 cp -- THIRD_PARTY.md "$stage/OtterRR/OtterRR_THIRD_PARTY.md"
-if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null; then
+if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null || compgen -G "asi/data/patches/*.onrslim1" >/dev/null; then
     mkdir -p -- "$stage/OtterRR/patches"
-    cp -- asi/data/patches/*.onrwdiff "$stage/OtterRR/patches/"
+    if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null; then
+        cp -- asi/data/patches/*.onrwdiff "$stage/OtterRR/patches/"
+    fi
+    if compgen -G "asi/data/patches/*.onrslim1" >/dev/null; then
+        cp -- asi/data/patches/*.onrslim1 "$stage/OtterRR/patches/"
+    fi
 fi
 
 # Offline ACO packaging. Native Mesa stays outside the Windows package.

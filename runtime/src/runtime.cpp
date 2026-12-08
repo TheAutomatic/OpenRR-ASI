@@ -451,6 +451,9 @@ struct Ctx {
     uint32_t active_preset = ONR_RR_PRESET_FULL;
     bool hfa4_ok = false;
     bool headfa_want = false;
+    bool slim_ok = false;
+    bool slim_want = false;
+    std::wstring slim_weights_path;
     bool patch_applied = false;
     bool custom_diff_applied = false;
     bool custom_weights = false;
@@ -709,6 +712,21 @@ bool hfa4_spvs_present(const std::wstring& shader_dir) {
     return true;
 }
 
+bool slim_spvs_present(const std::wstring& shader_dir) {
+    std::error_code ec;
+    const std::filesystem::path dir(shader_dir);
+    for (const auto& stem : Engine::slim_required_stems()) {
+        if (!std::filesystem::is_regular_file(dir / (stem + "_lt.spv"), ec)) return false;
+    }
+    return true;
+}
+
+bool slim_profile_supported(const OnrSlimWeights& sw) {
+    return sw.header.c_dim == 64 && sw.header.num_heads == 2 && sw.header.mlp_hid == 96 &&
+           !sw.lf_on && (sw.header.flags & kSlimFlagOnePass) != 0u &&
+           sw.header.shift_dec_even == 0 && sw.header.shift_dec_odd == 0;
+}
+
 void build_network(Ctx* c) {
     try {
         if (!c->weights_ok) {
@@ -722,6 +740,8 @@ void build_network(Ctx* c) {
             uint32_t resolved_preset = req_p;
             bool resolved_patch = false;
             bool resolved_hfa = false;
+            bool resolved_slim_want = false;
+            std::wstring resolved_slim_path;
             bool resolved_custom_diff = false;
             std::string resolved_note;
 
@@ -758,6 +778,7 @@ void build_network(Ctx* c) {
                 const wchar_t* patch_file = nullptr;
                 bool needs_hfa4 = false;
                 bool fail_closed_to_full = false;
+                bool tried_rdna4_slim = false;
                 switch (req_p) {
                 case ONR_RR_PRESET_QUALITY:
                     patch_file = L"q3c.onrwdiff";
@@ -783,25 +804,74 @@ void build_network(Ctx* c) {
                     break;
                 }
 
-                const bool hfa_spvs_ok = !needs_hfa4 || hfa4_spvs_present(c->shader_dir);
-                std::string fallback_reason;
-                if (!hfa_spvs_ok) {
-                    fallback_reason = "HeadFA kernels unavailable on this GPU";
-                } else if (patch_file) {
-                    const std::wstring diff_path = (std::filesystem::path(c->data_dir) / L"patches" / patch_file).wstring();
-                    std::string derr;
-                    if (build_weights_with_diff(c->dlssd_path, diff_path, c->w, derr)) {
-                        resolved_patch = true;
-                        resolved_hfa = needs_hfa4;
-                        resolved_note = c->w.diff_profile_tag;
-                    } else {
-                        fallback_reason = derr;
+                // RDNA4 Ultra Performance: pair bundled ultra_perf_l1.onrslim1 (or ONR_RR_L1_SLIM_WEIGHTS override)
+                // on top of q4a_v2.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (DL=3).
+                // On RDNA3 (gfx11) or when slim kernels/weights are unavailable, fall back cleanly to q6b + Mode 5 L2.
+                if (req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE &&
+                    hfa4_spvs_present(c->shader_dir) && slim_spvs_present(c->shader_dir)) {
+                    const bool env_slim = slim_env_requested();
+                    std::error_code slim_ec;
+                    const std::wstring bundled_slim =
+                        (std::filesystem::path(c->data_dir) / L"patches" / L"ultra_perf_l1.onrslim1").wstring();
+                    const bool has_bundled_slim = !env_slim && std::filesystem::is_regular_file(bundled_slim, slim_ec);
+                    if (env_slim || has_bundled_slim) {
+                        tried_rdna4_slim = true;
+                        const std::wstring q4a_path =
+                            (std::filesystem::path(c->data_dir) / L"patches" / L"q4a_v2.onrwdiff").wstring();
+                        std::string derr;
+                        if (build_weights_with_diff(c->dlssd_path, q4a_path, c->w, derr)) {
+                            if (env_slim) {
+                                resolved_patch = true;
+                                resolved_hfa = true;
+                                resolved_slim_want = true;
+                                resolved_note = c->w.diff_profile_tag.empty() ? "L1-Slim" : (c->w.diff_profile_tag + "+L1-Slim");
+                            } else {
+                                OnrSlimWeights sw{};
+                                std::string serr;
+                                const uint8_t* expected_base =
+                                    c->w.has_base_payload_sha256 ? c->w.base_payload_sha256 : nullptr;
+                                if (load_onrslim1(bundled_slim, sw, serr, expected_base) && slim_profile_supported(sw)) {
+                                    resolved_patch = true;
+                                    resolved_hfa = true;
+                                    resolved_slim_want = true;
+                                    resolved_slim_path = bundled_slim;
+                                    resolved_note = c->w.diff_profile_tag.empty() ? "L1-Slim" : (c->w.diff_profile_tag + "+L1-Slim");
+                                } else {
+                                    g_log("preset ultra_performance bundled L1 slim unavailable (%s); falling back to q6b Mode 5 L2",
+                                          serr.empty() ? "unsupported ONRSLIM1 profile" : serr.c_str());
+                                }
+                            }
+                        } else {
+                            g_log("preset ultra_performance base patch q4a_v2.onrwdiff unavailable (%s); falling back to q6b Mode 5 L2",
+                                  derr.c_str());
+                        }
                     }
                 }
+
+                const bool hfa_spvs_ok = !needs_hfa4 || hfa4_spvs_present(c->shader_dir);
+                std::string fallback_reason;
+                if (!resolved_patch) {
+                    if (!hfa_spvs_ok) {
+                        fallback_reason = "HeadFA kernels unavailable on this GPU";
+                    } else if (patch_file) {
+                        const std::wstring diff_path = (std::filesystem::path(c->data_dir) / L"patches" / patch_file).wstring();
+                        std::string derr;
+                        if (build_weights_with_diff(c->dlssd_path, diff_path, c->w, derr)) {
+                            resolved_patch = true;
+                            resolved_hfa = needs_hfa4;
+                            resolved_note = c->w.diff_profile_tag;
+                        } else {
+                            fallback_reason = derr;
+                        }
+                    }
+                }
+                (void)tried_rdna4_slim;
 
                 if (!resolved_patch) {
                     load_stock();
                     resolved_hfa = false;
+                    resolved_slim_want = false;
+                    resolved_slim_path.clear();
                     if (fail_closed_to_full) {
                         resolved_preset = ONR_RR_PRESET_FULL;
                         resolved_note = "fallback to Full: " + fallback_reason;
@@ -823,13 +893,17 @@ void build_network(Ctx* c) {
                 c->custom_diff_applied = resolved_custom_diff;
                 c->custom_weights = resolved_custom_weights;
                 c->headfa_want = resolved_hfa;
+                c->slim_want = resolved_slim_want;
+                c->slim_weights_path = resolved_slim_path;
                 c->preset_note = resolved_note;
             }
             c->weights_ok = true;
-            g_log("weights rebuilt from %s (version %s, preset=%s, patch=%s%s%s%s) in %.0f ms",
+            g_log("weights rebuilt from %s (version %s, preset=%s, patch=%s%s%s%s%s%s) in %.0f ms",
                   c->weights_source.c_str(), c->w.version.c_str(), preset_name(resolved_preset),
                   resolved_patch ? "on" : "off",
                   resolved_custom_weights ? ", custom_weights=on" : "",
+                  (resolved_patch && !c->w.diff_file_sha256_hex.empty()) ? ", sha256=" : "",
+                  (resolved_patch && !c->w.diff_file_sha256_hex.empty()) ? c->w.diff_file_sha256_hex.c_str() : "",
                   resolved_note.empty() ? "" : ", ",
                   resolved_note.c_str(),
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -886,11 +960,36 @@ void build_network(Ctx* c) {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
         if (c->lite_want && !c->lite_started.exchange(true)) build_lite(c);
-        // Atomic post-build HeadFA fail-closed check: never upload HeadFA weights without loaded _f_hfa_lt kernels.
+        // Atomic post-build HeadFA / L1 Slim fail-closed check: never upload HeadFA/Slim weights without loaded kernels.
         bool need_hfa_rollback = false;
+        bool need_slim_rollback = false;
         {
             std::lock_guard l(c->m);
             need_hfa_rollback = c->headfa_want && !c->hfa4_ok;
+            need_slim_rollback = c->slim_want && !slim_env_requested() && (!c->slim_ok || !c->hfa4_ok);
+        }
+        if (need_slim_rollback && !need_hfa_rollback) {
+            const std::wstring q6b_path = (std::filesystem::path(c->data_dir) / L"patches" / L"q6b.onrwdiff").wstring();
+            std::string derr;
+            bool q6b_ok = build_weights_with_diff(c->dlssd_path, q6b_path, c->w, derr);
+            if (!q6b_ok) {
+                std::string serr;
+                if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+            }
+            std::string rollback_note;
+            {
+                std::lock_guard l(c->m);
+                c->slim_want = false;
+                c->slim_weights_path.clear();
+                c->patch_applied = q6b_ok;
+                c->headfa_want = q6b_ok;
+                c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
+                c->preset_note = q6b_ok
+                                     ? (c->w.diff_profile_tag.empty() ? "Q6b (L1 slim build failed)" : c->w.diff_profile_tag)
+                                     : "0-step Mode 5 L2 (L1 slim build failed)";
+                rollback_note = c->preset_note;
+            }
+            g_log("L1 Slim kernels unavailable after build_lite; rolled back ultra_performance (%s)", rollback_note.c_str());
         }
         if (need_hfa_rollback) {
             bool is_custom_diff = false;
@@ -909,6 +1008,8 @@ void build_network(Ctx* c) {
                 c->patch_applied = false;
                 c->custom_weights = c->w.from_onrw || slim_env_requested();
                 c->headfa_want = false;
+                c->slim_want = false;
+                c->slim_weights_path.clear();
                 if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
                     c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
                     c->preset_note = "0-step Mode 5 L2 (HeadFA build failed)";
@@ -978,7 +1079,13 @@ void build_lite(Ctx* c) {
         return req;
     };
     try {
-        const bool slim_on = Engine::slim_env_enabled();
+        const bool env_slim = Engine::slim_env_enabled();
+        bool bundled_slim = false;
+        {
+            std::lock_guard l(c->m);
+            bundled_slim = c->slim_want && !env_slim;
+        }
+        const bool slim_on = env_slim || bundled_slim;
         if (slim_on && c->lx_want) {
             throw std::runtime_error(kSlimLxError);
         }
@@ -1035,10 +1142,30 @@ void build_lite(Ctx* c) {
             std::lock_guard l(c->m);
             c->hfa4_ok = hfa4_loaded;
         }
+        bool slim_loaded = false;
         if (slim_on) {
             const auto slim_stems = Engine::slim_required_stems();
-            load_named(c, c->net_lite, d, be, "fast_slim", slim_stems, "_lt");
-            g_log("ArmE-1P L1 Slim kernels ready (%zu pipelines)", slim_stems.size());
+            if (env_slim) {
+                load_named(c, c->net_lite, d, be, "fast_slim", slim_stems, "_lt");
+                slim_loaded = true;
+                g_log("L1 Slim kernels ready (%zu pipelines)", slim_stems.size());
+            } else {
+                try {
+                    load_named(c, c->net_lite, d, be, "fast_slim", slim_stems, "_lt");
+                    slim_loaded = true;
+                    for (const auto& s : slim_stems) {
+                        if (!c->net_lite.has(s)) { slim_loaded = false; break; }
+                    }
+                    if (slim_loaded) g_log("L1 Slim kernels ready (%zu pipelines)", slim_stems.size());
+                } catch (const std::exception& e) {
+                    slim_loaded = false;
+                    g_log("L1 Slim kernels unavailable: %s", e.what());
+                }
+            }
+        }
+        {
+            std::lock_guard l(c->m);
+            c->slim_ok = slim_loaded;
         }
         std::string fail_msg;
         {
@@ -1637,6 +1764,16 @@ template <class F>
 bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
         c->engine.set_diag_log_cb([](const char* msg) { g_log("%s", msg); });
+        {
+            std::wstring bundled_slim;
+            {
+                std::lock_guard l(c->m);
+                if (c->slim_want && c->slim_ok && !slim_env_requested()) {
+                    bundled_slim = c->slim_weights_path;
+                }
+            }
+            c->engine.set_slim_weights_path(bundled_slim);
+        }
         if (!c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat)) {
             const std::string err = c->engine.last_init_error().empty()
                                         ? "engine initialization failed"
@@ -1647,7 +1784,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
             return false;
         }
         c->engine.set_fp8_ok(c->dev.info().fp8_coopmat);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false, c->custom_weights || c->engine.slim_active());
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false, c->custom_weights);
         if (getenv("ONR_RR_NO_SAMPLER")) c->engine.set_history_sampler(false);   // measurements
         c->engine_ready = true;
         c->gpu_hist.clear();
@@ -1683,7 +1820,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
         c->engine.set_lite_on(use_lite);
         c->engine.set_headfa_4dec(use_hfa4);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx, c->custom_weights || c->engine.slim_active());
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx, c->custom_weights);
         const bool env_deep_override = (getenv("ONR_RR_DEEP") != nullptr);
         if (!env_deep_override) {
             if (lx) {
@@ -1695,7 +1832,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
                 c->engine.set_deep(5, 3, 2, 4);
                 c->engine.set_deep_on(true);
             } else if (use_lite && c->active_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
-                c->engine.set_deep(5, 2, 2, 4);
+                c->engine.set_deep(5, c->engine.slim_active() ? 3 : 2, 2, 4);
                 c->engine.set_deep_on(true);
             } else {
                 c->engine.set_deep_on(false);
@@ -4591,7 +4728,12 @@ extern "C" int32_t OnrRrSetFastMode(void* context, int32_t on) {
     const bool lx = on == 2;
     c->lite_want = lite;
     c->lx_want = lx;   // 2: the experimental level on top of the mode
-    if (lx && slim_env_requested()) {
+    bool slim_needed = slim_env_requested();
+    if (!slim_needed) {
+        std::lock_guard l(c->m);
+        slim_needed = c->slim_want;
+    }
+    if (lx && slim_needed) {
         std::lock_guard l(c->m);
         c->lx_failed = true;
         c->lx_error = kSlimLxError;

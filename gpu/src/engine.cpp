@@ -2453,8 +2453,9 @@ bool Engine::slim_init_weights() {
     slim_ = {};
     slim_w_ = {};
     slim_wb_ = {};
+    const std::wstring env_path = get_slim_weights_env_path();
     const std::wstring weights_path =
-        !slim_weights_override_path_.empty() ? slim_weights_override_path_ : get_slim_weights_env_path();
+        !env_path.empty() ? env_path : slim_weights_override_path_;
     if (weights_path.empty()) return true;
 
     OnrSlimWeights sw{};

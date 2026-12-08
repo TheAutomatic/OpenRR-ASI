@@ -28,6 +28,7 @@ FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
 ROOT_FILES = ("OtterRR.ini",)
 DATA_DOC_FILES = ("OtterRR_LICENSE.txt", "OtterRR_NOTICE.txt", "OtterRR_THIRD_PARTY.md")
 PATCH_FILES = ("q3c.onrwdiff", "p3_1.onrwdiff", "q4a_v2.onrwdiff", "q6b.onrwdiff")
+SLIM_FILES = ("ultra_perf_l1.onrslim1",)
 TOOL_FILES = ("otterrr-cap-check.exe", "otterrr-cap-check.py")
 
 _FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
@@ -286,6 +287,13 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
             raise RuntimeError(f"Invalid ONRWDIFF1 patch asset: {pf}")
         prefetched[pf] = pbytes
         expected.add(pf.relative_to(stage).as_posix())
+    for sname in SLIM_FILES:
+        sf = _require_exact_child(patches_dir, sname, expect_dir=False, dir_cache=dir_cache)
+        sbytes = sf.read_bytes()
+        if len(sbytes) < 2048 or sbytes[:8] != b"ONRSLIM1":
+            raise RuntimeError(f"Invalid ONRSLIM1 model asset: {sf}")
+        prefetched[sf] = sbytes
+        expected.add(sf.relative_to(stage).as_posix())
 
     tools_dir = _require_exact_child(data_dir, "tools", expect_dir=True, dir_cache=dir_cache)
     for tname in TOOL_FILES:

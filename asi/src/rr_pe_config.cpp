@@ -91,7 +91,7 @@ const char kDefaultIni[] =
     ";   quality           = Distilled Q3c + Mode 5 L4+L5 (~9.36 ms, +0 MB; 0-step fallback if patch missing)\n"
     ";   balanced          = Distilled P3-1 + 4-Dec HeadFA + Mode 5 L4+L5 (~9.06 ms, +0 MB, default)\n"
     ";   performance       = Distilled Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (~8.80 ms, +22 MB)\n"
-    ";   ultra_performance = Distilled Q6b + 4-Dec HeadFA + Mode 5 L2 (~8.24 ms, +100 MB, experimental)\n"
+    ";   ultra_performance = RDNA4 L1 slim model + Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (~7.7 ms, +22 MB; Mode 5 L2 fallback on RDNA3)\n"
     "Preset = balanced\n\n"
     "; Vulkan host input layout (shader_read or general)\n"
     "VkInputLayout = shader_read\n\n"
