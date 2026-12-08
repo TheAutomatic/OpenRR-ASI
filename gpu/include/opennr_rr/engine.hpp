@@ -315,6 +315,7 @@ private:
     bool fresh_net_ = true;    // enc0_attr render-space history (pmv2_/hidden_) and pooled_history2
     bool fresh_post_ = true;   // output/internal-space temporal history (hist_/expo_/dh_/tlh_/toh_, prev matrices)
     bool tile_late_ = false;   // record_post builds the post tile (post_tile) instead of the dec0_1 head
+    bool tile16_ = false;      // dec0_1 (_lt) wrote compact 16 B/px tile for post_f_lt (PostPC::reset bit 6)
     bool sampler_ = true;
     float prev_jitter_[2] = {};
     I2 prev_render_{};

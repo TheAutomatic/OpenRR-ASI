@@ -356,7 +356,22 @@ void ls_fill(ivec2 g) {
     ls_o = clamp(a, ivec2(0), pc.lr_size - 1);
     ivec2 e = clamp(b, ivec2(0), pc.lr_size - 1) - ls_o;
     int x = int(li & 15u);
-    if (x <= e.x)
+    if (x <= e.x) {
+#if defined(LT_POST_BPAIR) && !defined(POST_DELTA) && defined(LT_TILE16)
+        if ((pc.reset & 64u) != 0u) {
+            for (int r = int(li >> 4); r <= e.y; r += 16) {
+                uint q = uint(r * 16 + x);
+                uvec4 pk = AT32(RoU32x4Buf, pc.tile, (ls_o.y + r) * pc.lr_size.x + ls_o.x + x, 16u).v[0];
+                f16vec2 p0 = unpackFloat2x16(pk.x);
+                f16vec2 p1 = unpackFloat2x16(pk.y);
+                f16vec2 p2 = unpackFloat2x16(pk.z);
+                uint ajw = pk.w;
+                ls_t[2u * q] = f16vec4(p0.x, p0.y, p1.x, unorm8_half(ajw & 255u));
+                ls_t[2u * q + 1u] = f16vec4(unorm8_half((ajw >> 8u) & 255u), unorm8_half((ajw >> 16u) & 255u), 0.0hf, p1.y);
+                ls_n[q] = p2;
+            }
+        } else
+#endif
         for (int r = int(li >> 4); r <= e.y; r += 16) {
             uint q = uint(r * 16 + x);
 #if defined(LT_POST_BPAIR) && !defined(POST_DELTA)
@@ -374,6 +389,7 @@ void ls_fill(ivec2 g) {
 #endif
 #endif
         }
+    }
 #if defined(LT_POST_LDSBC) && !defined(POST_DELTA)
     ls_bc[li] = AT32(RoU32x4Buf, pc.bicubic, int(li), 16u).v[0];
     ls_bc[li + 256u] = AT32(RoU32x4Buf, pc.bicubic, int(li + 256u), 16u).v[0];

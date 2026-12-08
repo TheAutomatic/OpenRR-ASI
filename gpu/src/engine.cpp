@@ -1091,12 +1091,22 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         p.dfn_w = dec1_[l].dfn_w.addr, p.dfn_b = dec1_[l].dfn_b.addr;
         p.below = bd, p.skip = skip_d, p.dfn_out = dst_d;
         p.lo_size = shr(z, 1), p.s_dfn = s1.s_dfn, p.out_h = l ? z.y : f.render.y;
+        std::string kn = (l ? "dec_dfn_" : "dec_head_") + dims(s1.b) + (fl ? "_fl" : fx);
+        if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
         if (!l) {
             p.ajab = ajab_.addr, p.mvf = mvf_.addr, p.hidden = hidden_[cur].addr, p.aniso = aniso_.addr;
             p.k_scale = W.head_k_scale, p.k_tanh = W.head_k_tanh, p.out_w = f.render.x;
-            // the head writes the post tile, unless a loop edit replaces the DFN first (post_tile then, from the DFN,
-            // ajab and aniso, which the head only writes without the tile)
-            tile_late_ = edit == DfnEdit::loop;
+            // _lt/_lx/_hfa_lt dec_head kernels emit compact 16 B/px tiles (LT_TILE16) paired with post_f_lt/lx.
+            // Defer to post_tile (24 B/px) whenever the frame needs 24 B/px (DfnEdit, display_history, ONRCAP,
+            // or non-lite post fallback), or on a loop edit.
+            const bool head_is_lite = frame_lite_ && lk_ && lk_->has(kn);
+            const bool post_will_be_lite = frame_lite_ && fast_ && sampler_ && hist_img_[0].img && hist_img_[1].img &&
+                                           f.render.x * 3 <= internal_.x * 2 && f.render.y * 3 <= internal_.y * 2 &&
+                                           lk_ && lk_->has("post_f");
+            const bool can_tile16 = head_is_lite && post_will_be_lite && !cap_.enabled &&
+                                    edit == DfnEdit::none && !display_history();
+            tile_late_ = (edit == DfnEdit::loop) || (head_is_lite && !can_tile16);
+            tile16_ = !tile_late_ && can_tile16;
             p.tile = tile_late_ ? 0 : tile_.addr;
             // with the tile written, only the export reads the DFN image
             if (fast_ && p.tile && !dfn_out) p.dfn_out = 0;
@@ -1104,8 +1114,6 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         if (fl) p.b.mask = flow_.addr;
         if (deep && deep_mode_ <= 3 && l == DL) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
         const uint32_t groups = (deep_half && l >= DL) ? half_patch(p.b) : windows(p.b);
-        std::string kn = (l ? "dec_dfn_" : "dec_head_") + dims(s1.b) + (fl ? "_fl" : fx);
-        if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
         run(d, kn, &p, sizeof p, groups);
     };
     int l_next = 4;
@@ -1193,6 +1201,8 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
         d.barrier();
     };
     if (edit == DfnEdit::loop) import();
+    const bool post_tile16 = tile16_ && !tile_late_ && edit == DfnEdit::none;
+    tile16_ = false;
     if (tile_late_ || edit == DfnEdit::loop) {
         K.post_tile(d, PostTilePC{dec1_l_[0].dfn.addr, ajab_.addr, aniso_.addr, tile_.addr, f.render, pad_.x});
         d.barrier();
@@ -1231,6 +1241,7 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
         (lite_post && lk_->has("post_dlt_f") ? *lk_ : K).post_dlt(d, pn, fix_, fast_);
         nr_frame_ = frame_;
     } else {
+        if (post_tile16 && lite_post && lk_->has("post_f")) pp.reset |= 64u;
         (lite_post && lk_->has("post_f") ? *lk_ : K).post(d, pp, fix_, fast_);
     }
     d.barrier();

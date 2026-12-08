@@ -82,10 +82,21 @@ void head_px(ivec2 p, bool own, float16_t dv[18]) {
         precise float t0 = float(float16_t(aa)) * fbits(0xbf38a8c1u);
         precise float t1 = float(float16_t(bb)) * fbits(0xbf38a8c1u);
         precise float t2 = float(float16_t(abt)) * fbits(0xbfb8a8c1u);
+#ifdef LT_TILE16
+        uint ajw = uint(aj.x) | (uint(aj.y) << 8u) | (uint(aj.z) << 16u);
+        uvec4 pk = uvec4(
+            packFloat2x16(f16vec2(float16_t(en.x), float16_t(en.y))),
+            packFloat2x16(f16vec2(float16_t(en.z), float16_t(t0))),
+            packFloat2x16(f16vec2(float16_t(t1), float16_t(t2))),
+            ajw
+        );
+        AT32(U32x4Buf, pc.tile, pi >> 2, 16u).v[0] = pk;
+#else
         uint ti = (pi >> 2) * 3u;
         pc.tile.v[ti] = f16vec4(f16vec3(en), unorm8_half(uint(aj.x)));
         pc.tile.v[ti + 1u] = f16vec4(unorm8_half(uint(aj.y)), unorm8_half(uint(aj.z)), 0.0hf, float16_t(t0));
         pc.tile.v[ti + 2u] = f16vec4(float16_t(t1), float16_t(t2), 0.0hf, 0.0hf);
+#endif
     }
 }
 #endif
