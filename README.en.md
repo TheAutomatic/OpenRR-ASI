@@ -161,7 +161,7 @@ Install `x86_64-w64-mingw32-g++`, `python3`, and `glslangValidator`, then run:
 bash asi/build/build_asi.sh
 ```
 
-The staged package is generated in `build/asi/stage/`. Separate debug symbols are saved to `build/asi/openrr-amd.debug`, and the unit tests and command-list splitting validation suite are built as `build/asi/test_asi_units.exe`. When both offline ACO targets (`gfx1201`/`gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits a deterministic release archive at `dist/OpenRR-v<version>-OptiScaler.zip` (plus `.sha256`); you can also run `python asi/build/package_release.py` (or `asi/build/PACKAGE_LOCAL_RELEASE.cmd` on Windows) directly. GitHub Actions packaging is defined in [`.github/workflows/package.yml`](.github/workflows/package.yml).
+The staged package is generated in `build/asi/stage/`. Separate debug symbols are saved to `build/asi/openrr-amd.debug`, and the unit tests and command-list splitting validation suite are built as `build/asi/test_asi_units.exe`. When both offline ACO targets (`gfx1201`/`gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits a deterministic release archive at `dist/OtterRR-v<version>-OptiScaler.zip` (plus `.sha256`); you can also run `python asi/build/package_release.py` (or `asi/build/PACKAGE_LOCAL_RELEASE.cmd` on Windows) directly. GitHub Actions packaging is defined in [`.github/workflows/package.yml`](.github/workflows/package.yml).
 
 ---
 

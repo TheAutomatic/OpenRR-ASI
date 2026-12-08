@@ -186,7 +186,8 @@ class Engine {
 public:
     Engine();
     ~Engine();
-    void init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
+    bool init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
+    const std::string& last_init_error() const { return last_init_error_; }
     void destroy();
     bool cap_busy() const;
     void set_fast(bool fast) { fast_ = fast; }
@@ -271,6 +272,15 @@ public:
     bool deep_pair() const { return deep_pair_; }
     bool headfa_4dec() const { return headfa_4dec_; }
 
+    // Exact VRAM accounting & ArmE-1P L1 Slim (ONRSLIM1 v1.1) production hooks
+    uint64_t arena_bytes() const { return arena_.addr ? uint64_t(arena_.size) : 0ull; }
+    uint64_t slim_weights_bytes() const { return slim_wb_.addr ? uint64_t(slim_wb_.size) : 0ull; }
+    void set_slim_weights_path(const std::wstring& path) { slim_weights_override_path_ = path; }
+    bool slim_active() const { return slim_.enabled; }
+    static bool slim_env_enabled();
+    static std::vector<std::string> slim_required_stems();
+    void set_diag_log_cb(std::function<void(const char*)> cb) { diag_log_cb_ = std::move(cb); }
+
 private:
     friend struct EngineTestAccess;
     friend struct EngineRuntimeTraceAccess;
@@ -337,6 +347,35 @@ private:
     uint64_t deep_wrote_ = ~0ull;    // frame_ of the last frame that wrote them
     uint64_t deep_wb_[2] = {~0ull, ~0ull};   // mode 3: per buffer
     uint64_t deep_since_ = 0;        // fast mode frames since the last reset
+
+    // Production ArmE-1P (C=64, HID=96, LF-off, single-pass 4-wave) runtime state (zero overhead when !slim_.enabled)
+    struct SlimConfig {
+        bool enabled = false;
+        uint32_t hid = 96;
+        uint8_t shift_enc_even = 2;
+        uint8_t shift_enc_odd = 2;
+        uint8_t shift_dec_even = 0;
+        uint8_t shift_dec_odd = 0;
+        std::string profile_tag;
+    } slim_;
+    struct SlimWeightViews {
+        uint64_t enc_w_mrg_in = 0, enc_b_mrg_in = 0;
+        uint64_t enc_w_qkv = 0, enc_b_qkv = 0, enc_rpb = 0, enc_w_proj = 0, enc_b_proj = 0;
+        uint64_t enc_w_fc1 = 0, enc_b_fc1 = 0, enc_w_fc2 = 0, enc_b_fc2 = 0;
+        uint64_t enc_w_dfn = 0, enc_b_dfn = 0, enc_w_mrg_out = 0, enc_b_mrg_out = 0;
+        uint64_t dec_w_up = 0, dec_b_up = 0;
+        uint64_t dec_w_qkv = 0, dec_b_qkv = 0, dec_rpb = 0, dec_w_proj = 0, dec_b_proj = 0;
+        uint64_t dec_w_fc1 = 0, dec_b_fc1 = 0, dec_w_fc2 = 0, dec_b_fc2 = 0;
+        uint64_t dec_w_dfn = 0, dec_b_dfn = 0;
+    } slim_w_;
+    std::wstring slim_weights_override_path_;
+    Buffer slim_wb_;
+    std::function<void(const char*)> diag_log_cb_;
+    std::string last_init_error_;
+    void diag_log(const char* fmt, ...) const;
+    bool slim_init_weights();
+    void record_slim_enc1(Gpu& d, bool odd);
+    void record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd);
 
     // Optional offline diagnostic capture (disabled by default; zero overhead when !cap_.enabled)
     static constexpr uint32_t kCapRing = 8;

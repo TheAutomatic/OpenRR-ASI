@@ -29,6 +29,7 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
         "dec_dfn_128_128_f_lt", "dec_dfn_128_128_fl_lt", "dec_dfn_160_256_fl_lt", "dec_dfn_160_256_f_lt",
         "enc_stage_160_256_0_fl_lt", "enc_stage_160_256_0_f_lt", "enc_stage_160_256_160_fl_lt",
         "enc_stage_160_256_160_f_lt", "dec_up_160_256_160_f_lt", "dec_up_160_256_160_fl_lt",
+        "enc_slim_1p_4w_lt", "dec_slim_1p_4w_nolf_lt",
     };
     return kNativeOnly.count(stem) != 0;
 }

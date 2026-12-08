@@ -121,6 +121,14 @@ def main():
     for src in comp_files:
         name = os.path.splitext(os.path.basename(src))[0]
 
+        if name in ("enc_slim_1p_4w", "dec_slim_1p_4w"):
+            if not gfx11:
+                if name == "dec_slim_1p_4w":
+                    lite_spv(f"{name}_nolf", src, ["-DDEC_LF=0"])
+                else:
+                    lite_spv(name, src, [])
+            continue
+
         if name in lt_defs:
             ltd = [f"-D{x}" for x in lt_defs[name]]
             if name == "enc0_attr":

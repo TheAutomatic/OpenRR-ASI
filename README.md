@@ -154,7 +154,7 @@ LoadAsiPlugins=true
 bash asi/build/build_asi.sh
 ```
 
-构建完成后，打包目录位于 `build/asi/stage/`（分离出的调试符号保存在 `build/asi/openrr-amd.debug`，单元测试与命令列表切分验证套件位于 `build/asi/test_asi_units.exe`）；当存在双目标离线 ACO 清单或设置 `OPENRR_PACKAGE_ZIP=1` 时，会自动校验包结构、大小写与文件哈希并在 `dist/` 生成通用发行包 `dist/OpenRR-v<version>-OptiScaler.zip` 及 `.sha256` 校验文件（Windows 下也可直接运行 `python asi/build/package_release.py` 或 `asi/build/PACKAGE_LOCAL_RELEASE.cmd` 单独打包）。默认离线构建固定版本 Mesa 的 global/vector8 ACO 记录需要现有 WSL Mesa 源码与依赖，详见 [ACO 构建说明](asi/build/mesa/README.md)；云端 CI 通过 [`.github/workflows/package.yml`](.github/workflows/package.yml) 在 Ubuntu 26.04 容器中自动拉取 Mesa 26.3.0 / `libdrm` / Noto CJK 字体、完成完整构建与单测校验并上传或发布 Release 压缩包。stage 同时在 `openrr-amd/` 下包含 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt` 和 `OpenRR_THIRD_PARTY.md`，不包含 OptiScaler 或外部权重 DLL。
+构建完成后，打包目录位于 `build/asi/stage/`（分离出的调试符号保存在 `build/asi/openrr-amd.debug`，单元测试与命令列表切分验证套件位于 `build/asi/test_asi_units.exe`）；当存在双目标离线 ACO 清单或设置 `OPENRR_PACKAGE_ZIP=1` 时，会自动校验包结构、大小写与文件哈希并在 `dist/` 生成通用发行包 `dist/OtterRR-v<version>-OptiScaler.zip` 及 `.sha256` 校验文件（Windows 下也可直接运行 `python asi/build/package_release.py` 或 `asi/build/PACKAGE_LOCAL_RELEASE.cmd` 单独打包）。默认离线构建固定版本 Mesa 的 global/vector8 ACO 记录需要现有 WSL Mesa 源码与依赖，详见 [ACO 构建说明](asi/build/mesa/README.md)；云端 CI 通过 [`.github/workflows/package.yml`](.github/workflows/package.yml) 在 Ubuntu 26.04 容器中自动拉取 Mesa 26.3.0 / `libdrm` / Noto CJK 字体、完成完整构建与单测校验并上传或发布 Release 压缩包。stage 同时在 `openrr-amd/` 下包含 `OpenRR_LICENSE.txt`、`OpenRR_NOTICE.txt` 和 `OpenRR_THIRD_PARTY.md`，不包含 OptiScaler 或外部权重 DLL。
 
 ---
 

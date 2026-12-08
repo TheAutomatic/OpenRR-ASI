@@ -171,9 +171,9 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
     gfx11_spvs = sorted(gfx11_dir.glob("*.spv"))
     if len(spvs) < 94:
         raise RuntimeError(f"Expected >= 94 shaders in {shaders_dir}, found {len(spvs)}")
-    non_hfa_spv_names = {p.name for p in spvs if "_hfa_" not in p.name}
+    non_hfa_spv_names = {p.name for p in spvs if "_hfa_" not in p.name and "_slim_" not in p.name}
     if non_hfa_spv_names != {p.name for p in gfx11_spvs}:
-        raise RuntimeError("Shader filename set mismatch between shaders/ (non-HFA) and shaders-gfx11/")
+        raise RuntimeError("Shader filename set mismatch between shaders/ (non-HFA/non-Slim) and shaders-gfx11/")
     for p in spvs:
         expected.add(p.relative_to(stage).as_posix())
     for p in gfx11_spvs:

@@ -485,10 +485,34 @@ struct Config
 struct Args
 {
     fs::path asi, dataDir, dlssd, refDir, outDir, casesJson, dumpFramesDir, compareFramesDir;
-    std::string suite = "v1", config = "fast-aco";
+    std::string suite = "v1", config = "fast-aco", preset = "full";
     std::vector<std::string> onlyPasses, onlyCases;
     bool noGpu = false;
 };
+
+static uint32_t ParsePresetArg(const std::string& p)
+{
+    if (p == "full" || p == "0") return ONR_RR_PRESET_FULL;
+    if (p == "quality" || p == "1") return ONR_RR_PRESET_QUALITY;
+    if (p == "balanced" || p == "2") return ONR_RR_PRESET_BALANCED;
+    if (p == "performance" || p == "3") return ONR_RR_PRESET_PERFORMANCE;
+    if (p == "ultra_performance" || p == "ultra" || p == "4") return ONR_RR_PRESET_ULTRA_PERFORMANCE;
+    Fail("unknown --preset " + p + " (expected full, quality, balanced, performance, or ultra_performance)");
+    return ONR_RR_PRESET_FULL;
+}
+
+static const char* PresetNameStr(uint32_t p)
+{
+    switch (p)
+    {
+    case ONR_RR_PRESET_FULL: return "full";
+    case ONR_RR_PRESET_QUALITY: return "quality";
+    case ONR_RR_PRESET_BALANCED: return "balanced";
+    case ONR_RR_PRESET_PERFORMANCE: return "performance";
+    case ONR_RR_PRESET_ULTRA_PERFORMANCE: return "ultra_performance";
+    default: return "unknown";
+    }
+}
 
 struct HashGateRow
 {
@@ -612,6 +636,97 @@ static DeepConfigInfo ResolveConfiguredDeep(const Config& cfg, const std::string
     return r;
 }
 
+static bool GetEnvUtf8(const wchar_t* name, std::string& out)
+{
+    const wchar_t* w = _wgetenv(name);
+    if (!w) { out.clear(); return false; }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) { out.clear(); return true; }
+    out.assign(size_t(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), n, nullptr, nullptr);
+    return true;
+}
+
+static std::string JsonEnvWideOrNull(const wchar_t* name)
+{
+    std::string s;
+    return GetEnvUtf8(name, s) ? JsonStrOrNull(s.c_str()) : std::string("null");
+}
+
+struct LoadedWeightsMeta
+{
+    bool slimLoaded = false;
+    std::string slimProfileTag;
+    std::string slimPayloadSha256;
+    std::string slimFileSha256;
+    int slimBaseShaOk = -1;
+    bool diffLoaded = false;
+    std::string diffPath;
+    std::string diffSha256;
+    std::string diffProfileTag;
+};
+
+static LoadedWeightsMeta ParseLogLoadedWeightsMeta(const fs::path& logPath)
+{
+    LoadedWeightsMeta out {};
+    if (logPath.empty()) return out;
+    std::ifstream f(logPath);
+    if (!f) return out;
+    auto extractTok = [](const std::string& s, const char* key) -> std::string {
+        const size_t klen = std::strlen(key);
+        const size_t p = s.find(key);
+        if (p == std::string::npos) return {};
+        const size_t v0 = p + klen;
+        const size_t v1 = s.find(' ', v0);
+        return (v1 == std::string::npos) ? s.substr(v0) : s.substr(v0, v1 - v0);
+    };
+    std::string line;
+    while (std::getline(f, line))
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find("[openrr slim] loaded ONRSLIM1 ") != std::string::npos)
+        {
+            out.slimLoaded = true;
+            const size_t pProf = line.find("profile=");
+            const size_t pHid = (pProf != std::string::npos) ? line.find(" hid=", pProf) : std::string::npos;
+            if (pProf != std::string::npos && pHid != std::string::npos && pHid > pProf + 8)
+                out.slimProfileTag = line.substr(pProf + 8, pHid - (pProf + 8));
+            else
+                out.slimProfileTag = extractTok(line, "profile=");
+            out.slimPayloadSha256 = extractTok(line, "payload_sha256=");
+            out.slimFileSha256 = extractTok(line, "file_sha256=");
+            const std::string bok = extractTok(line, "base_sha_ok=");
+            if (bok == "0") out.slimBaseShaOk = 0;
+            else if (bok == "1") out.slimBaseShaOk = 1;
+        }
+        static constexpr const char* kDiffPfx = "[openrr diff] override loaded path=";
+        const size_t pDiff = line.find(kDiffPfx);
+        if (pDiff != std::string::npos)
+        {
+            const size_t v0 = pDiff + std::strlen(kDiffPfx);
+            const size_t pSha = line.rfind(" sha256=");
+            if (pSha != std::string::npos && pSha >= v0)
+            {
+                out.diffLoaded = true;
+                out.diffPath = line.substr(v0, pSha - v0);
+                const size_t s0 = pSha + 8;
+                const size_t pProf = line.rfind(" profile=");
+                if (pProf != std::string::npos && pProf >= s0)
+                {
+                    out.diffSha256 = line.substr(s0, pProf - s0);
+                    out.diffProfileTag = line.substr(pProf + 9);
+                }
+                else
+                {
+                    out.diffSha256 = line.substr(s0);
+                    out.diffProfileTag.clear();
+                }
+            }
+        }
+    }
+    return out;
+}
+
 static int ParseLogEffectiveFlow(const fs::path& logPath)
 {
     if (logPath.empty()) return -1;
@@ -664,6 +779,9 @@ int RunMain(const Args& args)
     else if (args.config == "fast-llpc" || args.config == "exp-llpc")
         Fail("LLPC compiler override removed in Stage 10 release builds: " + args.config);
     else Fail("unknown --config " + args.config);
+    const uint32_t requestedPreset = ParsePresetArg(args.preset);
+    if (requestedPreset != ONR_RR_PRESET_FULL && cfg.fastMode != 1)
+        Fail("--preset " + args.preset + " requires --config fast-aco");
 
     if (!args.dumpFramesDir.empty() && !args.compareFramesDir.empty())
     {
@@ -697,6 +815,7 @@ int RunMain(const Args& args)
     PFN_OnrRrGetApi getApi = nullptr;
     decltype(&OnrRrSetFastMode) setFastMode = nullptr;
     decltype(&OnrRrGetFastMode) getFastMode = nullptr;
+    decltype(&OnrRrGetActivePreset) getActivePreset = nullptr;
     if (!args.noGpu)
     {
         mod = LoadLibraryExW(fs::absolute(args.asi).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -706,9 +825,13 @@ int RunMain(const Args& args)
         Require(getApi, "missing OnrRrGetApi");
         setFastMode = reinterpret_cast<decltype(&OnrRrSetFastMode)>(GetProcAddress(mod, "OnrRrSetFastMode"));
         getFastMode = reinterpret_cast<decltype(&OnrRrGetFastMode)>(GetProcAddress(mod, "OnrRrGetFastMode"));
+        getActivePreset = reinterpret_cast<decltype(&OnrRrGetActivePreset)>(reinterpret_cast<void*>(GetProcAddress(mod, "OnrRrGetActivePreset")));
         g_notifyListReset = reinterpret_cast<void(*)(void*, void*)>(GetProcAddress(mod, "OnrRrNotifyD3d12ListReset"));
         g_notifyAllocReset = reinterpret_cast<void(*)(void*)>(GetProcAddress(mod, "OnrRrNotifyD3d12AllocatorReset"));
     }
+    uint32_t obsActivePreset = requestedPreset, obsPatchApplied = 0, obsHeadfaActive = 0;
+    std::string obsPresetNote;
+    bool haveObsPreset = false;
 
     size_t written = 0;
     size_t totalRefFrames = 0, totalMissingRefFrames = 0, totalNonFinite = 0;
@@ -799,6 +922,7 @@ int RunMain(const Args& args)
             ci.cache_dir = cacheW.c_str();
             ci.log_path = logW.c_str();
             ci.backend = ONR_RR_BACKEND_CHOICE_D3D12;
+            ci.preset = requestedPreset;
             void* ctx = nullptr;
             Require(api.v3.v2.v1.Create(&ci, &ctx) == ONR_RR_OK && ctx, "Create failed for " + c.id);
             if (setFastMode) Require(setFastMode(ctx, cfg.fastMode) == ONR_RR_OK, "SetFastMode failed");
@@ -924,6 +1048,15 @@ int RunMain(const Args& args)
                 else Sleep(10);
             }
             Require(ready, "runtime did not reach READY (+fast built) for " + c.id);
+            if (getActivePreset && !haveObsPreset)
+            {
+                char noteBuf[256] = {};
+                if (getActivePreset(ctx, &obsActivePreset, &obsPatchApplied, &obsHeadfaActive, noteBuf, sizeof(noteBuf)) == ONR_RR_OK)
+                {
+                    obsPresetNote = noteBuf;
+                    haveObsPreset = true;
+                }
+            }
 
             // Phase alignment: Engine::frame_ drives the 8-slice blue-noise dither
             // LUT (frame_ % 8, enc0_embed) and the Swin window shift parity
@@ -1141,18 +1274,35 @@ int RunMain(const Args& args)
     const std::string binDeep = asiAbs.empty() ? std::string() : ExtractBinaryLtDeepDefault(ReadFileBytes(asiAbs));
     const DeepConfigInfo deepInfo = ResolveConfiguredDeep(cfg, binDeep);
     const int effectiveFlow = ParseLogEffectiveFlow(firstGpuLogPath);
+    const LoadedWeightsMeta loadedMeta = ParseLogLoadedWeightsMeta(firstGpuLogPath);
     const bool gpuExecuted = !args.noGpu && !firstGpuLogPath.empty();
 
     std::ostringstream summary;
     summary << "{\n  \"suite\": \"" << rr_ref::FixtureVersionForSuite(suite) << "\",\n  \"config\": \"" << cfg.name << "\",\n"
+            << "  \"preset_requested\": \"" << PresetNameStr(requestedPreset) << "\",\n"
             << "  \"env\": {\n"
             << "    \"ONR_RR_FLOW\": " << JsonStrOrNull(std::getenv("ONR_RR_FLOW")) << ",\n"
             << "    \"ONR_RR_DEEP\": " << JsonStrOrNull(std::getenv("ONR_RR_DEEP")) << ",\n"
             << "    \"ONR_RR_DEEP_SERIAL\": " << JsonStrOrNull(std::getenv("ONR_RR_DEEP_SERIAL")) << ",\n"
             << "    \"ONR_RR_DEEP_PART\": " << JsonStrOrNull(std::getenv("ONR_RR_DEEP_PART")) << ",\n"
-            << "    \"ONR_RR_NO_SAMPLER\": " << JsonStrOrNull(std::getenv("ONR_RR_NO_SAMPLER")) << "\n  },\n"
+            << "    \"ONR_RR_NO_SAMPLER\": " << JsonStrOrNull(std::getenv("ONR_RR_NO_SAMPLER")) << ",\n"
+            << "    \"ONR_RR_L1_SLIM_WEIGHTS\": " << JsonEnvWideOrNull(L"ONR_RR_L1_SLIM_WEIGHTS") << ",\n"
+            << "    \"ONR_RR_DIFF_PATH\": " << JsonEnvWideOrNull(L"ONR_RR_DIFF_PATH") << "\n  },\n"
             << "  \"runtime\": {\n"
             << "    \"gpu_executed\": " << (gpuExecuted ? "true" : "false") << ",\n"
+            << "    \"active_preset\": " << (haveObsPreset ? JsonStrOrNull(PresetNameStr(obsActivePreset)) : std::string("null")) << ",\n"
+            << "    \"patch_applied\": " << (haveObsPreset ? std::to_string(obsPatchApplied) : std::string("null")) << ",\n"
+            << "    \"headfa_active\": " << (haveObsPreset ? std::to_string(obsHeadfaActive) : std::string("null")) << ",\n"
+            << "    \"preset_note\": " << (haveObsPreset ? JsonStrOrNull(obsPresetNote.empty() ? nullptr : obsPresetNote.c_str()) : std::string("null")) << ",\n"
+            << "    \"slim_loaded\": " << (loadedMeta.slimLoaded ? "true" : "false") << ",\n"
+            << "    \"slim_profile_tag\": " << JsonStrOrNull(loadedMeta.slimProfileTag.empty() ? nullptr : loadedMeta.slimProfileTag.c_str()) << ",\n"
+            << "    \"slim_file_sha256\": " << JsonStrOrNull(loadedMeta.slimFileSha256.empty() ? nullptr : loadedMeta.slimFileSha256.c_str()) << ",\n"
+            << "    \"slim_payload_sha256\": " << JsonStrOrNull(loadedMeta.slimPayloadSha256.empty() ? nullptr : loadedMeta.slimPayloadSha256.c_str()) << ",\n"
+            << "    \"slim_base_sha_ok\": " << (loadedMeta.slimBaseShaOk >= 0 ? std::to_string(loadedMeta.slimBaseShaOk) : std::string("null")) << ",\n"
+            << "    \"diff_override_loaded\": " << (loadedMeta.diffLoaded ? "true" : "false") << ",\n"
+            << "    \"diff_override_path\": " << JsonStrOrNull(loadedMeta.diffPath.empty() ? nullptr : loadedMeta.diffPath.c_str()) << ",\n"
+            << "    \"diff_override_sha256\": " << JsonStrOrNull(loadedMeta.diffSha256.empty() ? nullptr : loadedMeta.diffSha256.c_str()) << ",\n"
+            << "    \"diff_override_profile_tag\": " << JsonStrOrNull(loadedMeta.diffProfileTag.empty() ? nullptr : loadedMeta.diffProfileTag.c_str()) << ",\n"
             << "    \"asi_path\": " << JsonStrOrNull(asiPathStr.empty() ? nullptr : asiPathStr.c_str()) << ",\n"
             << "    \"asi_sha256\": " << JsonStrOrNull(asiSha.empty() ? nullptr : asiSha.c_str()) << ",\n"
             << "    \"data_dir\": " << JsonStrOrNull(dataDirStr.empty() ? nullptr : dataDirStr.c_str()) << ",\n"
@@ -1199,6 +1349,7 @@ int main(int argc, char** argv)
         else if (a == "--compare-frames") args.compareFramesDir = next("--compare-frames");
         else if (a == "--suite") args.suite = next("--suite");
         else if (a == "--config") args.config = next("--config");
+        else if (a == "--preset") args.preset = next("--preset");
         else if (a == "--cases") args.casesJson = next("--cases");
         else if (a == "--pass")
         {

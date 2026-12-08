@@ -110,6 +110,25 @@ static_assert(sizeof(DecDfnPC) <= 256 && sizeof(EncStagePC) <= 256, "push consta
 struct EncQvFp8PC { uint64_t x, qv, in_a, in_b; I2 size, shift; int32_t nwx; };
 static_assert(sizeof(PostDltPC) <= 256, "push constants are limited to 256 bytes");
 
+// ArmE-1P (C=64, HID=96, LF-off, single-pass 4-wave) L1 Slim push constants (scalar layout, <= 256 B)
+struct SlimEnc1pPC {
+    uint64_t enc0, x_half_proc, dfn_in, dfn_out, dfn_pool, y_pooled;
+    uint64_t w_mrg_in, b_mrg_in, w_qkv, b_qkv, rpb, w_proj, b_proj;
+    uint64_t w_fc1, b_fc1, w_fc2, b_fc2, w_dfn, b_dfn, w_mrg_out, b_mrg_out;
+    I2 in_size, size, out_size;
+    int32_t shift, nwx, nwy;
+    uint32_t hid, s_dfn, pad0;
+};
+struct SlimDec1pPC {
+    uint64_t dec2, slot_top, lf_ctx, below_dfn, skip_dfn, dfn_out;
+    uint64_t w_up, b_up, w_qkv, b_qkv, rpb, w_proj, b_proj;
+    uint64_t w_fc1, b_fc1, w_fc2, b_fc2, w_dfn, b_dfn;
+    I2 lo_size, hi_size;
+    uint32_t hid, s_skip, s_dfn, pad0;
+};
+static_assert(sizeof(SlimEnc1pPC) == 216 && sizeof(SlimDec1pPC) == 184);
+static_assert(sizeof(SlimEnc1pPC) <= 256 && sizeof(SlimDec1pPC) <= 256);
+
 inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 inline size_t post_fix_bytes(I2 size) { return 16 + size_t((size.x + 1) / 2) * ((size.y + 1) / 2) * 8; }
 

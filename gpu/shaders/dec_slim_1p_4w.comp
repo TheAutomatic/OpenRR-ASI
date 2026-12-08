@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+// Wave H-2.3 ArmE-1P Single-Pass In-Place DecL1 (v3 tuned 4-Window/WG 2x2 super-tile, 2-Win/Wave, FIXED shift_dec = 0):
+// Balanced 2-wave PixelShuffle(96->256->64 E4M3 via 4 KB LDS, 4-acc k-outer WMMA ILP!) ->
+// Fuse with slot_top x_half_proc (+ optional LF) -> Explicit WG_SYNC_BUF() ->
+// 2-Win/Wave 4x4 ReLU^2 Attn (strictly isolated per window, shift=0) ->
+// 2-Win/Wave Pointwise 1x1 Gated-MLP (NO DW3x3, 4-acc interleaved u/v & 8-acc fc2, j+=16 compact loop) ->
+// In-place overwrite slot_top + 64->4 Dec DFN (s_dfn=0x4026).
+// 1 WG = 2 Wave32s (64 threads) = 8x8 half-res super-tile (4 windows, 16 quarter-res dec2 tokens), 4 KB LDS.
+// Walks forwards to leave hot bottom of y_hi (slot_top) in MALL for dec_up_32_64_64_f_hfa_lt (which walks backwards).
+// IN-PLACE PHYSICAL SAFETY:
+//   Each WG owns disjoint 8x8 half-res super-tile p in [8*sx, 8*sx+7] x [8*sy, 8*sy+7].
+//   Each lane (sg, hh, col) reads & later overwrites ONLY its exact 4 x 16B vectors in slot_top (pa & pb, planes 0 & 1):
+//     Plane 0 (ch 0..31):  byte [((p.y * W1 + p.x) * 2 + hh) * 16, +16) for p in {pa, pb}
+//     Plane 1 (ch 32..63): byte [((W1*H1 + p.y * W1 + p.x) * 2 + hh) * 16, +16) for p in {pa, pb}
+//   Explicit WG_SYNC_BUF() executes strictly AFTER all lanes/waves finish loading slot_top and BEFORE any slot_top write.
+// Compiled separately as dec_slim_1p_4w_nolf_lt (DEC_LF=0, 0 LF ops) and dec_slim_1p_4w_lf_lt (DEC_LF=1).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "onr_common.glsl"
+#include "onr_slim.glsl"
+
+#ifndef DEC_LF
+#define DEC_LF 0
+#endif
+
+layout(local_size_x = 64) in;
+
+shared uvec4 s_up[256];
+
+layout(push_constant, scalar) uniform P {
+    uint64_t dec2;       // dec2.tensor (1/4, C=96, planar-32 E4M3)
+    uint64_t slot_top;   // IN-PLACE: reads x_half_proc, overwrites y_hi (1/2, C=64, planar-32 E4M3)
+    uint64_t lf_ctx;     // lf_ctx (1/4, C=64, planar-16 FP16) - unused when DEC_LF==0
+    uint64_t below_dfn;  // dec2.dfn (1/4, f16vec4)
+    uint64_t skip_dfn;   // enc1.dfn (1/2, f16vec4)
+    uint64_t dfn_out;    // dec1_l_[1].dfn (1/2, f16vec4)
+    uint64_t w_up;       // [4][64][96] row-major OCP E4M3
+    uint64_t b_up;       // [4][64] FP16
+    uint64_t w_qkv;      // [3][64][64] row-major OCP E4M3
+    uint64_t b_qkv;      // [192] FP16
+    uint64_t rpb;        // [2][16][16] FP16
+    uint64_t w_proj;     // [64][64] row-major OCP E4M3
+    uint64_t b_proj;     // [64] FP16
+    uint64_t w_fc1;      // [2*HID][64] row-major OCP E4M3 (W_u | W_v)
+    uint64_t b_fc1;      // [2*HID] FP16 (b_u | b_v)
+    uint64_t w_fc2;      // [64][HID] row-major OCP E4M3
+    uint64_t b_fc2;      // [64] FP16
+    uint64_t w_dfn;      // [16][64] row-major OCP E4M3 (rows 4..15 zero)
+    uint64_t b_dfn;      // [16] FP16
+    ivec2 lo_size;       // quarter-res (W2, H2)
+    ivec2 hi_size;       // half-res (W1, H1)
+    uint hid;            // 96 or 128
+    uint s_skip;         // fp16 bits of s_skip (0xB77E = -0.46826171875)
+    uint s_dfn;          // fp16 bits of s_dfn_dec1 (0x4026)
+    uint pad0;
+} pc;
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint ln = gl_SubgroupInvocationID;
+    uint hh = ln >> 4;
+    uint col = ln & 15u;
+
+    int nsx = pc.hi_size.x >> 3;
+    int sid = int(gl_WorkGroupID.x);
+    ivec2 stile = ivec2(sid % nsx, sid / nsx);
+    ivec2 q0 = stile * 4;
+
+    // Phase 1: Each wave loads dec2 ONCE (16/16 M=16 WMMA) and computes 2 PixelShuffle subpixels with 4-acc k-outer ILP
+    {
+        ivec2 q = q0 + ivec2(int(col & 3u), int(col >> 2));
+        U32x4RO dv = U32x4RO(pc.dec2);
+        uvec4 w0 = dv.v[slim_plane_u4(q, 0u, hh, pc.lo_size)];
+        uvec4 w1 = dv.v[slim_plane_u4(q, 1u, hh, pc.lo_size)];
+        uvec4 w2 = dv.v[slim_plane_u4(q, 2u, hh, pc.lo_size)];
+        QB8 a0, a1, a2, a3, a4, a5;
+        SLIM_UNPACK_PLANE(a0, a1, w0)
+        SLIM_UNPACK_PLANE(a2, a3, w1)
+        SLIM_UNPACK_PLANE(a4, a5, w2)
+
+        [[dont_unroll]] for (uint si = 0u; si < 2u; ++si) {
+            uint sub = sg * 2u + si;
+            uint sb = sub * 64u;
+            QC8 u0 = slim_bias_col(pc.b_up, sb + 0u),  u1 = slim_bias_col(pc.b_up, sb + 16u);
+            QC8 u2 = slim_bias_col(pc.b_up, sb + 32u), u3 = slim_bias_col(pc.b_up, sb + 48u);
+            #define UP4W_KSTEP(ak_, koff_) { \
+                QA8 m0_, m1_, m2_, m3_; \
+                coopMatLoad(m0_, E4View(pc.w_up).v, (sb + 0u)  * 96u + (koff_), 96u, ROW); \
+                coopMatLoad(m1_, E4View(pc.w_up).v, (sb + 16u) * 96u + (koff_), 96u, ROW); \
+                coopMatLoad(m2_, E4View(pc.w_up).v, (sb + 32u) * 96u + (koff_), 96u, ROW); \
+                coopMatLoad(m3_, E4View(pc.w_up).v, (sb + 48u) * 96u + (koff_), 96u, ROW); \
+                MMA(u0, m0_, ak_) MMA(u1, m1_, ak_) MMA(u2, m2_, ak_) MMA(u3, m3_, ak_) }
+            UP4W_KSTEP(a0, 0u)  UP4W_KSTEP(a1, 16u)
+            UP4W_KSTEP(a2, 32u) UP4W_KSTEP(a3, 48u)
+            UP4W_KSTEP(a4, 64u) UP4W_KSTEP(a5, 80u)
+
+            uvec4 p0, p1;
+            SLIM_PACK_PLANE_F32(p0, u0, u1)
+            SLIM_PACK_PLANE_F32(p1, u2, u3)
+            uint base_u4 = (sub * 16u + col) * 4u;
+            s_up[base_u4 + hh]      = p0;
+            s_up[base_u4 + 2u + hh] = p1;
+        }
+    }
+    WG_SYNC();
+
+    // Phase 2: Wave sg owns 2 disjoint 4x4 windows: pa (x=0..3) and pb (x=4..7), y = sg*4..sg*4+3 (fixed shift_dec=0)
+    ivec2 pa = stile * 8 + ivec2(int(col & 3u),     int(sg) * 4 + int(col >> 2));
+    ivec2 pb = stile * 8 + ivec2(int(col & 3u) + 4, int(sg) * 4 + int(col >> 2));
+    U32x4View sv = U32x4View(pc.slot_top);
+
+    QB8 hqa0, hqa1, hqa2, hqa3;
+    QB8 hqb0, hqb1, hqb2, hqb3;
+    {
+        float s_skip_f = float(uint16BitsToFloat16(uint16_t(pc.s_skip)));
+#if DEC_LF
+        uint pstep = uint(pc.lo_size.x * pc.lo_size.y) * 2u;
+        #define FUSE_1P_WIN(pt_, h0_, h1_, h2_, h3_) { \
+            ivec2 qr_ = ((pt_) >> 1) - q0; \
+            uint q_idx_ = uint(qr_.y * 4 + qr_.x); \
+            uint sub_ = uint((((pt_).y & 1) << 1) | ((pt_).x & 1)); \
+            uint lds_u4_ = (sub_ * 16u + q_idx_) * 4u; \
+            uvec4 uw0_ = s_up[lds_u4_ + hh]; \
+            uvec4 uw1_ = s_up[lds_u4_ + 2u + hh]; \
+            uvec4 sw0_ = sv.v[slim_plane_u4((pt_), 0u, hh, pc.hi_size)]; \
+            uvec4 sw1_ = sv.v[slim_plane_u4((pt_), 1u, hh, pc.hi_size)]; \
+            ivec2 a_ = max(((pt_) - 1) >> 1, ivec2(0)); \
+            ivec2 b_ = min(a_ + 1, pc.lo_size - 1); \
+            uint r0_ = uint(a_.y * pc.lo_size.x), r1_ = uint(b_.y * pc.lo_size.x); \
+            uint o00_ = (r0_ + uint(a_.x)) * 2u + hh, o01_ = (r0_ + uint(b_.x)) * 2u + hh; \
+            uint o10_ = (r1_ + uint(a_.x)) * 2u + hh, o11_ = (r1_ + uint(b_.x)) * 2u + hh; \
+            f16vec2 f_ = f16vec2((pt_).x == 0 ? 0.0hf : (((pt_).x & 1) != 0 ? 0.25hf : 0.75hf), \
+                                 (pt_).y == 0 ? 0.0hf : (((pt_).y & 1) != 0 ? 0.25hf : 0.75hf)); \
+            f16vec2 g_ = f16vec2(1.0hf) - f_; \
+            { \
+                QB8 up0_, up1_, sk0_, sk1_; \
+                SLIM_UNPACK_PLANE(up0_, up1_, uw0_) \
+                SLIM_UNPACK_PLANE(sk0_, sk1_, sw0_) \
+                SLIM_DEC_FUSE_TILE_LF_RO_PRE(up0_, sk0_, s_skip_f, pc.lf_ctx, o00_, o01_, o10_, o11_, pstep, f_, g_, 0u, h0_) \
+                SLIM_DEC_FUSE_TILE_LF_RO_PRE(up1_, sk1_, s_skip_f, pc.lf_ctx, o00_, o01_, o10_, o11_, pstep, f_, g_, 1u, h1_) \
+            } \
+            { \
+                QB8 up2_, up3_, sk2_, sk3_; \
+                SLIM_UNPACK_PLANE(up2_, up3_, uw1_) \
+                SLIM_UNPACK_PLANE(sk2_, sk3_, sw1_) \
+                SLIM_DEC_FUSE_TILE_LF_RO_PRE(up2_, sk2_, s_skip_f, pc.lf_ctx, o00_, o01_, o10_, o11_, pstep, f_, g_, 2u, h2_) \
+                SLIM_DEC_FUSE_TILE_LF_RO_PRE(up3_, sk3_, s_skip_f, pc.lf_ctx, o00_, o01_, o10_, o11_, pstep, f_, g_, 3u, h3_) \
+            } }
+#else
+        #define FUSE_1P_WIN(pt_, h0_, h1_, h2_, h3_) { \
+            ivec2 qr_ = ((pt_) >> 1) - q0; \
+            uint q_idx_ = uint(qr_.y * 4 + qr_.x); \
+            uint sub_ = uint((((pt_).y & 1) << 1) | ((pt_).x & 1)); \
+            uint lds_u4_ = (sub_ * 16u + q_idx_) * 4u; \
+            uvec4 uw0_ = s_up[lds_u4_ + hh]; \
+            uvec4 uw1_ = s_up[lds_u4_ + 2u + hh]; \
+            uvec4 sw0_ = sv.v[slim_plane_u4((pt_), 0u, hh, pc.hi_size)]; \
+            uvec4 sw1_ = sv.v[slim_plane_u4((pt_), 1u, hh, pc.hi_size)]; \
+            { \
+                QB8 up0_, up1_, sk0_, sk1_; \
+                SLIM_UNPACK_PLANE(up0_, up1_, uw0_) \
+                SLIM_UNPACK_PLANE(sk0_, sk1_, sw0_) \
+                SLIM_DEC_FUSE_TILE_NOLF(up0_, sk0_, s_skip_f, h0_) \
+                SLIM_DEC_FUSE_TILE_NOLF(up1_, sk1_, s_skip_f, h1_) \
+            } \
+            { \
+                QB8 up2_, up3_, sk2_, sk3_; \
+                SLIM_UNPACK_PLANE(up2_, up3_, uw1_) \
+                SLIM_UNPACK_PLANE(sk2_, sk3_, sw1_) \
+                SLIM_DEC_FUSE_TILE_NOLF(up2_, sk2_, s_skip_f, h2_) \
+                SLIM_DEC_FUSE_TILE_NOLF(up3_, sk3_, s_skip_f, h3_) \
+            } }
+#endif
+        FUSE_1P_WIN(pa, hqa0, hqa1, hqa2, hqa3)
+        FUSE_1P_WIN(pb, hqb0, hqb1, hqb2, hqb3)
+    }
+    // Explicit WG barrier: ALL lanes/waves finish loading x_half_proc from slot_top before ANY lane writes y_hi back.
+    WG_SYNC_BUF();
+
+    // Phase 3: 2-Window-Per-Wave 4x4 ReLU^2 Attention (strictly isolated per window, shift=0) -> x_mid in VGPRs
+    QB8 xma0, xma1, xma2, xma3;
+    QB8 xmb0, xmb1, xmb2, xmb3;
+    SLIM_ATTN_4X4_2T(hqa0, hqa1, hqa2, hqa3, hqb0, hqb1, hqb2, hqb3,
+                     pc.w_qkv, pc.b_qkv, pc.rpb, pc.w_proj, pc.b_proj,
+                     xma0, xma1, xma2, xma3, xmb0, xmb1, xmb2, xmb3)
+
+    // Phase 4: 2-Window-Per-Wave Pure Pointwise 1x1 Gated-MLP (NO DW3x3, 4-acc interleaved u/v) -> y_hi
+    QB8 ha0, ha1, ha2, ha3;
+    QB8 hb0, hb1, hb2, hb3;
+    SLIM_1P_MLP_2T(xma0, xma1, xma2, xma3, xmb0, xmb1, xmb2, xmb3,
+                   pc.w_fc1, pc.b_fc1, pc.w_fc2, pc.b_fc2, pc.hid,
+                   ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3)
+
+    // Phase 5: In-place overwrite slot_top (exact same plane 0 & plane 1 offsets) + 64->4 Dec DFN
+    {
+        uvec4 oa0, oa1, ob0, ob1;
+        SLIM_PACK_PLANE_B8(oa0, ha0, ha1)
+        SLIM_PACK_PLANE_B8(oa1, ha2, ha3)
+        SLIM_PACK_PLANE_B8(ob0, hb0, hb1)
+        SLIM_PACK_PLANE_B8(ob1, hb2, hb3)
+        sv.v[slim_plane_u4(pa, 0u, hh, pc.hi_size)] = oa0;
+        sv.v[slim_plane_u4(pa, 1u, hh, pc.hi_size)] = oa1;
+        sv.v[slim_plane_u4(pb, 0u, hh, pc.hi_size)] = ob0;
+        sv.v[slim_plane_u4(pb, 1u, hh, pc.hi_size)] = ob1;
+    }
+    {
+        QC8 da = slim_bias_col(pc.b_dfn, 0u);
+        QC8 db = da;
+        QA8 dw0, dw1;
+        coopMatLoad(dw0, E4View(pc.w_dfn).v, 0u,  64u, ROW);
+        coopMatLoad(dw1, E4View(pc.w_dfn).v, 16u, 64u, ROW);
+        MMA(da, dw0, ha0) MMA(db, dw0, hb0) MMA(da, dw1, ha1) MMA(db, dw1, hb1)
+        coopMatLoad(dw0, E4View(pc.w_dfn).v, 32u, 64u, ROW);
+        coopMatLoad(dw1, E4View(pc.w_dfn).v, 48u, 64u, ROW);
+        MMA(da, dw0, ha2) MMA(db, dw0, hb2) MMA(da, dw1, ha3) MMA(db, dw1, hb3)
+        if (hh == 0u) {
+            float16_t sd = uint16BitsToFloat16(uint16_t(pc.s_dfn));
+            #define DEC1P_DFN_STORE_TILE(dacc_, pt_) { \
+                uint pi_ = uint((pt_).y * pc.hi_size.x + (pt_).x); \
+                float16_t g3_ = slim_sigmoid16_f32((dacc_)[3]); \
+                precise float16_t omg_ = 1.0hf - g3_; \
+                f16vec3 u_ = slim_upsample_below_dfn(pc.below_dfn, (pt_), pc.lo_size); \
+                f16vec4 sk_ = F16x4Buf(pc.skip_dfn).v[pi_], o_; \
+                for (int c_ = 0; c_ < 3; ++c_) { \
+                    float16_t g_ = slim_sigmoid16_f32((dacc_)[c_]); \
+                    precise float16_t gs_ = g_ * sd; \
+                    precise float16_t ug_ = u_[c_] * gs_; \
+                    precise float16_t tt_ = ug_ * g3_; \
+                    precise float16_t oc_ = fma(sk_[c_], omg_, tt_); \
+                    o_[c_] = min(oc_, 65504.0hf); \
+                } \
+                precise float16_t ow_ = sk_.w * omg_; \
+                o_.w = min(ow_, 65504.0hf); \
+                F16x4Buf(pc.dfn_out).v[pi_] = o_; }
+            DEC1P_DFN_STORE_TILE(da, pa)
+            DEC1P_DFN_STORE_TILE(db, pb)
+        }
+    }
+}

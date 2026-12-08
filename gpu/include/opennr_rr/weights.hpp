@@ -41,7 +41,104 @@ struct Weights {
     std::string onrw_path;
     std::string onrw_sha256_hex;
     std::string diff_profile_tag;
+    std::string diff_file_sha256_hex;
+    uint8_t base_payload_sha256[32] = {};
+    bool has_base_payload_sha256 = false;
 };
+
+constexpr uint32_t kSlimFlagLfOn                  = 1u << 0;
+constexpr uint32_t kSlimFlagOnePass               = 1u << 1;
+constexpr uint32_t kSlimFlagHasEmbeddedDiff       = 1u << 2;
+constexpr uint32_t kSlimFlagRequiresCompanionDiff = 1u << 3;
+constexpr uint32_t kSlimKnownFlags                = 0x0Fu;
+
+constexpr uint16_t kSlimDtypeE4M3FN = 1u;
+constexpr uint16_t kSlimDtypeFP16   = 2u;
+
+#pragma pack(push, 1)
+struct OnrSlimHeader {
+    char     magic[8];
+    uint32_t format_ver;
+    uint32_t flags;
+    uint16_t c_dim;
+    uint16_t num_heads;
+    uint16_t mlp_hid;
+    uint16_t tensor_count;
+    uint8_t  shift_enc_even;
+    uint8_t  shift_enc_odd;
+    uint8_t  shift_dec_even;
+    uint8_t  shift_dec_odd;
+    uint16_t ls_f16;
+    uint16_t s_dfn_enc1_f16;
+    uint16_t s_dfn_dec1_f16;
+    uint16_t s_skip_dec1_f16;
+    uint32_t dir_offset;
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+    uint64_t diff_offset;
+    uint64_t diff_bytes;
+    uint8_t  payload_sha256[32];
+    uint8_t  companion_diff_sha256[32];
+    char     profile_tag[32];
+    uint8_t  base_payload_sha256[32];
+    uint8_t  reserved[56];
+};
+
+struct OnrSlimDirEntry {
+    char     name[24];
+    uint16_t dtype;
+    uint16_t rank;
+    uint32_t dims[3];
+    uint64_t offset_rel;
+    uint64_t byte_size;
+    uint64_t reserved;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(OnrSlimHeader) == 256, "OnrSlimHeader must be 256 bytes");
+static_assert(sizeof(OnrSlimDirEntry) == 64, "OnrSlimDirEntry must be 64 bytes");
+
+struct OnrSlimTensorSpec {
+    const char* name;
+    uint16_t dtype;
+    uint16_t rank;
+    uint32_t dims[3];
+    uint64_t offset_rel;
+    uint64_t byte_size;
+    uint32_t active_rows;   // non-zero only for zero-padded DFN tensors (enc: 3, dec: 4)
+    uint32_t row_bytes;     // bytes per logical row for DFN pad check (w_dfn: 64, b_dfn: 2)
+};
+
+struct OnrSlimWeights {
+    OnrSlimHeader header{};
+    std::vector<OnrSlimDirEntry> entries;
+    std::vector<uint8_t> payload;
+    std::string profile_tag;
+    std::string payload_sha256_hex;
+    std::string file_sha256_hex;
+    uint8_t file_sha256[32] = {};
+    bool lf_on = false;
+    bool base_sha_checked = false;
+
+    const OnrSlimDirEntry* find(const char* key) const;
+};
+
+// Returns the canonical ArmE-1P tensor directory layout for (mlp_hid in {96,128}, lf_on).
+// Sets out_payload_bytes to the exact byte length of the packed payload (excluding the 64 B GPU guard).
+std::vector<OnrSlimTensorSpec> onrslim1_canonical_layout(uint16_t mlp_hid, bool lf_on, uint64_t* out_payload_bytes = nullptr);
+
+// Fail-closed parser for ONRSLIM1 v1.1 in-memory buffer and file paths.
+// On failure, leaves `out` untouched and populates `err`.
+bool parse_onrslim1(const uint8_t* raw_data,
+                    size_t raw_size,
+                    OnrSlimWeights& out,
+                    std::string& err,
+                    const uint8_t* expected_base_payload_sha256 = nullptr);
+
+bool load_onrslim1(const std::wstring& path,
+                   OnrSlimWeights& out,
+                   std::string& err,
+                   const uint8_t* expected_base_payload_sha256 = nullptr);
 
 struct OnrwDiffProbe {
     bool valid = false;

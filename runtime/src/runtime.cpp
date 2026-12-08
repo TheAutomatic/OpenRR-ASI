@@ -452,6 +452,7 @@ struct Ctx {
     bool hfa4_ok = false;
     bool headfa_want = false;
     bool patch_applied = false;
+    bool custom_diff_applied = false;
     bool custom_weights = false;
     std::string preset_note;
     int preset_logged = -1;
@@ -675,6 +676,30 @@ static const std::vector<std::string>& declared_hfa4_lt_stems() {
     return v;
 }
 
+static constexpr const char* kSlimLxError =
+    "ONR_RR_L1_SLIM_WEIGHTS cannot be combined with experimental fast-mode 2 (_lx)";
+
+static bool slim_env_requested() noexcept {
+    try {
+        return Engine::slim_env_enabled();
+    } catch (...) {
+        return true;
+    }
+}
+
+static std::wstring get_diff_override_env_path() {
+#ifdef _WIN32
+    if (const wchar_t* w = _wgetenv(L"ONR_RR_DIFF_PATH"); w && *w) {
+        return std::wstring(w);
+    }
+#else
+    if (const char* s = std::getenv("ONR_RR_DIFF_PATH"); s && *s) {
+        return std::filesystem::path(s).wstring();
+    }
+#endif
+    return {};
+}
+
 bool hfa4_spvs_present(const std::wstring& shader_dir) {
     std::error_code ec;
     const std::filesystem::path dir(shader_dir);
@@ -691,10 +716,13 @@ void build_network(Ctx* c) {
             std::string err;
             const char* env_onrw = std::getenv("ONR_WEIGHTS_PATH");
             const bool dev_onrw_override = (env_onrw && *env_onrw);
+            const std::wstring custom_diff_path = get_diff_override_env_path();
+            const bool custom_diff_override = !custom_diff_path.empty();
             const uint32_t req_p = c->requested_preset;
             uint32_t resolved_preset = req_p;
             bool resolved_patch = false;
             bool resolved_hfa = false;
+            bool resolved_custom_diff = false;
             std::string resolved_note;
 
             auto load_stock = [&]() {
@@ -702,7 +730,29 @@ void build_network(Ctx* c) {
                 if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
             };
 
-            if (dev_onrw_override || req_p == ONR_RR_PRESET_FULL) {
+            if (custom_diff_override) {
+                if (dev_onrw_override) {
+                    throw std::runtime_error("ONR_RR_DIFF_PATH cannot be combined with ONR_WEIGHTS_PATH");
+                }
+                const bool needs_hfa4 = (req_p == ONR_RR_PRESET_BALANCED ||
+                                         req_p == ONR_RR_PRESET_PERFORMANCE ||
+                                         req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE);
+                if (needs_hfa4 && !hfa4_spvs_present(c->shader_dir)) {
+                    throw std::runtime_error("ONR_RR_DIFF_PATH requires 4-Dec HeadFA kernels, which are unavailable on this GPU");
+                }
+                std::string derr;
+                if (!build_weights_with_diff(c->dlssd_path, custom_diff_path, c->w, derr)) {
+                    throw std::runtime_error("ONR_RR_DIFF_PATH invalid ('" + utf8(custom_diff_path) + "'): " + derr);
+                }
+                resolved_patch = true;
+                resolved_hfa = needs_hfa4;
+                resolved_custom_diff = true;
+                resolved_note = c->w.diff_profile_tag.empty() ? "custom_diff" : c->w.diff_profile_tag;
+                g_log("[openrr diff] override loaded path=%s sha256=%s profile=%s",
+                      utf8(custom_diff_path).c_str(),
+                      c->w.diff_file_sha256_hex.c_str(),
+                      resolved_note.c_str());
+            } else if (dev_onrw_override || req_p == ONR_RR_PRESET_FULL) {
                 load_stock();
             } else {
                 const wchar_t* patch_file = nullptr;
@@ -765,11 +815,12 @@ void build_network(Ctx* c) {
                     }
                 }
             }
-            const bool resolved_custom_weights = (c->w.from_onrw && !resolved_patch);
+            const bool resolved_custom_weights = (c->w.from_onrw && !resolved_patch) || resolved_custom_diff || slim_env_requested();
             {
                 std::lock_guard l(c->m);
                 c->active_preset = resolved_preset;
                 c->patch_applied = resolved_patch;
+                c->custom_diff_applied = resolved_custom_diff;
                 c->custom_weights = resolved_custom_weights;
                 c->headfa_want = resolved_hfa;
                 c->preset_note = resolved_note;
@@ -842,13 +893,21 @@ void build_network(Ctx* c) {
             need_hfa_rollback = c->headfa_want && !c->hfa4_ok;
         }
         if (need_hfa_rollback) {
+            bool is_custom_diff = false;
+            {
+                std::lock_guard l(c->m);
+                is_custom_diff = c->custom_diff_applied;
+            }
+            if (is_custom_diff) {
+                throw std::runtime_error("ONR_RR_DIFF_PATH requires 4-Dec HeadFA kernels, which failed to build");
+            }
             std::string serr;
             if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
             std::string rollback_note;
             {
                 std::lock_guard l(c->m);
                 c->patch_applied = false;
-                c->custom_weights = c->w.from_onrw;
+                c->custom_weights = c->w.from_onrw || slim_env_requested();
                 c->headfa_want = false;
                 if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
                     c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
@@ -919,6 +978,10 @@ void build_lite(Ctx* c) {
         return req;
     };
     try {
+        const bool slim_on = Engine::slim_env_enabled();
+        if (slim_on && c->lx_want) {
+            throw std::runtime_error(kSlimLxError);
+        }
         const uint32_t h0 = c->use_d3d ? c->dx->cache_hits() : c->dev.aco_cache_hits(),
                        m0 = c->use_d3d ? c->dx->cache_misses() : c->dev.aco_cache_misses();
         const std::vector<std::string> lt_req = collect_lt_stems();
@@ -972,10 +1035,29 @@ void build_lite(Ctx* c) {
             std::lock_guard l(c->m);
             c->hfa4_ok = hfa4_loaded;
         }
+        if (slim_on) {
+            const auto slim_stems = Engine::slim_required_stems();
+            load_named(c, c->net_lite, d, be, "fast_slim", slim_stems, "_lt");
+            g_log("ArmE-1P L1 Slim kernels ready (%zu pipelines)", slim_stems.size());
+        }
         std::string fail_msg;
         {
             std::lock_guard l(c->m);
-            if (lx_ok) {
+            if (slim_on && c->lx_want) {
+                c->engine.set_lite(nullptr);
+                c->engine.set_lite_on(false);
+                c->engine.set_deep_on(false);
+                c->net_lite.unload(d);
+                c->net_lx.unload(d);
+                c->lite_built = false;
+                c->lite_failed = true;
+                c->lx_built = false;
+                c->lx_failed = true;
+                c->lx_error = kSlimLxError;
+                c->state = ONR_RR_STATE_FAILED;
+                fail_msg = kSlimLxError;
+                c->set_message(fail_msg);
+            } else if (lx_ok) {
                 c->lx_built = true;
                 c->lx_failed = false;
                 c->lx_error.clear();
@@ -997,7 +1079,7 @@ void build_lite(Ctx* c) {
             if (fail_msg.empty()) c->lite_built = true;
         }
         if (!fail_msg.empty()) {
-            g_log("experimental fast mode not available: %s", lx_err.c_str());
+            g_log("experimental fast mode not available: %s", fail_msg.c_str());
             return;
         }
         g_log("experimental level: %zu kernels of its own%s",
@@ -1022,7 +1104,7 @@ void build_lite(Ctx* c) {
             c->lx_built = false;
             c->lx_failed = true;
             c->lx_error = e.what();
-            if (c->aco_strict) {
+            if (c->aco_strict || slim_env_requested()) {
                 c->state = ONR_RR_STATE_FAILED;
                 c->set_message(e.what());
             }
@@ -1554,9 +1636,18 @@ void log_vram(Ctx* c);
 template <class F>
 bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
-        c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat);
+        c->engine.set_diag_log_cb([](const char* msg) { g_log("%s", msg); });
+        if (!c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat)) {
+            const std::string err = c->engine.last_init_error().empty()
+                                        ? "engine initialization failed"
+                                        : c->engine.last_init_error();
+            c->state = ONR_RR_STATE_FAILED;
+            c->set_message(err);
+            g_log("%s", err.c_str());
+            return false;
+        }
         c->engine.set_fp8_ok(c->dev.info().fp8_coopmat);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false, c->custom_weights);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false, c->custom_weights || c->engine.slim_active());
         if (getenv("ONR_RR_NO_SAMPLER")) c->engine.set_history_sampler(false);   // measurements
         c->engine_ready = true;
         c->gpu_hist.clear();
@@ -1592,7 +1683,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
         c->engine.set_lite_on(use_lite);
         c->engine.set_headfa_4dec(use_hfa4);
-        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx, c->custom_weights);
+        c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, lx, c->custom_weights || c->engine.slim_active());
         const bool env_deep_override = (getenv("ONR_RR_DEEP") != nullptr);
         if (!env_deep_override) {
             if (lx) {
@@ -1849,6 +1940,12 @@ void log_vram(Ctx* c) {
               used > budget ? " (over it: the driver pages, frames slow down)" : "");
     else
         g_log("VRAM: this feature %.0f MB (%d features alive, %s)", self_bytes * mb, g_live.load(), pending_buf);
+    if (c->engine_ready) {
+        g_log("VRAM exact: ctx_bytes=%llu arena_bytes=%llu slim_weights_bytes=%llu",
+              (unsigned long long)ctx_bytes(c),
+              (unsigned long long)c->engine.arena_bytes(),
+              (unsigned long long)c->engine.slim_weights_bytes());
+    }
 }
 
 // A host without the lifecycle calls (e.g. 0.1.7 hosts) gives no proof, and a destroyed context
@@ -4489,6 +4586,19 @@ extern "C" int32_t OnrRrSetFastMode(void* context, int32_t on) {
     const bool lx = on == 2;
     c->lite_want = lite;
     c->lx_want = lx;   // 2: the experimental level on top of the mode
+    if (lx && slim_env_requested()) {
+        std::lock_guard l(c->m);
+        c->lx_failed = true;
+        c->lx_error = kSlimLxError;
+        c->engine.set_lite(nullptr);
+        c->engine.set_lite_on(false);
+        c->engine.set_deep_on(false);
+        if (c->state != ONR_RR_STATE_FAILED) {
+            c->state = ONR_RR_STATE_FAILED;
+            c->set_message(c->lx_error);
+        }
+        return ONR_RR_INVALID_ARGUMENT;
+    }
     if (lx && c->lx_failed) {
         std::lock_guard l(c->m);
         if (c->lx_want && c->lx_failed) {

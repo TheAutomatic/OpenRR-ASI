@@ -8959,6 +8959,309 @@ static int test_vram_log_retirement() {
     return 0;
 }
 
+static bool test_bcrypt_sha256(const uint8_t* data, size_t size, uint8_t out[32]) {
+    return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                      const_cast<uint8_t*>(data), ULONG(size), out, 32) == 0;
+}
+
+static std::vector<uint8_t> build_synth_onrslim1(uint16_t mlp_hid, bool lf_on,
+                                                 uint8_t shift_e0, uint8_t shift_e1,
+                                                 const uint8_t base_sha[32]) {
+    uint64_t payload_bytes = 0;
+    const auto specs = onr::onrslim1_canonical_layout(mlp_hid, lf_on, &payload_bytes);
+    const uint32_t dir_offset = uint32_t(sizeof(onr::OnrSlimHeader));
+    const uint64_t dir_bytes = uint64_t(specs.size()) * sizeof(onr::OnrSlimDirEntry);
+    const uint64_t payload_offset = (uint64_t(dir_offset) + dir_bytes + 255ull) & ~255ull;
+    std::vector<uint8_t> buf(size_t(payload_offset + payload_bytes), 0);
+
+    onr::OnrSlimHeader hdr{};
+    std::memcpy(hdr.magic, "ONRSLIM1", 8);
+    hdr.format_ver = 1u;
+    hdr.flags = onr::kSlimFlagOnePass | (lf_on ? onr::kSlimFlagLfOn : 0u);
+    hdr.c_dim = 64u;
+    hdr.num_heads = 2u;
+    hdr.mlp_hid = mlp_hid;
+    hdr.tensor_count = uint16_t(specs.size());
+    hdr.shift_enc_even = shift_e0;
+    hdr.shift_enc_odd = shift_e1;
+    hdr.shift_dec_even = 0u;
+    hdr.shift_dec_odd = 0u;
+    hdr.ls_f16 = 0x3800u;
+    hdr.s_dfn_enc1_f16 = 0x409Eu;
+    hdr.s_dfn_dec1_f16 = 0x4026u;
+    hdr.s_skip_dec1_f16 = 0xB77Eu;
+    hdr.dir_offset = dir_offset;
+    hdr.payload_offset = payload_offset;
+    hdr.payload_bytes = payload_bytes;
+    const char* tag = lf_on ? "arme1p_synth_lfon" : "arme1p_synth_lfoff";
+    std::memcpy(hdr.profile_tag, tag, std::strlen(tag));
+    if (base_sha) std::memcpy(hdr.base_payload_sha256, base_sha, 32);
+
+    uint8_t* payload = buf.data() + payload_offset;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const auto& sp = specs[i];
+        onr::OnrSlimDirEntry de{};
+        std::memcpy(de.name, sp.name, std::strlen(sp.name));
+        de.dtype = sp.dtype;
+        de.rank = sp.rank;
+        de.dims[0] = sp.dims[0];
+        de.dims[1] = sp.dims[1];
+        de.dims[2] = sp.dims[2];
+        de.offset_rel = sp.offset_rel;
+        de.byte_size = sp.byte_size;
+        std::memcpy(buf.data() + dir_offset + i * sizeof(de), &de, sizeof(de));
+
+        const uint64_t active_bytes = sp.active_rows ? (uint64_t(sp.active_rows) * sp.row_bytes) : sp.byte_size;
+        uint8_t* dst = payload + sp.offset_rel;
+        if (sp.dtype == onr::kSlimDtypeE4M3FN) {
+            for (uint64_t b = 0; b < active_bytes; ++b) dst[b] = uint8_t(0x38u);
+        } else {
+            for (uint64_t b = 0; b < active_bytes; b += 2) {
+                dst[b] = 0x00u;
+                dst[b + 1] = 0x38u;
+            }
+        }
+    }
+
+    test_bcrypt_sha256(buf.data() + dir_offset, buf.size() - dir_offset, hdr.payload_sha256);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    return buf;
+}
+
+static void rehash_onrslim1(std::vector<uint8_t>& buf) {
+    onr::OnrSlimHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    test_bcrypt_sha256(buf.data() + hdr.dir_offset, buf.size() - hdr.dir_offset, hdr.payload_sha256);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+}
+
+static int test_onrslim1_loader() {
+    static constexpr uint8_t kStockBaseSha[32] = {
+        0xf0, 0x79, 0x1e, 0x42, 0x69, 0xf2, 0x16, 0x50,
+        0x75, 0xf9, 0x12, 0x9a, 0xab, 0x09, 0xd0, 0x73,
+        0x03, 0xb6, 0xa3, 0x23, 0x8d, 0xb6, 0x33, 0x3a,
+        0xb0, 0x4b, 0x70, 0xf9, 0x2e, 0x58, 0xf6, 0x60,
+    };
+
+    const auto valid_lfoff = build_synth_onrslim1(96, false, 2, 2, kStockBaseSha);
+    const auto valid_lfon  = build_synth_onrslim1(96, true,  0, 2, kStockBaseSha);
+    const auto valid_h128  = build_synth_onrslim1(128, false, 2, 2, kStockBaseSha);
+    if (valid_lfoff.size() != 137504ull || valid_lfon.size() != 150304ull) {
+        std::fprintf(stderr, "FAIL: synthetic ONRSLIM1 sizes mismatch: lfoff=%zu lfon=%zu\n",
+                     valid_lfoff.size(), valid_lfon.size());
+        return 1;
+    }
+
+    onr::OnrSlimWeights w_lfoff{}, w_lfon{}, w_h128{};
+    std::string err;
+    if (!onr::parse_onrslim1(valid_lfoff.data(), valid_lfoff.size(), w_lfoff, err, kStockBaseSha)) {
+        std::fprintf(stderr, "FAIL: valid LF-off ONRSLIM1 rejected: %s\n", err.c_str());
+        return 1;
+    }
+    if (w_lfoff.entries.size() != 28 || w_lfoff.payload.size() != 135456 || !w_lfoff.base_sha_checked ||
+        w_lfoff.lf_on || w_lfoff.header.shift_enc_even != 2 || w_lfoff.header.shift_enc_odd != 2 ||
+        !w_lfoff.find("dec.b_dfn") || w_lfoff.find("dec.b_dfn")->offset_rel != 135424ull) {
+        std::fprintf(stderr, "FAIL: valid LF-off ONRSLIM1 parsed metadata mismatch\n");
+        return 1;
+    }
+    if (!onr::parse_onrslim1(valid_lfon.data(), valid_lfon.size(), w_lfon, err, kStockBaseSha)) {
+        std::fprintf(stderr, "FAIL: valid LF-on ONRSLIM1 rejected: %s\n", err.c_str());
+        return 1;
+    }
+    if (w_lfon.entries.size() != 34 || w_lfon.payload.size() != 147744 || !w_lfon.lf_on ||
+        !w_lfon.find("dec.w_lf_dw") || w_lfon.find("dec.w_lf_dw")->offset_rel != 103424ull ||
+        !w_lfon.find("dec.b_dfn") || w_lfon.find("dec.b_dfn")->offset_rel != 147712ull) {
+        std::fprintf(stderr, "FAIL: valid LF-on ONRSLIM1 parsed metadata mismatch\n");
+        return 1;
+    }
+    if (!onr::parse_onrslim1(valid_h128.data(), valid_h128.size(), w_h128, err, kStockBaseSha) ||
+        w_h128.header.mlp_hid != 128 || !w_h128.find("enc.w_fc1") || w_h128.find("enc.w_fc1")->byte_size != 16384ull) {
+        std::fprintf(stderr, "FAIL: valid HID=128 ONRSLIM1 rejected or wrong shape: %s\n", err.c_str());
+        return 1;
+    }
+
+    const uint32_t clean_meta = onr::pack_capture_meta(0u, false, false, 0u, 0u, true, false, false);
+    const uint32_t slim_meta  = onr::pack_capture_meta(0u, false, false, 0u, 0u, true, false, true);
+    if (!onr::capture_meta_is_clean_training(clean_meta) || onr::capture_meta_is_clean_training(slim_meta) ||
+        (slim_meta & onr::kCapMetaCustomWeightsBit) == 0u) {
+        std::fprintf(stderr, "FAIL: kCapMetaCustomWeightsBit clean-training guard failed\n");
+        return 1;
+    }
+
+    if (const wchar_t* real_path = _wgetenv(L"ONR_TEST_SLIM_PATH"); real_path && *real_path) {
+        onr::OnrSlimWeights real_w{};
+        std::string rerr;
+        if (!onr::load_onrslim1(real_path, real_w, rerr, kStockBaseSha)) {
+            std::fprintf(stderr, "FAIL: real ONRSLIM1 prototype failed validation: %s\n", rerr.c_str());
+            return 1;
+        }
+        if (!real_w.base_sha_checked || real_w.header.c_dim != 64 || real_w.header.num_heads != 2) {
+            std::fprintf(stderr, "FAIL: real ONRSLIM1 prototype metadata check failed\n");
+            return 1;
+        }
+        std::printf("[PASS] Real ONRSLIM1 prototype loaded (profile=%s hid=%u lf=%d payload=%zuB sha256=%s)\n",
+                    real_w.profile_tag.c_str(), real_w.header.mlp_hid, real_w.lf_on ? 1 : 0,
+                    real_w.payload.size(), real_w.file_sha256_hex.c_str());
+    }
+
+    auto expect_fail = [&](const char* label, const std::vector<uint8_t>& bad, const uint8_t* exp_base = nullptr) -> bool {
+        const uint8_t* base_chk = exp_base ? exp_base : kStockBaseSha;
+        onr::OnrSlimWeights sentinel = w_lfoff;
+        std::string ferr;
+        const bool ok = onr::parse_onrslim1(bad.data(), bad.size(), sentinel, ferr, base_chk);
+        if (ok) {
+            std::fprintf(stderr, "FAIL: ONRSLIM1 negative case '%s' unexpectedly succeeded\n", label);
+            return false;
+        }
+        if (ferr.empty() || sentinel.file_sha256_hex != w_lfoff.file_sha256_hex ||
+            sentinel.entries.size() != w_lfoff.entries.size()) {
+            std::fprintf(stderr, "FAIL: ONRSLIM1 negative case '%s' corrupted output or left empty err\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    { auto b = valid_lfoff; b[7] = '2'; if (!expect_fail("bad_magic", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.format_ver = 2; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_version", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= 0x10u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("unknown_flag", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.flags &= ~onr::kSlimFlagOnePass; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("missing_one_pass", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= onr::kSlimFlagHasEmbeddedDiff; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("embedded_diff_flag", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= onr::kSlimFlagRequiresCompanionDiff; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("companion_diff_flag", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.diff_bytes = 64; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_diff_bytes", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.companion_diff_sha256[0] = 1; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_companion_sha", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.shift_dec_even = 2; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_shift_dec_even", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.shift_dec_odd = 2; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_shift_dec_odd", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.shift_enc_even = 1; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("invalid_shift_enc", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.c_dim = 32; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_c_dim", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.num_heads = 4; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_num_heads", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.mlp_hid = 64; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_mlp_hid", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.ls_f16 = 0x3C00u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_ls_f16", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.s_dfn_enc1_f16 ^= 1u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_s_dfn_enc1", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.s_dfn_dec1_f16 ^= 1u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_s_dfn_dec1", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.s_skip_dec1_f16 ^= 1u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_s_skip_dec1", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.payload_sha256[0] ^= 0xFFu; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("tampered_payload_sha", b)) return 1; }
+    { auto b = valid_lfoff; b[2048] ^= 0x01u; if (!expect_fail("payload_bitflip_no_rehash", b)) return 1; }
+    { uint8_t wrong_base[32]; std::memcpy(wrong_base, kStockBaseSha, 32); wrong_base[31] ^= 0x01u; if (!expect_fail("mismatched_base_sha", valid_lfoff, wrong_base)) return 1; }
+    {
+        auto b = valid_lfoff;
+        onr::OnrSlimDirEntry de{};
+        std::memcpy(&de, b.data() + 256, sizeof de);
+        de.dtype = 3u;
+        std::memcpy(b.data() + 256, &de, sizeof de);
+        rehash_onrslim1(b);
+        if (!expect_fail("bad_dtype", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("enc.w_qkv")->offset_rel + 17] = 0x7Fu;
+        rehash_onrslim1(b);
+        if (!expect_fail("e4m3_nan_7f", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("enc.w_qkv")->offset_rel + 17] = 0xFFu;
+        rehash_onrslim1(b);
+        if (!expect_fail("e4m3_nan_ff", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        const size_t off = 2048 + size_t(w_lfoff.find("enc.b_qkv")->offset_rel) + 4;
+        b[off] = 0x00u; b[off + 1] = 0x7Eu;
+        rehash_onrslim1(b);
+        if (!expect_fail("fp16_nan", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        const size_t off = 2048 + size_t(w_lfoff.find("enc.b_qkv")->offset_rel) + 4;
+        b[off] = 0x00u; b[off + 1] = 0x7Cu;
+        rehash_onrslim1(b);
+        if (!expect_fail("fp16_inf", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + 8320] = 0x01u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_inter_tensor_pad", b)) return 1;
+    }
+    {
+        auto b = valid_lfon;
+        b[2432] = 0x01u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_dir_to_payload_pad", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("enc.w_dfn")->offset_rel + 3 * 64] = 0x38u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_enc_w_dfn_pad", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("enc.b_dfn")->offset_rel + 3 * 2 + 1] = 0x38u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_enc_b_dfn_pad", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("dec.w_dfn")->offset_rel + 4 * 64] = 0x38u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_dec_w_dfn_pad", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        b[2048 + w_lfoff.find("dec.b_dfn")->offset_rel + 4 * 2 + 1] = 0x38u;
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_dec_b_dfn_pad", b)) return 1;
+    }
+    { auto b = valid_lfoff; b.pop_back(); if (!expect_fail("truncated_file", b)) return 1; }
+    { auto b = valid_lfoff; b.push_back(0); if (!expect_fail("trailing_bytes", b)) return 1; }
+    { auto b = valid_lfoff; onr::OnrSlimHeader h{}; std::memcpy(&h, b.data(), sizeof h); h.reserved[55] = 1; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_hdr_reserved", b)) return 1; }
+    {
+        auto b = valid_lfoff;
+        onr::OnrSlimDirEntry de{};
+        std::memcpy(&de, b.data() + 256, sizeof de);
+        de.reserved = 1;
+        std::memcpy(b.data() + 256, &de, sizeof de);
+        rehash_onrslim1(b);
+        if (!expect_fail("nonzero_entry_reserved", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        onr::OnrSlimDirEntry de{};
+        std::memcpy(&de, b.data() + 256, sizeof de);
+        de.name[23] = 'X';
+        std::memcpy(b.data() + 256, &de, sizeof de);
+        rehash_onrslim1(b);
+        if (!expect_fail("entry_name_trailing_garbage", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        uint8_t tmp[64];
+        std::memcpy(tmp, b.data() + 256, 64);
+        std::memcpy(b.data() + 256, b.data() + 256 + 64, 64);
+        std::memcpy(b.data() + 256 + 64, tmp, 64);
+        rehash_onrslim1(b);
+        if (!expect_fail("swapped_dir_entries", b)) return 1;
+    }
+    {
+        auto b = valid_lfoff;
+        onr::OnrSlimHeader h{};
+        std::memcpy(&h, b.data(), sizeof h);
+        std::memset(h.base_payload_sha256, 0, sizeof h.base_payload_sha256);
+        std::memcpy(b.data(), &h, sizeof h);
+        if (!expect_fail("all_zero_base_sha", b, kStockBaseSha)) return 1;
+        onr::OnrSlimWeights probe_w{};
+        std::string probe_err;
+        if (!onr::parse_onrslim1(b.data(), b.size(), probe_w, probe_err, nullptr) || probe_w.base_sha_checked) {
+            std::fprintf(stderr, "FAIL: ONRSLIM1 header-only probe (expected_base=nullptr) failed: %s\n", probe_err.c_str());
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] ONRSLIM1 v1.1 loader positive (LF-off/LF-on/HID128) & 21 fail-closed negative tests passed\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -8985,6 +9288,7 @@ int main() {
     if (test_config_open_failure() != 0) return 1;
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
+    if (test_onrslim1_loader() != 0) return 1;
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;

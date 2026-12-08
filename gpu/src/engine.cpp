@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdarg>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -422,8 +423,9 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     U(b.up_b, s.up_b);
 }
 
-void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
+bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
     dev_ = &dev, k_ = &k, w_ = &w;
+    last_init_error_.clear();
     std::vector<uint8_t> blob;
     std::vector<Buffer*> refs;
     blob.reserve(24ull << 20);
@@ -484,6 +486,11 @@ void Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
         if (const char* q = getenv("ONR_RR_DEEP_PART")) deep_part_ = atoi(q), deep_pair_ = false;
     }
     cap_init();
+    if (!slim_init_weights()) {
+        destroy();
+        return false;
+    }
+    return true;
 }
 
 struct Engine::CapIo {
@@ -544,6 +551,9 @@ void Engine::destroy() {
     for (auto& b : sized_) dev_->destroy(b);
     for (auto& b : fixed_) dev_->destroy(b);
     sized_.clear(), fixed_.clear();
+    slim_wb_ = {};
+    slim_w_ = {};
+    slim_ = {};
     alloc_render_ = alloc_output_ = {};
     dev_ = nullptr;
 }
@@ -597,12 +607,30 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
     // the middle stack, from the pool up
     size_t b = pool;
     auto B = [&](size_t n) { Buffer r = at(x + b, n); b += A(n); return r; };
-    enc_l_[1].pooled = B(p1 / 4 * std::max(w_->enc[1].Co, 32)), enc_l_[1].dfn_pool = B(p1 / 4 * 8);
-    for (int s = 2; s < 6; ++s) {
-        enc_l_[s].tensor = B(px(s) * w_->enc[s].b.C), enc_l_[s].dfn = B(px(s) * 8);
-        enc_l_[s].pooled = B(px(s) / 4 * std::max(w_->enc[s].Co, 32)), enc_l_[s].dfn_pool = B(px(s) / 4 * 8);
+    if (slim_.enabled) {
+        // ArmE-1P zero-delta Arena reorder (Delta arena_bytes == 0; R2 untouched):
+        // Single-pass DecL1ArmE-1P reads dec1_l_[2].tensor AND writes dec1_l_[1].dfn in the SAME dispatch.
+        // enc0.dfn_pool [0, pool) is dead after EncL1ArmE-1P + barrier, so packing enc2..enc5 + dec0_2 from 0,
+        // then enc1.pooled/dfn_pool, then dec1_l_[2].tensor keeps dec1_l_[2].tensor strictly below dec1_l_[1].dfn
+        // across 32x32..3840x2160 while keeping enc1.pooled/dfn_pool strictly above enc0.dfn_pool and xn unchanged.
+        size_t b1p = 0;
+        auto B1p = [&](size_t n) { Buffer r = at(x + b1p, n); b1p += A(n); return r; };
+        for (int s = 2; s < 6; ++s) {
+            enc_l_[s].tensor = B1p(px(s) * w_->enc[s].b.C), enc_l_[s].dfn = B1p(px(s) * 8);
+            enc_l_[s].pooled = B1p(px(s) / 4 * std::max(w_->enc[s].Co, 32)), enc_l_[s].dfn_pool = B1p(px(s) / 4 * 8);
+        }
+        dec0_l_[2].tensor = B1p(px(2) * w_->dec0[2].b.C);
+        enc_l_[1].pooled = B1p(p1 / 4 * std::max(w_->enc[1].Co, 32)), enc_l_[1].dfn_pool = B1p(p1 / 4 * 8);
+        dec1_l_[2].tensor = B1p(px(2) * w_->dec1[2].b.C);
+        b = b1p + pool;
+    } else {
+        enc_l_[1].pooled = B(p1 / 4 * std::max(w_->enc[1].Co, 32)), enc_l_[1].dfn_pool = B(p1 / 4 * 8);
+        for (int s = 2; s < 6; ++s) {
+            enc_l_[s].tensor = B(px(s) * w_->enc[s].b.C), enc_l_[s].dfn = B(px(s) * 8);
+            enc_l_[s].pooled = B(px(s) / 4 * std::max(w_->enc[s].Co, 32)), enc_l_[s].dfn_pool = B(px(s) / 4 * 8);
+        }
+        dec0_l_[2].tensor = B(px(2) * w_->dec0[2].b.C), dec1_l_[2].tensor = B(px(2) * w_->dec1[2].b.C);
     }
-    dec0_l_[2].tensor = B(px(2) * w_->dec0[2].b.C), dec1_l_[2].tensor = B(px(2) * w_->dec1[2].b.C);
     const size_t d00 = A(p0 * w_->dec0[0].b.C), d01 = A(p1 * w_->dec0[1].b.C), attr = A(p0 * 48);
     const size_t xn = std::max({pool + attr, b + t1, d00 + d1 + t1, d01 + d1 + t1, t8 + t1});
     enc_l_[0].dfn_pool = at(x, p0 / 4 * 8), attr_ = at(x + pool, p0 * 48);
@@ -610,6 +638,24 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
     dec1_l_[1].dfn = at(x + xn - t1 - d1, p1 * 8);
     dec0_l_[0].tensor = at(x, p0 * w_->dec0[0].b.C), dec0_l_[1].tensor = at(x, p1 * w_->dec0[1].b.C);
     aniso_ = at(x + xn - t1, rp * 8);
+    if (base && slim_.enabled) {
+        const uint64_t enc0_pool_end = enc_l_[0].dfn_pool.addr + A(enc_l_[0].dfn_pool.size);
+        const uint64_t enc1_pool_end = enc_l_[1].dfn_pool.addr + A(enc_l_[1].dfn_pool.size);
+        const uint64_t dec2_end = dec1_l_[2].tensor.addr + A(dec1_l_[2].tensor.size);
+        const uint64_t dec0_0_end = dec0_l_[0].tensor.addr + A(dec0_l_[0].tensor.size);
+        const uint64_t enc1_dfn_end = enc_l_[1].dfn.addr + A(enc_l_[1].dfn.size);
+        const uint64_t dec2_dfn_end = dec1_l_[2].dfn.addr + A(dec1_l_[2].dfn.size);
+        if (enc_l_[1].tensor.addr != dec1_l_[1].tensor.addr ||
+            enc_l_[1].tensor.size != p1 * 64 || dec1_l_[1].tensor.size != p1 * 64 ||
+            enc0_pool_end > enc_l_[1].pooled.addr ||
+            enc1_pool_end > dec1_l_[2].tensor.addr ||
+            dec2_end > dec1_l_[1].dfn.addr ||
+            dec1_l_[1].dfn.addr + d1 > dec1_l_[1].tensor.addr ||
+            dec0_0_end > dec1_l_[1].dfn.addr ||
+            enc1_dfn_end > base + x || dec2_dfn_end > base + x) {
+            throw std::runtime_error("ArmE-1P Arena zero-aliasing / in-place invariant violated");
+        }
+    }
     const size_t f4 = A(ip * 4);
     frg_ = at(r1, ip * 4), fb_ = at(r1 + f4, ip * 2);
     return std::max(x + xn, r1 + f4 + A(ip * 2));
@@ -973,6 +1019,11 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const bool deep = frame_lite_ && deep_on_ && deep_mode_;
     const bool deep_half = deep && (deep_mode_ == 5);
     const bool use_hfa = frame_lite_ && headfa_4dec_ && lk_;
+    const bool use_slim = frame_lite_ && slim_.enabled;
+    if (use_slim && (!lk_ || !lk_->has("enc_slim_1p_4w") || !lk_->has("dec_slim_1p_4w_nolf"))) {
+        throw std::runtime_error("ArmE-1P slim weights active but slim kernels are not loaded");
+    }
+    const bool odd_frame = (frame_ & 1u) != 0u;
     auto half_patch = [&](EncBlockPC& b, int* out_rows = nullptr) -> uint32_t {
         const int nwx_base = b.nwx;
         const int nwy = (b.size.y + b.shift.y + 7) / 8;
@@ -1063,7 +1114,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     if (late && DL == 4 && deep_pair_) {
         // the deep levels beside the two decoder levels above them, which read the previous frame's level 4: no kernel of
         // a pair reads what the other writes, so each pair runs without a barrier inside (the deep one launched first)
-        for (int s = 1; s <= 3; ++s) enc_k(s, false), d.barrier();
+        for (int s = 1; s <= 3; ++s) {
+            if (s == 1 && use_slim) record_slim_enc1(d, odd_frame);
+            else enc_k(s, false), d.barrier();
+        }
         enc_k(4, false), up_k(3, false, deep_t_[dr].addr), d.barrier();
         enc_k(5, false), dfn_k(3, false, deep_d_[dr].addr), d.barrier();
         up_k(4, false, bt), up_k(2, false, dec1_l_[3].tensor.addr), d.barrier();
@@ -1072,7 +1126,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         l_next = 1;
     } else if (late && DL == 5 && deep_pair_) {
         // enc5 beside dec4_0, which reads the previous frame's enc5 (dec4_1 too)
-        for (int s = 1; s <= 4; ++s) enc_k(s, false), d.barrier();
+        for (int s = 1; s <= 4; ++s) {
+            if (s == 1 && use_slim) record_slim_enc1(d, odd_frame);
+            else enc_k(s, false), d.barrier();
+        }
         enc_k(5, false), up_k(4, false, deep_t_[dr].addr), d.barrier();
         dfn_k(4, false, deep_d_[dr].addr), d.barrier();
         bt = dec1_l_[4].tensor.addr, bd = dec1_l_[4].dfn.addr;
@@ -1081,6 +1138,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     } else {
         for (int s = 1; s <= 5; ++s) {
             if (reuse && s >= DL) break;
+            if (s == 1 && use_slim) {
+                record_slim_enc1(d, odd_frame);
+                continue;
+            }
             const bool fl = flow && s >= 2;
             enc_k(s, fl);
             // before a skipped level the decoder no longer waits for this one through the levels between: a barrier
@@ -1092,6 +1153,12 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     for (int l = l_next; l >= 0; --l) {
         if (reuse && l >= DL) {
             if (l == DL) bt = deep_t_[dr].addr, bd = deep_d_[dr].addr;
+            continue;
+        }
+        if (l == 1 && use_slim) {
+            record_slim_dec1(d, odd_frame, bt, bd);
+            bt = dec1_l_[1].tensor.addr;
+            bd = dec1_l_[1].dfn.addr;
             continue;
         }
         const bool fl = flow && l >= 2;
@@ -2052,7 +2119,7 @@ void Engine::cap_begin_frame(const EngineFrame& f, bool reset, bool pair_e8, boo
             const bool custom_weights = cap_.meta_custom_weights || (w_ && w_->from_onrw && !cap_.meta_patch);
             const uint32_t cap_meta = pack_capture_meta(
                 cap_.meta_preset, cap_.meta_patch, hfa_active, dmode, dlvl, frame_lite_, cap_.meta_lx, custom_weights);
-            const char* mode_lbl = frame_lite_ ? (cap_.meta_lx ? "standard-lx" : "standard") : "legacy";
+            const char* mode_lbl = frame_lite_ ? (cap_.meta_lx ? "standard-lx" : "standard") : "fidelity";
             const char* preset_lbl = capture_preset_name(cap_.meta_preset);
             char msg[512];
             std::snprintf(
@@ -2286,6 +2353,217 @@ void Engine::cap_after_post() {
     }
     cap_.ring_cursor = (uint32_t(cap_.active_slot) + 1u) % kCapRing;
     cap_.active_slot = -1;
+}
+
+namespace {
+
+constexpr uint32_t kSlimSdfnEnc1 = 0x409Eu;   // 2.30859375 (FP16)
+constexpr uint32_t kSlimSdfnDec1 = 0x4026u;   // 2.07421875 (FP16)
+constexpr uint32_t kSlimSSkip    = 0xB77Eu;   // -0.46826171875 (FP16)
+
+std::wstring get_slim_weights_env_path() {
+#ifdef _WIN32
+    if (const wchar_t* w = _wgetenv(L"ONR_RR_L1_SLIM_WEIGHTS"); w && *w) {
+        return std::wstring(w);
+    }
+#else
+    if (const char* s = std::getenv("ONR_RR_L1_SLIM_WEIGHTS"); s && *s) {
+        return std::filesystem::path(s).wstring();
+    }
+#endif
+    return {};
+}
+
+std::string slim_path_to_u8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+}  // namespace
+
+void Engine::diag_log(const char* fmt, ...) const {
+    if (!diag_log_cb_) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    diag_log_cb_(buf);
+}
+
+bool Engine::slim_env_enabled() {
+    return !get_slim_weights_env_path().empty();
+}
+
+std::vector<std::string> Engine::slim_required_stems() {
+    return {"enc_slim_1p_4w", "dec_slim_1p_4w_nolf"};
+}
+
+bool Engine::slim_init_weights() {
+    slim_ = {};
+    slim_w_ = {};
+    slim_wb_ = {};
+    const std::wstring weights_path =
+        !slim_weights_override_path_.empty() ? slim_weights_override_path_ : get_slim_weights_env_path();
+    if (weights_path.empty()) return true;
+
+    OnrSlimWeights sw{};
+    std::string err;
+    const uint8_t* expected_base = (w_ && w_->has_base_payload_sha256) ? w_->base_payload_sha256 : nullptr;
+    if (!load_onrslim1(weights_path, sw, err, expected_base)) {
+        last_init_error_ = "[openrr slim] ERROR: failed to load ONRSLIM1 '" +
+                           slim_path_to_u8(std::filesystem::path(weights_path)) + "': " + err;
+        diag_log("%s", last_init_error_.c_str());
+        return false;
+    }
+    if (sw.header.c_dim != 64 || sw.header.num_heads != 2 || sw.header.mlp_hid != 96 ||
+        sw.lf_on || (sw.header.flags & kSlimFlagOnePass) == 0u ||
+        sw.header.shift_dec_even != 0 || sw.header.shift_dec_odd != 0) {
+        last_init_error_ = "[openrr slim] ERROR: unsupported ONRSLIM1 profile (production runtime supports ArmE-1P C=64, H=2, hid=96, LF-off, dec_shift=0)";
+        diag_log("%s", last_init_error_.c_str());
+        return false;
+    }
+
+    uint64_t expected_payload_bytes = 0;
+    const auto specs = onrslim1_canonical_layout(sw.header.mlp_hid, sw.lf_on, &expected_payload_bytes);
+    const size_t payload_bytes = sw.payload.size();
+    if (expected_payload_bytes != payload_bytes) {
+        last_init_error_ = "[openrr slim] ERROR: canonical layout byte-size mismatch after ONRSLIM1 load";
+        diag_log("%s", last_init_error_.c_str());
+        return false;
+    }
+
+    std::vector<uint8_t> upload_buf(payload_bytes + 64, 0);
+    if (payload_bytes > 0) {
+        std::memcpy(upload_buf.data(), sw.payload.data(), payload_bytes);
+    }
+    slim_wb_ = dev_->create(upload_buf.size());
+    dev_->upload(slim_wb_, upload_buf.data(), upload_buf.size());
+    fixed_.push_back(slim_wb_);
+
+    auto bind_entry = [&](const char* key, uint64_t& dst) -> bool {
+        const OnrSlimDirEntry* e = sw.find(key);
+        const OnrSlimTensorSpec* sp = nullptr;
+        for (const auto& s : specs) {
+            if (std::strcmp(s.name, key) == 0) { sp = &s; break; }
+        }
+        if (!e || !sp || e->offset_rel != sp->offset_rel || e->byte_size != sp->byte_size ||
+            e->offset_rel + e->byte_size > payload_bytes) {
+            last_init_error_ = std::string("[openrr slim] ERROR: ONRSLIM1 offset invariant mismatch for tensor ") + key;
+            diag_log("%s", last_init_error_.c_str());
+            return false;
+        }
+        dst = slim_wb_.addr + e->offset_rel;
+        return true;
+    };
+
+    bool bind_ok = true;
+    bind_ok = bind_ok && bind_entry("enc.w_mrg_in",  slim_w_.enc_w_mrg_in);
+    bind_ok = bind_ok && bind_entry("enc.b_mrg_in",  slim_w_.enc_b_mrg_in);
+    bind_ok = bind_ok && bind_entry("enc.w_qkv",     slim_w_.enc_w_qkv);
+    bind_ok = bind_ok && bind_entry("enc.b_qkv",     slim_w_.enc_b_qkv);
+    bind_ok = bind_ok && bind_entry("enc.rpb",       slim_w_.enc_rpb);
+    bind_ok = bind_ok && bind_entry("enc.w_proj",    slim_w_.enc_w_proj);
+    bind_ok = bind_ok && bind_entry("enc.b_proj",    slim_w_.enc_b_proj);
+    bind_ok = bind_ok && bind_entry("enc.w_fc1",     slim_w_.enc_w_fc1);
+    bind_ok = bind_ok && bind_entry("enc.b_fc1",     slim_w_.enc_b_fc1);
+    bind_ok = bind_ok && bind_entry("enc.w_fc2",     slim_w_.enc_w_fc2);
+    bind_ok = bind_ok && bind_entry("enc.b_fc2",     slim_w_.enc_b_fc2);
+    bind_ok = bind_ok && bind_entry("enc.w_dfn",     slim_w_.enc_w_dfn);
+    bind_ok = bind_ok && bind_entry("enc.b_dfn",     slim_w_.enc_b_dfn);
+    bind_ok = bind_ok && bind_entry("enc.w_mrg_out", slim_w_.enc_w_mrg_out);
+    bind_ok = bind_ok && bind_entry("enc.b_mrg_out", slim_w_.enc_b_mrg_out);
+    bind_ok = bind_ok && bind_entry("dec.w_up",      slim_w_.dec_w_up);
+    bind_ok = bind_ok && bind_entry("dec.b_up",      slim_w_.dec_b_up);
+    bind_ok = bind_ok && bind_entry("dec.w_qkv",     slim_w_.dec_w_qkv);
+    bind_ok = bind_ok && bind_entry("dec.b_qkv",     slim_w_.dec_b_qkv);
+    bind_ok = bind_ok && bind_entry("dec.rpb",       slim_w_.dec_rpb);
+    bind_ok = bind_ok && bind_entry("dec.w_proj",    slim_w_.dec_w_proj);
+    bind_ok = bind_ok && bind_entry("dec.b_proj",    slim_w_.dec_b_proj);
+    bind_ok = bind_ok && bind_entry("dec.w_fc1",     slim_w_.dec_w_fc1);
+    bind_ok = bind_ok && bind_entry("dec.b_fc1",     slim_w_.dec_b_fc1);
+    bind_ok = bind_ok && bind_entry("dec.w_fc2",     slim_w_.dec_w_fc2);
+    bind_ok = bind_ok && bind_entry("dec.b_fc2",     slim_w_.dec_b_fc2);
+    bind_ok = bind_ok && bind_entry("dec.w_dfn",     slim_w_.dec_w_dfn);
+    bind_ok = bind_ok && bind_entry("dec.b_dfn",     slim_w_.dec_b_dfn);
+    if (!bind_ok) {
+        slim_ = {};
+        slim_w_ = {};
+        return false;
+    }
+
+    slim_.enabled = true;
+    slim_.hid = sw.header.mlp_hid;
+    slim_.shift_enc_even = sw.header.shift_enc_even;
+    slim_.shift_enc_odd = sw.header.shift_enc_odd;
+    slim_.shift_dec_even = sw.header.shift_dec_even;
+    slim_.shift_dec_odd = sw.header.shift_dec_odd;
+    slim_.profile_tag = sw.profile_tag;
+
+    diag_log("[openrr slim] loaded ONRSLIM1 profile=%s hid=%u lf=0 shift=(%u,%u,%u,%u) payload=%lluB gpu_alloc=%lluB payload_sha256=%s file_sha256=%s base_sha_ok=%d",
+             slim_.profile_tag.empty() ? "<unnamed>" : slim_.profile_tag.c_str(),
+             slim_.hid,
+             unsigned(slim_.shift_enc_even), unsigned(slim_.shift_enc_odd),
+             unsigned(slim_.shift_dec_even), unsigned(slim_.shift_dec_odd),
+             (unsigned long long)payload_bytes,
+             (unsigned long long)slim_wb_.size,
+             sw.payload_sha256_hex.c_str(),
+             sw.file_sha256_hex.c_str(),
+             sw.base_sha_checked ? 1 : 0);
+    return true;
+}
+
+void Engine::record_slim_enc1(Gpu& d, bool odd) {
+    const I2 sz0 = pad_, sz1 = shr(pad_, 1), sz2 = shr(pad_, 2);
+    const int32_t sh = odd ? int32_t(slim_.shift_enc_odd) : int32_t(slim_.shift_enc_even);
+    if (sh != 0 && sh != 2) throw std::runtime_error("invalid slim shift_enc");
+    const int32_t nwx = (sz1.x + 2 * sh) / 4;
+    const int32_t nwy = (sz1.y + 2 * sh) / 4;
+    SlimEnc1pPC pc{
+        enc_l_[0].tensor.addr, enc_l_[1].tensor.addr, enc_l_[0].dfn_pool.addr,
+        enc_l_[1].dfn.addr, enc_l_[1].dfn_pool.addr, enc_l_[1].pooled.addr,
+        slim_w_.enc_w_mrg_in, slim_w_.enc_b_mrg_in, slim_w_.enc_w_qkv, slim_w_.enc_b_qkv,
+        slim_w_.enc_rpb, slim_w_.enc_w_proj, slim_w_.enc_b_proj,
+        slim_w_.enc_w_fc1, slim_w_.enc_b_fc1, slim_w_.enc_w_fc2, slim_w_.enc_b_fc2,
+        slim_w_.enc_w_dfn, slim_w_.enc_b_dfn, slim_w_.enc_w_mrg_out, slim_w_.enc_b_mrg_out,
+        sz0, sz1, sz2, sh, nwx, nwy, slim_.hid, kSlimSdfnEnc1, 0u
+    };
+    const uint32_t groups = uint32_t(((nwx + 1) / 2) * ((nwy + 1) / 2));
+    lk_->run(d, "enc_slim_1p_4w", &pc, sizeof pc, groups);
+    d.barrier();
+}
+
+void Engine::record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd) {
+    const I2 sz1 = shr(pad_, 1), sz2 = shr(pad_, 2);
+    const size_t p1 = size_t(sz1.x) * sz1.y;
+    const int32_t sh = odd ? int32_t(slim_.shift_dec_odd) : int32_t(slim_.shift_dec_even);
+    if (sh != 0) throw std::runtime_error("ArmE-1P requires shift_dec == 0");
+    const uint64_t dec2_bytes = size_t(sz2.x) * sz2.y * 96;
+    const uint64_t dec2_dfn_bytes = size_t(sz2.x) * sz2.y * 8;
+    const uint64_t dfn_bytes = p1 * 8;
+    const uint64_t top_bytes = p1 * 64;
+    auto iv_ov = [](uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { return a0 < b1 && b0 < a1; };
+    if (enc_l_[1].tensor.addr != dec1_l_[1].tensor.addr ||
+        iv_ov(bt, bt + dec2_bytes, dec1_l_[1].dfn.addr, dec1_l_[1].dfn.addr + dfn_bytes) ||
+        iv_ov(bt, bt + dec2_bytes, dec1_l_[1].tensor.addr, dec1_l_[1].tensor.addr + top_bytes) ||
+        iv_ov(bd, bd + dec2_dfn_bytes, dec1_l_[1].dfn.addr, dec1_l_[1].dfn.addr + dfn_bytes) ||
+        iv_ov(bd, bd + dec2_dfn_bytes, dec1_l_[1].tensor.addr, dec1_l_[1].tensor.addr + top_bytes) ||
+        iv_ov(bd, bd + dec2_dfn_bytes, enc_l_[1].dfn.addr, enc_l_[1].dfn.addr + dfn_bytes) ||
+        (dec1_l_[1].dfn.addr + dfn_bytes > dec1_l_[1].tensor.addr)) {
+        throw std::runtime_error("DecL1ArmE-1P runtime physical-interval invariant violated");
+    }
+    SlimDec1pPC pc{
+        bt, dec1_l_[1].tensor.addr, 0ull,
+        bd, enc_l_[1].dfn.addr, dec1_l_[1].dfn.addr,
+        slim_w_.dec_w_up, slim_w_.dec_b_up, slim_w_.dec_w_qkv, slim_w_.dec_b_qkv,
+        slim_w_.dec_rpb, slim_w_.dec_w_proj, slim_w_.dec_b_proj,
+        slim_w_.dec_w_fc1, slim_w_.dec_b_fc1, slim_w_.dec_w_fc2, slim_w_.dec_b_fc2,
+        slim_w_.dec_w_dfn, slim_w_.dec_b_dfn,
+        sz2, sz1, slim_.hid, kSlimSSkip, kSlimSdfnDec1, 0u
+    };
+    const uint32_t groups = uint32_t((sz1.x / 8) * (sz1.y / 8));
+    lk_->run(d, "dec_slim_1p_4w_nolf", &pc, sizeof pc, groups);
+    d.barrier();
 }
 
 }  // namespace onr

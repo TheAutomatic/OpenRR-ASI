@@ -29,6 +29,15 @@ namespace onr {
 
 namespace {
 
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
 struct LayoutRecord { uint32_t slot, count, offset; };
 struct DllLayout {
     const char* version;
@@ -68,6 +77,30 @@ std::string hex_encode(const uint8_t* bytes, size_t n) {
         s[2 * i + 1] = kHex[bytes[i] & 0x0F];
     }
     return s;
+}
+
+bool hex_decode_32(const char* hex, uint8_t out[32]) {
+    if (!hex || std::strlen(hex) != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = nib(hex[2 * i]);
+        const int lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = uint8_t((hi << 4) | lo);
+    }
+    return true;
+}
+
+bool all_zero_bytes(const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != 0) return false;
+    }
+    return true;
 }
 
 std::string sha256_hex(const uint8_t* data, size_t size) {
@@ -321,11 +354,15 @@ bool build_weights_from_dll_file(const std::wstring& path, Weights& w, std::stri
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
         Weights tmp;
         tmp.version = pe_version(d);
-        const DllLayout* L = match_dll_layout(d);
+        size_t layout_idx = 0;
+        const DllLayout* L = match_dll_layout(d, &layout_idx);
         if (!L) {
             std::string known;
             for (const DllLayout* c : kLayouts) known += std::string(known.empty() ? "" : ", ") + c->version;
             throw std::runtime_error("version " + tmp.version + " is not a build whose weight layout is known (" + known + ")");
+        }
+        if (hex_decode_32(kLayoutBasePayloadSha256[layout_idx], tmp.base_payload_sha256)) {
+            tmp.has_base_payload_sha256 = true;
         }
         Table t;
         for (size_t i = 0; i < L->nrecords; ++i) {
@@ -833,6 +870,8 @@ bool build_weights_with_diff(const std::wstring& dll_path,
         if (std::memcmp(actual_body_sha, hdr.body_sha256, 32) != 0) {
             throw std::runtime_error("ONRWDIFF1 wire body SHA-256 mismatch");
         }
+        uint8_t patch_file_sha[32] = {};
+        sha256_bytes(patch.data(), patch.size(), patch_file_sha);
 
         // 2. Rebuild canonical base weights from player's nvngx_dlssd.dll (never via ONR_WEIGHTS_PATH).
         Weights base_w;
@@ -1004,12 +1043,376 @@ bool build_weights_with_diff(const std::wstring& dll_path,
         // 7. Parse reconstructed in-memory ONRW01 into temporary Weights and commit atomically.
         Weights rebuilt;
         std::string parse_err;
-        if (!parse_onrw01_buffer(out.data(), out.size(), std::filesystem::path(diff_path).string(), rebuilt, parse_err)) {
+        if (!parse_onrw01_buffer(out.data(), out.size(), wide_to_utf8(diff_path), rebuilt, parse_err)) {
             throw std::runtime_error("reconstructed ONRW01 parse failed: " + parse_err);
         }
         rebuilt.diff_profile_tag = std::string(hdr.profile_tag, strnlen(hdr.profile_tag, sizeof hdr.profile_tag));
+        rebuilt.diff_file_sha256_hex = hex_encode(patch_file_sha, 32);
+        std::memcpy(rebuilt.base_payload_sha256, base_payload_sha, 32);
+        rebuilt.has_base_payload_sha256 = true;
         w = std::move(rebuilt);
         return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+const OnrSlimDirEntry* OnrSlimWeights::find(const char* key) const {
+    if (!key) return nullptr;
+    const size_t klen = std::strlen(key);
+    if (klen == 0 || klen >= sizeof(OnrSlimDirEntry::name)) return nullptr;
+    for (const auto& e : entries) {
+        if (std::strncmp(e.name, key, sizeof(e.name)) == 0) return &e;
+    }
+    return nullptr;
+}
+
+std::vector<OnrSlimTensorSpec> onrslim1_canonical_layout(uint16_t mlp_hid, bool lf_on, uint64_t* out_payload_bytes) {
+    std::vector<OnrSlimTensorSpec> specs;
+    if (mlp_hid != 96u && mlp_hid != 128u) {
+        if (out_payload_bytes) *out_payload_bytes = 0;
+        return specs;
+    }
+    specs.reserve(lf_on ? 34 : 28);
+    uint64_t cur = 0;
+    auto push = [&](const char* name, uint16_t dtype, uint16_t rank,
+                    uint32_t d0, uint32_t d1, uint32_t d2,
+                    uint32_t active_rows = 0, uint32_t row_bytes = 0) {
+        const uint64_t elem_bytes = (dtype == kSlimDtypeE4M3FN) ? 1ull : 2ull;
+        uint64_t elems = uint64_t(d0);
+        if (rank >= 2) elems *= uint64_t(d1);
+        if (rank >= 3) elems *= uint64_t(d2);
+        const uint64_t bsz = elems * elem_bytes;
+        const uint64_t off = (cur + 255ull) & ~255ull;
+        specs.push_back(OnrSlimTensorSpec{name, dtype, rank, {d0, d1, d2}, off, bsz, active_rows, row_bytes});
+        cur = off + bsz;
+    };
+
+    const uint32_t hid = uint32_t(mlp_hid);
+    const uint32_t hid2 = hid * 2u;
+
+    // EncL1 (15 tensors)
+    push("enc.w_mrg_in",  kSlimDtypeE4M3FN, 2, 64,   128, 0);
+    push("enc.b_mrg_in",  kSlimDtypeFP16,   1, 64,   0,   0);
+    push("enc.w_qkv",     kSlimDtypeE4M3FN, 2, 192,  64,  0);
+    push("enc.b_qkv",     kSlimDtypeFP16,   1, 192,  0,   0);
+    push("enc.rpb",       kSlimDtypeFP16,   3, 2,    16,  16);
+    push("enc.w_proj",    kSlimDtypeE4M3FN, 2, 64,   64,  0);
+    push("enc.b_proj",    kSlimDtypeFP16,   1, 64,   0,   0);
+    push("enc.w_fc1",     kSlimDtypeE4M3FN, 2, hid2, 64,  0);
+    push("enc.b_fc1",     kSlimDtypeFP16,   1, hid2, 0,   0);
+    push("enc.w_fc2",     kSlimDtypeE4M3FN, 2, 64,   hid, 0);
+    push("enc.b_fc2",     kSlimDtypeFP16,   1, 64,   0,   0);
+    push("enc.w_dfn",     kSlimDtypeE4M3FN, 2, 16,   64,  0, 3u, 64u);
+    push("enc.b_dfn",     kSlimDtypeFP16,   1, 16,   0,   0, 3u, 2u);
+    push("enc.w_mrg_out", kSlimDtypeE4M3FN, 2, 96,   256, 0);
+    push("enc.b_mrg_out", kSlimDtypeFP16,   1, 96,   0,   0);
+
+    // DecL1 up-proj (2 tensors)
+    push("dec.w_up",      kSlimDtypeE4M3FN, 3, 4,    64,  96);
+    push("dec.b_up",      kSlimDtypeFP16,   2, 4,    64,  0);
+
+    // Optional DecL1 LF branch (6 tensors)
+    if (lf_on) {
+        push("dec.w_lf_in",  kSlimDtypeE4M3FN, 2, 64, 96, 0);
+        push("dec.b_lf_in",  kSlimDtypeFP16,   1, 64, 0,  0);
+        push("dec.w_lf_dw",  kSlimDtypeFP16,   2, 9,  64, 0);
+        push("dec.b_lf_dw",  kSlimDtypeFP16,   1, 64, 0,  0);
+        push("dec.w_lf_out", kSlimDtypeE4M3FN, 2, 64, 64, 0);
+        push("dec.b_lf_out", kSlimDtypeFP16,   1, 64, 0,  0);
+    }
+
+    // DecL1 attention + MLP + DFN (11 tensors)
+    push("dec.w_qkv",     kSlimDtypeE4M3FN, 2, 192,  64,  0);
+    push("dec.b_qkv",     kSlimDtypeFP16,   1, 192,  0,   0);
+    push("dec.rpb",       kSlimDtypeFP16,   3, 2,    16,  16);
+    push("dec.w_proj",    kSlimDtypeE4M3FN, 2, 64,   64,  0);
+    push("dec.b_proj",    kSlimDtypeFP16,   1, 64,   0,   0);
+    push("dec.w_fc1",     kSlimDtypeE4M3FN, 2, hid2, 64,  0);
+    push("dec.b_fc1",     kSlimDtypeFP16,   1, hid2, 0,   0);
+    push("dec.w_fc2",     kSlimDtypeE4M3FN, 2, 64,   hid, 0);
+    push("dec.b_fc2",     kSlimDtypeFP16,   1, 64,   0,   0);
+    push("dec.w_dfn",     kSlimDtypeE4M3FN, 2, 16,   64,  0, 4u, 64u);
+    push("dec.b_dfn",     kSlimDtypeFP16,   1, 16,   0,   0, 4u, 2u);
+
+    if (out_payload_bytes) *out_payload_bytes = cur;
+    return specs;
+}
+
+bool parse_onrslim1(const uint8_t* raw_data,
+                    size_t raw_size,
+                    OnrSlimWeights& out,
+                    std::string& err,
+                    const uint8_t* expected_base_payload_sha256) {
+    try {
+        if (!raw_data || raw_size < sizeof(OnrSlimHeader)) {
+            throw std::runtime_error("ONRSLIM1 buffer truncated (< 256 B header)");
+        }
+        OnrSlimHeader hdr{};
+        std::memcpy(&hdr, raw_data, sizeof hdr);
+
+        if (std::memcmp(hdr.magic, "ONRSLIM1", 8) != 0) {
+            throw std::runtime_error("bad ONRSLIM1 magic");
+        }
+        if (hdr.format_ver != 1u) {
+            throw std::runtime_error("unsupported ONRSLIM1 format_ver: " + std::to_string(hdr.format_ver));
+        }
+        if ((hdr.flags & ~kSlimKnownFlags) != 0u) {
+            throw std::runtime_error("unknown ONRSLIM1 flag bits set");
+        }
+        if ((hdr.flags & kSlimFlagOnePass) == 0u) {
+            throw std::runtime_error("ONRSLIM1 requires kSlimFlagOnePass (ArmE-1P)");
+        }
+        if ((hdr.flags & kSlimFlagHasEmbeddedDiff) != 0u) {
+            throw std::runtime_error("ONRSLIM1 embedded ONRWDIFF1 is not supported in v1 loader");
+        }
+        if ((hdr.flags & kSlimFlagRequiresCompanionDiff) != 0u) {
+            throw std::runtime_error("ONRSLIM1 companion ONRWDIFF1 enforcement is not supported in v1 loader");
+        }
+        if (hdr.diff_offset != 0u || hdr.diff_bytes != 0u ||
+            !all_zero_bytes(hdr.companion_diff_sha256, sizeof hdr.companion_diff_sha256)) {
+            throw std::runtime_error("non-zero diff fields in ONRSLIM1 without diff flags");
+        }
+
+        if (hdr.c_dim != 64u) {
+            throw std::runtime_error("unsupported ONRSLIM1 c_dim: " + std::to_string(hdr.c_dim));
+        }
+        if (hdr.num_heads != 2u) {
+            throw std::runtime_error("unsupported ONRSLIM1 num_heads: " + std::to_string(hdr.num_heads));
+        }
+        if (hdr.mlp_hid != 96u && hdr.mlp_hid != 128u) {
+            throw std::runtime_error("unsupported ONRSLIM1 mlp_hid: " + std::to_string(hdr.mlp_hid));
+        }
+        const bool lf_on = (hdr.flags & kSlimFlagLfOn) != 0u;
+        const uint16_t expected_tensors = lf_on ? 34u : 28u;
+        if (hdr.tensor_count != expected_tensors) {
+            throw std::runtime_error("ONRSLIM1 tensor_count mismatch: got " + std::to_string(hdr.tensor_count) +
+                                     ", expected " + std::to_string(expected_tensors));
+        }
+        if ((hdr.shift_enc_even != 0u && hdr.shift_enc_even != 2u) ||
+            (hdr.shift_enc_odd != 0u && hdr.shift_enc_odd != 2u)) {
+            throw std::runtime_error("invalid ONRSLIM1 shift_enc (must be 0 or 2)");
+        }
+        if (hdr.shift_dec_even != 0u || hdr.shift_dec_odd != 0u) {
+            throw std::runtime_error("invalid ONRSLIM1 shift_dec (must be 0 for ArmE-1P in-place safety)");
+        }
+        if (hdr.ls_f16 != 0x3800u ||
+            hdr.s_dfn_enc1_f16 != 0x409Eu ||
+            hdr.s_dfn_dec1_f16 != 0x4026u ||
+            hdr.s_skip_dec1_f16 != 0xB77Eu) {
+            throw std::runtime_error("ONRSLIM1 FP16 scale/constant mismatch");
+        }
+        if (!all_zero_bytes(hdr.reserved, sizeof hdr.reserved)) {
+            throw std::runtime_error("non-zero reserved bytes in ONRSLIM1 header");
+        }
+
+        // Validate NUL-padded ASCII profile_tag (no trailing garbage after first NUL).
+        size_t tag_len = 0;
+        while (tag_len < sizeof(hdr.profile_tag) && hdr.profile_tag[tag_len] != '\0') {
+            const unsigned char ch = static_cast<unsigned char>(hdr.profile_tag[tag_len]);
+            if (ch < 0x20u || ch > 0x7Eu) {
+                throw std::runtime_error("non-ASCII byte in ONRSLIM1 profile_tag");
+            }
+            ++tag_len;
+        }
+        for (size_t i = tag_len; i < sizeof(hdr.profile_tag); ++i) {
+            if (hdr.profile_tag[i] != '\0') {
+                throw std::runtime_error("trailing garbage after NUL in ONRSLIM1 profile_tag");
+            }
+        }
+
+        if (hdr.dir_offset != sizeof(OnrSlimHeader)) {
+            throw std::runtime_error("ONRSLIM1 dir_offset must be 256");
+        }
+        const uint64_t dir_bytes = uint64_t(hdr.tensor_count) * sizeof(OnrSlimDirEntry);
+        const uint64_t dir_end = uint64_t(hdr.dir_offset) + dir_bytes;
+        const uint64_t expected_payload_offset = (dir_end + 255ull) & ~255ull;
+        if (hdr.payload_offset != expected_payload_offset) {
+            throw std::runtime_error("ONRSLIM1 payload_offset mismatch");
+        }
+
+        uint64_t expected_payload_bytes = 0;
+        const auto specs = onrslim1_canonical_layout(hdr.mlp_hid, lf_on, &expected_payload_bytes);
+        if (specs.size() != hdr.tensor_count) {
+            throw std::runtime_error("ONRSLIM1 internal canonical layout size mismatch");
+        }
+        if (hdr.payload_bytes != expected_payload_bytes) {
+            throw std::runtime_error("ONRSLIM1 payload_bytes mismatch: got " + std::to_string(hdr.payload_bytes) +
+                                     ", expected " + std::to_string(expected_payload_bytes));
+        }
+        if (hdr.payload_offset > uint64_t(raw_size) ||
+            hdr.payload_bytes != uint64_t(raw_size) - hdr.payload_offset) {
+            throw std::runtime_error("ONRSLIM1 file size mismatch (truncated or trailing bytes)");
+        }
+
+        // Padding between directory end and payload_offset must be strictly all-zero.
+        if (!all_zero_bytes(raw_data + dir_end, size_t(hdr.payload_offset - dir_end))) {
+            throw std::runtime_error("non-zero alignment padding between ONRSLIM1 directory and payload");
+        }
+
+        // SHA-256 of [dir_offset .. payload_offset + payload_bytes) must match hdr.payload_sha256.
+        const size_t hash_len = size_t(hdr.payload_offset + hdr.payload_bytes - hdr.dir_offset);
+        uint8_t calc_payload_sha[32] = {};
+        sha256_bytes(raw_data + hdr.dir_offset, hash_len, calc_payload_sha);
+        if (std::memcmp(calc_payload_sha, hdr.payload_sha256, 32) != 0) {
+            throw std::runtime_error("ONRSLIM1 payload SHA-256 mismatch");
+        }
+
+        // Base DLL payload SHA-256 verification: fail closed on all-zero or mismatch when expected is provided.
+        bool base_sha_checked = false;
+        if (expected_base_payload_sha256 != nullptr) {
+            if (all_zero_bytes(hdr.base_payload_sha256, sizeof hdr.base_payload_sha256)) {
+                throw std::runtime_error("ONRSLIM1 missing base_payload_sha256 (all-zero)");
+            }
+            if (std::memcmp(hdr.base_payload_sha256, expected_base_payload_sha256, 32) != 0) {
+                throw std::runtime_error("ONRSLIM1 base_payload_sha256 mismatch (incompatible base DLL)");
+            }
+            base_sha_checked = true;
+        }
+
+        // Validate every directory entry in exact canonical order, inter-tensor zero-padding,
+        // NaN/Inf absence, and DFN zero-padded rows.
+        const uint8_t* payload_ptr = raw_data + hdr.payload_offset;
+        std::vector<OnrSlimDirEntry> entries;
+        entries.reserve(specs.size());
+        uint64_t prev_end = 0;
+
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const OnrSlimTensorSpec& sp = specs[i];
+            OnrSlimDirEntry de{};
+            std::memcpy(&de, raw_data + hdr.dir_offset + i * sizeof(OnrSlimDirEntry), sizeof de);
+
+            if (de.reserved != 0u) {
+                throw std::runtime_error(std::string("non-zero reserved field in ONRSLIM1 dir entry: ") + sp.name);
+            }
+
+            // Name must be NUL-terminated within 24 bytes with zero trailing garbage after NUL.
+            size_t nlen = 0;
+            while (nlen < sizeof(de.name) && de.name[nlen] != '\0') {
+                const unsigned char ch = static_cast<unsigned char>(de.name[nlen]);
+                if (ch < 0x20u || ch > 0x7Eu) {
+                    throw std::runtime_error("non-ASCII byte in ONRSLIM1 dir entry name");
+                }
+                ++nlen;
+            }
+            if (nlen == 0 || nlen == sizeof(de.name)) {
+                throw std::runtime_error("invalid or unterminated ONRSLIM1 dir entry name");
+            }
+            for (size_t j = nlen; j < sizeof(de.name); ++j) {
+                if (de.name[j] != '\0') {
+                    throw std::runtime_error("trailing garbage after NUL in ONRSLIM1 dir entry name");
+                }
+            }
+            if (std::strcmp(de.name, sp.name) != 0) {
+                throw std::runtime_error(std::string("ONRSLIM1 dir entry ") + std::to_string(i) +
+                                         " name mismatch: got '" + de.name + "', expected '" + sp.name + "'");
+            }
+            if (de.dtype != sp.dtype) {
+                throw std::runtime_error(std::string("ONRSLIM1 dtype mismatch for ") + sp.name);
+            }
+            if (de.rank != sp.rank ||
+                de.dims[0] != sp.dims[0] || de.dims[1] != sp.dims[1] || de.dims[2] != sp.dims[2]) {
+                throw std::runtime_error(std::string("ONRSLIM1 shape mismatch for ") + sp.name);
+            }
+            if ((de.offset_rel & 255ull) != 0ull || de.offset_rel != sp.offset_rel) {
+                throw std::runtime_error(std::string("ONRSLIM1 offset_rel mismatch for ") + sp.name);
+            }
+            if (de.byte_size != sp.byte_size ||
+                de.offset_rel > hdr.payload_bytes ||
+                de.byte_size > hdr.payload_bytes - de.offset_rel) {
+                throw std::runtime_error(std::string("ONRSLIM1 byte_size/bounds mismatch for ") + sp.name);
+            }
+
+            if (de.offset_rel < prev_end) {
+                throw std::runtime_error(std::string("ONRSLIM1 overlapping tensor payload at ") + sp.name);
+            }
+            if (!all_zero_bytes(payload_ptr + prev_end, size_t(de.offset_rel - prev_end))) {
+                throw std::runtime_error(std::string("non-zero inter-tensor alignment padding before ") + sp.name);
+            }
+            prev_end = de.offset_rel + de.byte_size;
+
+            const uint8_t* tdata = payload_ptr + de.offset_rel;
+            if (de.dtype == kSlimDtypeE4M3FN) {
+                for (uint64_t b = 0; b < de.byte_size; ++b) {
+                    if ((tdata[b] & 0x7Fu) == 0x7Fu) {
+                        throw std::runtime_error(std::string("OCP E4M3FN NaN code detected in ") + sp.name);
+                    }
+                }
+            } else if (de.dtype == kSlimDtypeFP16) {
+                for (uint64_t b = 0; b < de.byte_size; b += 2) {
+                    const uint16_t u = uint16_t(tdata[b]) | (uint16_t(tdata[b + 1]) << 8);
+                    if ((u & 0x7C00u) == 0x7C00u) {
+                        throw std::runtime_error(std::string("IEEE FP16 NaN/Inf detected in ") + sp.name);
+                    }
+                }
+            } else {
+                throw std::runtime_error(std::string("unsupported ONRSLIM1 dtype for ") + sp.name);
+            }
+
+            if (sp.active_rows > 0u) {
+                const uint64_t active_bytes = uint64_t(sp.active_rows) * uint64_t(sp.row_bytes);
+                if (active_bytes > de.byte_size ||
+                    !all_zero_bytes(tdata + active_bytes, size_t(de.byte_size - active_bytes))) {
+                    throw std::runtime_error(std::string("non-zero DFN padding rows in ") + sp.name);
+                }
+            }
+
+            entries.push_back(de);
+        }
+
+        if (prev_end != hdr.payload_bytes) {
+            throw std::runtime_error("ONRSLIM1 payload_bytes does not match end of final tensor");
+        }
+
+        OnrSlimWeights tmp{};
+        tmp.header = hdr;
+        tmp.entries = std::move(entries);
+        tmp.payload.assign(payload_ptr, payload_ptr + size_t(hdr.payload_bytes));
+        tmp.profile_tag.assign(hdr.profile_tag, tag_len);
+        tmp.payload_sha256_hex = hex_encode(hdr.payload_sha256, 32);
+        sha256_bytes(raw_data, raw_size, tmp.file_sha256);
+        tmp.file_sha256_hex = hex_encode(tmp.file_sha256, 32);
+        tmp.lf_on = lf_on;
+        tmp.base_sha_checked = base_sha_checked;
+
+        out = std::move(tmp);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool load_onrslim1(const std::wstring& path,
+                   OnrSlimWeights& out,
+                   std::string& err,
+                   const uint8_t* expected_base_payload_sha256) {
+    try {
+        std::error_code ec;
+        const std::filesystem::path p(path);
+        const uint64_t fsz = std::filesystem::file_size(p, ec);
+        if (ec) {
+            err = "cannot stat ONRSLIM1 file";
+            return false;
+        }
+        constexpr uint64_t kMaxOnrSlimBytes = 16ull * 1024ull * 1024ull;
+        if (fsz < sizeof(OnrSlimHeader) || fsz > kMaxOnrSlimBytes) {
+            err = "ONRSLIM1 file size out of valid bounds (" + std::to_string(fsz) + " B)";
+            return false;
+        }
+        std::ifstream f(p, std::ios::binary);
+        if (!f) {
+            err = "cannot open ONRSLIM1 file";
+            return false;
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(fsz));
+        f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+        if (!f || size_t(f.gcount()) != raw.size()) {
+            err = "short read on ONRSLIM1 file";
+            return false;
+        }
+        return parse_onrslim1(raw.data(), raw.size(), out, err, expected_base_payload_sha256);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
