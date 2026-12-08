@@ -901,4 +901,16 @@ void flush_pending_font() {
     }
 }
 
+bool request_reinit_upscalers() {
+    try {
+        if (!g_active.load(std::memory_order_acquire)) return false;
+        const OptiPluginApi* api = g_api;
+        OptiPlugin* plugin = g_plugin;
+        if (!api || !plugin || !OPTI_API_HAS(api, ReInitUpscalers)) return false;
+        return api->ReInitUpscalers(plugin);
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace openrr::pe::opti_plugin

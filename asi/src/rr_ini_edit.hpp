@@ -36,7 +36,10 @@ public:
             writable_ = true;
             return Refresh::Missing;
         }
-        const uint64_t s = (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
+        const std::pair<uint64_t, uint64_t> s{
+            (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime,
+            (uint64_t(d.nFileSizeHigh) << 32) | d.nFileSizeLow,
+        };
         if (s == stamp_) {
             writable_ = true;
             return Refresh::Ready;
@@ -249,10 +252,13 @@ public:
         dirty_ = false;
         WIN32_FILE_ATTRIBUTE_DATA d{};
         if (openrr::u8::attributes_ex(p_u8, &d))
-            stamp_ = (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
+            stamp_ = std::pair<uint64_t, uint64_t>{
+                (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime,
+                (uint64_t(d.nFileSizeHigh) << 32) | d.nFileSizeLow,
+            };
         else
             stamp_.reset();
-        if (notify_config) openrr::pe::touch_config();
+        if (notify_config) openrr::pe::notify_internal_save(p_u8);
         return true;
     }
 
@@ -268,7 +274,7 @@ private:
 
     std::filesystem::path path_;
     std::string text_;
-    std::optional<uint64_t> stamp_;
+    std::optional<std::pair<uint64_t, uint64_t>> stamp_;
     bool crlf_ = true;
     bool dirty_ = false;
     bool writable_ = false;

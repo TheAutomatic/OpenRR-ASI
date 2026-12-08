@@ -1823,6 +1823,13 @@ struct RrContext {
     bool ngx_hw_depth = true;
     int roughness_packed = -1;
     int mode_applied = -1;
+    int preset_applied = -1;
+    bool capture_enabled_applied = false;
+    std::string capture_dir_applied;
+    int capture_frames_applied = 16;
+    int capture_ref_applied = 1;
+    std::string capture_hotkey_applied;
+    uint64_t reinit_requested_reload_seq = 0;
     uint64_t frame_count = 0;
     uint32_t unknown_streak = 0;
     openrr::pe::HistoryResetTracker history_reset{};
@@ -1841,6 +1848,95 @@ std::unordered_map<unsigned int, std::unique_ptr<RrContext>> g_d3d12_rr;
 std::unordered_map<unsigned int, std::unique_ptr<RrContext>> g_vk_rr;
 std::atomic<int> g_ngx_hw_depth{-1};
 std::atomic<int> g_ngx_roughness_packed{-1};
+
+void apply_capture_config(const openrr::pe::Config& cfg) {
+    onr::CaptureConfig cap_cfg{};
+    cap_cfg.enabled = cfg.capture_enabled;
+    cap_cfg.dir = cfg.capture_dir;
+    cap_cfg.frames = cfg.capture_frames;
+    cap_cfg.ref_mode = cfg.capture_ref;
+    cap_cfg.hotkey = cfg.capture_hotkey;
+    onr::set_capture_log_cb([](const char* msg) {
+        if (!msg || !*msg) return;
+        std::string s(msg);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!s.empty()) log("%s", s.c_str());
+    });
+    onr::set_capture_config(cap_cfg);
+    if (cap_cfg.enabled) {
+        const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
+        const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
+        if (hk.used_fallback) {
+            log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                cap_cfg.hotkey.c_str(), hk.canonical.c_str());
+        }
+        log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+            hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
+    }
+}
+
+void record_applied_config(RrContext& ctx, const openrr::pe::Config& cfg, uint32_t created_preset) {
+    ctx.mode_applied = cfg.mode;
+    ctx.preset_applied = int(created_preset);
+    ctx.capture_enabled_applied = cfg.capture_enabled;
+    ctx.capture_dir_applied = cfg.capture_dir;
+    ctx.capture_frames_applied = cfg.capture_frames;
+    ctx.capture_ref_applied = cfg.capture_ref;
+    ctx.capture_hotkey_applied = cfg.capture_hotkey;
+    ctx.reinit_requested_reload_seq = openrr::pe::config_external_reload_seq();
+}
+
+struct DeferredReinitTrigger {
+    bool requested = false;
+    ~DeferredReinitTrigger() {
+        if (requested && openrr::pe::opti_plugin::request_reinit_upscalers()) {
+            log("[OtterRR] triggered ReInitUpscalers after OtterRR.ini reload");
+        }
+    }
+};
+
+void sync_runtime_config(RrContext& ctx, bool& out_request_reinit) {
+    const openrr::pe::Config cfg = openrr::pe::current_config();
+    const uint64_t ext_seq = openrr::pe::config_external_reload_seq();
+    bool need_reinit = false;
+    if (cfg.mode != ctx.mode_applied) {
+        ctx.mode_applied = cfg.mode;
+        OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
+        if (cfg.preset != ONR_RR_PRESET_FULL || ctx.preset_applied != ONR_RR_PRESET_FULL) {
+            need_reinit = true;
+        }
+    }
+    const int desired_preset = (cfg.mode == 0) ? int(ONR_RR_PRESET_FULL) : cfg.preset;
+    if (desired_preset != ctx.preset_applied) {
+        need_reinit = true;
+    }
+    const bool cap_changed =
+        cfg.capture_enabled != ctx.capture_enabled_applied ||
+        cfg.capture_dir != ctx.capture_dir_applied ||
+        cfg.capture_frames != ctx.capture_frames_applied ||
+        cfg.capture_ref != ctx.capture_ref_applied ||
+        cfg.capture_hotkey != ctx.capture_hotkey_applied;
+    const bool cap_busy = (cap_changed || need_reinit) && (OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0);
+    if (cap_changed) {
+        need_reinit = true;
+        if (!cap_busy) {
+            apply_capture_config(cfg);
+            ctx.capture_enabled_applied = cfg.capture_enabled;
+            ctx.capture_dir_applied = cfg.capture_dir;
+            ctx.capture_frames_applied = cfg.capture_frames;
+            ctx.capture_ref_applied = cfg.capture_ref;
+            ctx.capture_hotkey_applied = cfg.capture_hotkey;
+        }
+    }
+    if (need_reinit) {
+        if (ext_seq != 0 && ctx.reinit_requested_reload_seq != ext_seq && !cap_busy) {
+            ctx.reinit_requested_reload_seq = ext_seq;
+            out_request_reinit = true;
+        }
+    } else if (ext_seq != 0) {
+        ctx.reinit_requested_reload_seq = ext_seq;
+    }
+}
 
 void apply_create_params(RrContext& ctx, const RrCreateParams& create) {
     ctx.max_render_w = create.max_render_w;
@@ -2596,31 +2692,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
 
     openrr::pe::vulkan_entry_points();
-    {
-        onr::CaptureConfig cap_cfg{};
-        cap_cfg.enabled = cfg.capture_enabled;
-        cap_cfg.dir = cfg.capture_dir;
-        cap_cfg.frames = cfg.capture_frames;
-        cap_cfg.ref_mode = cfg.capture_ref;
-        cap_cfg.hotkey = cfg.capture_hotkey;
-        onr::set_capture_log_cb([](const char* msg) {
-            if (!msg || !*msg) return;
-            std::string s(msg);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-            if (!s.empty()) log("%s", s.c_str());
-        });
-        onr::set_capture_config(cap_cfg);
-        if (cap_cfg.enabled) {
-            const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
-            const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
-            if (hk.used_fallback) {
-                log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
-                    cap_cfg.hotkey.c_str(), hk.canonical.c_str());
-            }
-            log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
-                hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
-        }
-    }
+    apply_capture_config(cfg);
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;
@@ -2654,7 +2726,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     } cleanup{ctx.get()};
     ctx->holder->ctx = ctx->runtime_ctx;
 
-    ctx->mode_applied = cfg.mode;
+    record_applied_config(*ctx, cfg, ci.preset);
     OnrRrSetFastMode(ctx->runtime_ctx, cfg.mode);
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);
@@ -2708,7 +2780,7 @@ std::atomic<uint64_t> g_d3d_skipped_frames{0};
 
 NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
                                            RrContext& ctx, openrr::pe::vkd3d::InteropSession& session,
-                                           std::unique_lock<std::mutex> lock) {
+                                           std::unique_lock<std::mutex> lock, bool& out_request_reinit) {
     if (!cmd || !params || !ctx.runtime_ctx || !g_api5.RecordVk) {
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
@@ -2755,11 +2827,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
         }
     }
 
-    const openrr::pe::Config cfg = openrr::pe::current_config();
-    if (cfg.mode != ctx.mode_applied) {
-        ctx.mode_applied = cfg.mode;
-        OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
-    }
+    sync_runtime_config(ctx, out_request_reinit);
 
     const auto interop_resolved = openrr::pe::resolve_direct_state_cmd(cmd);
     ID3D12GraphicsCommandList* interop_cmd = interop_resolved.state_cl;
@@ -2803,6 +2871,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                                    NVSDK_NGX_Parameter* params) {
     if (!handle) return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
+    DeferredReinitTrigger reinit_trigger{};
     std::unique_lock<std::mutex> lock(g_ctx_mutex);
     auto it = g_d3d12_rr.find(handle->Id);
     if (it == g_d3d12_rr.end()) {
@@ -2810,18 +2879,14 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     }
     if (auto vit = g_vkd3d_sessions.find(handle->Id); vit != g_vkd3d_sessions.end() && vit->second) {
         auto sess = vit->second;
-        return evaluate_vkd3d_interop_rr(cmd, params, *it->second, *sess, std::move(lock));
+        return evaluate_vkd3d_interop_rr(cmd, params, *it->second, *sess, std::move(lock), reinit_trigger.requested);
     }
     if (!cmd || !params) return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     openrr::pe::watchdog::beat();
 
     RrContext& ctx = *it->second;
-    const openrr::pe::Config cfg = openrr::pe::current_config();
-    if (cfg.mode != ctx.mode_applied) {
-        ctx.mode_applied = cfg.mode;
-        OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
-    }
+    sync_runtime_config(ctx, reinit_trigger.requested);
 
     OnrRrFrame frame{};
     if (!fill_d3d12_frame(ctx, *params, frame)) {
@@ -3265,31 +3330,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
 
     openrr::pe::vulkan_entry_points();
-    {
-        onr::CaptureConfig cap_cfg{};
-        cap_cfg.enabled = cfg.capture_enabled;
-        cap_cfg.dir = cfg.capture_dir;
-        cap_cfg.frames = cfg.capture_frames;
-        cap_cfg.ref_mode = cfg.capture_ref;
-        cap_cfg.hotkey = cfg.capture_hotkey;
-        onr::set_capture_log_cb([](const char* msg) {
-            if (!msg || !*msg) return;
-            std::string s(msg);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-            if (!s.empty()) log("%s", s.c_str());
-        });
-        onr::set_capture_config(cap_cfg);
-        if (cap_cfg.enabled) {
-            const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
-            const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
-            if (hk.used_fallback) {
-                log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
-                    cap_cfg.hotkey.c_str(), hk.canonical.c_str());
-            }
-            log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
-                hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
-        }
-    }
+    apply_capture_config(cfg);
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;
@@ -3321,7 +3362,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         }
     } cleanup{ctx.get()};
 
-    ctx->mode_applied = cfg.mode;
+    record_applied_config(*ctx, cfg, ci.preset);
     OnrRrSetFastMode(ctx->runtime_ctx, cfg.mode);
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);
@@ -3379,6 +3420,7 @@ std::atomic<uint64_t> g_vk_skipped_frames{0};
 
 NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* handle, NVSDK_NGX_Parameter* params) {
     if (!handle) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    DeferredReinitTrigger reinit_trigger{};
     std::unique_lock<std::mutex> lock(g_ctx_mutex);
     auto it = g_vk_rr.find(handle->Id);
     if (it == g_vk_rr.end()) {
@@ -3389,11 +3431,7 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
     openrr::pe::watchdog::beat();
 
     RrContext& ctx = *it->second;
-    const openrr::pe::Config cfg = openrr::pe::current_config();
-    if (cfg.mode != ctx.mode_applied) {
-        ctx.mode_applied = cfg.mode;
-        OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
-    }
+    sync_runtime_config(ctx, reinit_trigger.requested);
 
     OnrRrFrame frame{};
     if (!fill_vk_frame(ctx, *params, frame)) return NVSDK_NGX_Result_Fail;

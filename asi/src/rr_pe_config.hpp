@@ -9,6 +9,7 @@ namespace openrr::pe {
 
 struct Config {
     bool enabled = true;
+    std::string language;                          // empty (English), or stem of OtterRR\lang\<name>.txt
     std::string backend = "auto";                  // auto, d3d12, vulkan
     std::string coexist_split = "auto";            // auto, off
     int mode = 1;                                  // 0 fidelity (alias: legacy), 1 standard (old fast/2 migrates to standard + performance)
@@ -42,9 +43,13 @@ const char* performance_preset_key(int level);
 // Ensure OtterRR.ini exists in folder (writes default template if neither OtterRR.ini nor legacy openrr-amd.ini exists).
 void restore_ini(const std::string& folder);
 
-// Read OtterRR.ini (falling back to legacy openrr-amd.ini if OtterRR.ini does not exist; cached by file timestamp; force reload via touch_config()).
+// Read OtterRR.ini (falling back to legacy openrr-amd.ini if OtterRR.ini does not exist; cached by (mtime, size) and polled at most every 500 ms).
 Config load_config_file(const std::string& path);
 Config current_config();
 void touch_config();
+// Refresh cached config and (mtime, size) stamp after an internal UI save so self-writes never trigger an external reload event.
+void notify_internal_save(const std::string& path);
+// Monotonic counter incremented only when an external edit reloads OtterRR.ini / openrr-amd.ini with effective setting changes.
+uint64_t config_external_reload_seq();
 
 } // namespace openrr::pe

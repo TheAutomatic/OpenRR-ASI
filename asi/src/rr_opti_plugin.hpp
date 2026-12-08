@@ -15,4 +15,7 @@ bool init(const OptiPluginApi* api, OptiPlugin* plugin, OptiGetProcFn provider_g
 // Re-applies a pending [Menu] TTFFontPath write on process exit if OptiScaler's Save INI overwrote it.
 void flush_pending_font();
 
+// Trigger OptiScaler's ReInitUpscalers callback (same path as the UI panel); safe from any thread.
+bool request_reinit_upscalers();
+
 } // namespace openrr::pe::opti_plugin

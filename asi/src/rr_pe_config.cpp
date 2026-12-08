@@ -50,17 +50,58 @@ float clamp_float(const std::string& v, float lo, float hi, float def) {
     return std::isnan(x) ? def : std::clamp(x, lo, hi);
 }
 
-std::optional<uint64_t> stamp_of(const std::string& path) {
+struct FileStamp {
+    uint64_t mtime = 0;
+    uint64_t size = 0;
+    bool operator==(const FileStamp& o) const { return mtime == o.mtime && size == o.size; }
+    bool operator!=(const FileStamp& o) const { return !(*this == o); }
+};
+
+enum class StampState { Present, Missing, TransientError };
+
+struct StampProbe {
+    StampState state = StampState::Missing;
+    FileStamp stamp{};
+};
+
+StampProbe probe_stamp(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!openrr::u8::attributes_ex(path.c_str(), &data)) return std::nullopt;
-    return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+    if (openrr::u8::attributes_ex(path.c_str(), &data)) {
+        return {
+            StampState::Present,
+            FileStamp{
+                (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime,
+                (uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow,
+            },
+        };
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return {StampState::Missing, {}};
+    }
+    return {StampState::TransientError, {}};
+}
+
+std::string normalize_cmp_path(std::string p) {
+    for (char& c : p) {
+        if (c == '/') c = '\\';
+        else c = char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return p;
+}
+
+std::string basename_of(const std::string& p) {
+    const size_t pos = p.find_last_of("\\/");
+    return pos == std::string::npos ? p : p.substr(pos + 1);
 }
 
 std::mutex g_cfg_mutex;
 std::string g_cfg_path;
-std::optional<uint64_t> g_cfg_stamp;
+std::optional<FileStamp> g_cfg_stamp;
 ULONGLONG g_cfg_checked_ms = 0;
 bool g_cfg_dirty = true;
+bool g_cfg_initialized = false;
+uint64_t g_cfg_external_reload_seq = 0;
 Config g_cfg{};
 
 const char kDefaultIni[] =
@@ -86,7 +127,7 @@ const char kDefaultIni[] =
     ";   standard = Recommended fast pipeline (unlocks Performance Preset below; alias: new)\n"
     ";   fidelity = Full unpruned reference kernels (highest quality, slower; disables Performance Preset; alias: legacy)\n"
     "Mode = standard\n\n"
-    "; Standard-mode performance preset (ignored in Fidelity mode; INI edits take effect on Re-init Upscaler or game restart):\n"
+    "; Standard-mode performance preset (ignored in Fidelity mode; external OtterRR.ini edits auto-reload within ~0.5 s):\n"
     ";   full              = Stock DLL weights, full spatial execution (~9.48 ms @ 4KQ, +0 MB)\n"
     ";   quality           = Distilled Q3c + Mode 5 L4+L5 (~9.36 ms, +0 MB; 0-step fallback if patch missing)\n"
     ";   balanced          = Distilled P3-1 + 4-Dec HeadFA + Mode 5 L4+L5 (~9.06 ms, +0 MB, default)\n"
@@ -115,7 +156,7 @@ const char kDefaultIni[] =
     ";\n"
     "; Usage & Recommended Capture Habits (for users or AI assistants):\n"
     "; 使用方式与推荐录制习惯（方便用户或对方的 AI 直接按规范配置）：\n"
-    ";   1. Enable / 开启：取消下方 [Debug] 与各行前面的分号 `;` 并重启游戏；录完请重新注释或删除。\n"
+    ";   1. Enable / 开启：取消下方 [Debug] 与各行前面的分号 `;` 并保存（支持约 0.5 秒自动热重载，亦可在菜单点 Re-init Upscaler 或重启生效）；录完请重新注释或删除。\n"
     ";   2. Resolution / 分辨率：强烈建议将游戏设为 1080p 输出 + DLSS Quality（720p 渲染），\n"
     ";      除非明确要求复现 4K 问题，否则不要选 4K（4K 单段体积大 4 倍）。\n"
     ";      Set game to 1080p output + DLSS Quality (720p render); avoid 4K unless specifically requested.\n"
@@ -130,10 +171,10 @@ const char kDefaultIni[] =
     ";      若留空或填 auto，自动保存在 %LOCALAPPDATA%\\OpenRR\\captures\\<游戏进程名>\\。\n"
     ";      Never point into the game install folder; empty/auto saves to %LOCALAPPDATA%\\OpenRR\\captures\\<ExeName>\\.\n"
     ";   6. Mode & Preset / 模式与档位：采集训练语料时务必在 [OtterRR] 设为 Mode = standard（不要用 fidelity/legacy）且 Preset = full\n"
-    ";      （手动修改 Preset 后需在 OptiScaler 菜单点 Re-init Upscaler 或重启游戏生效）；\n"
+    ";      （保存 OtterRR.ini 后约 0.5 秒自动热重载生效，亦可手动点击 Re-init Upscaler）；\n"
     ";      若是报 bug / 复现花屏，则保持出问题的档位录制即可（.onrcap 文件头会自动记录当前模式与档位）。\n"
     ";      For training captures, ALWAYS set Mode = standard (NOT fidelity/legacy) and Preset = full in [OtterRR]\n"
-    ";      (INI Preset edits take effect on Re-init Upscaler or game restart);\n"
+    ";      (external OtterRR.ini edits auto-reload within ~0.5 s, or click Re-init Upscaler);\n"
     ";      for bug reports, keep the mode/preset where the artifact occurs (.onrcap headers record active mode & preset).\n"
     "; ============================================================================\n"
     ";[Debug]\n"
@@ -147,6 +188,7 @@ void apply_main_key(Config& c, const std::string& key, const std::string& val,
                     bool& legacy_fast_mode_seen, bool& preset_explicit) {
     const std::string lval = lower(val);
     if (key == "enabled") { if (auto b = parse_bool(val)) c.enabled = *b; }
+    else if (key == "language") { c.language = val; }
     else if (key == "backend") {
         if (lval == "auto" || lval == "d3d12" || lval == "vulkan") c.backend = lval;
     }
@@ -182,15 +224,52 @@ void apply_main_key(Config& c, const std::string& key, const std::string& val,
     else if (key == "uselayeropacityandmotion") { if (auto b = parse_bool(val)) c.use_layer_opacity_and_motion = *b; }
 }
 
-std::optional<Config> load_file(const std::string& path) {
+enum class LoadStatus { Ok, ReadFailed, TransientInvalid };
+
+LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_syntax) {
     Config c{};
-    FILE* f = openrr::u8::fopen(path.c_str(), "rb");
-    if (!f) return std::nullopt;
+    // Share read-only so concurrent non-atomic editor writes fail closed instead of returning a truncated prefix.
+    const HANDLE h = openrr::u8::create_file(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return LoadStatus::ReadFailed;
     std::string raw;
     char buf[4096];
-    for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, got);
-    std::fclose(f);
+    DWORD got = 0;
+    bool read_ok = true;
+    while ((read_ok = (ReadFile(h, buf, sizeof buf, &got, nullptr) != 0)) && got > 0) {
+        raw.append(buf, got);
+    }
+    CloseHandle(h);
+    if (!read_ok) return LoadStatus::ReadFailed;
     openrr::u8::decode_ini_text(raw);
+
+    if (strict_syntax) {
+        bool has_any_non_ws = false;
+        for (unsigned char ch : raw) {
+            if (!std::isspace(ch)) { has_any_non_ws = true; break; }
+        }
+        if (!has_any_non_ws) return LoadStatus::TransientInvalid;
+        for (size_t at = 0; at < raw.size();) {
+            const size_t eol = raw.find('\n', at);
+            std::string t = raw.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+            at = eol == std::string::npos ? raw.size() : eol + 1;
+            openrr::u8::strip_ini_comment(t);
+            t = trim(t);
+            if (t.empty()) continue;
+            if (t.front() == '[') {
+                const auto e = t.find(']');
+                if (e == std::string::npos || trim(t.substr(1, e - 1)).empty()) {
+                    return LoadStatus::TransientInvalid;
+                }
+                continue;
+            }
+            const auto eq = t.find('=');
+            if (eq == std::string::npos || trim(t.substr(0, eq)).empty()) {
+                return LoadStatus::TransientInvalid;
+            }
+        }
+    }
+
     std::string section;
     bool legacy_fast_mode_seen = false;
     bool preset_explicit = false;
@@ -239,7 +318,46 @@ std::optional<Config> load_file(const std::string& path) {
     if (legacy_fast_mode_seen && !preset_explicit) {
         c.preset = 3; // Seamless migration: legacy Mode=fast -> Standard + Performance
     }
-    return c;
+    out = std::move(c);
+    return LoadStatus::Ok;
+}
+
+std::string describe_effective_diff(const Config& a, const Config& b) {
+    std::string out;
+    auto add = [&](const std::string& item) {
+        if (!out.empty()) out += ", ";
+        out += item;
+    };
+    if (a.enabled != b.enabled) add(std::string("Enabled=") + (b.enabled ? "true" : "false"));
+    if (a.mode != b.mode) add(std::string("Mode=") + (b.mode == 0 ? "fidelity" : "standard"));
+    if (a.preset != b.preset) add(std::string("Preset=") + performance_preset_key(b.preset));
+    if (a.language != b.language) add(std::string("Language=") + (b.language.empty() ? "English" : b.language));
+    if (a.backend != b.backend) add("Backend=" + b.backend);
+    if (a.coexist_split != b.coexist_split) add("CoexistSplit=" + b.coexist_split);
+    if (a.vk_input_layout != b.vk_input_layout) add("VkInputLayout=" + b.vk_input_layout);
+    if (a.hardware_depth != b.hardware_depth) {
+        add(std::string("HardwareDepth=") +
+            (!b.hardware_depth.has_value() ? "auto" : (*b.hardware_depth ? "true" : "false")));
+    }
+    const bool guides_changed =
+        a.use_disocclusion_mask != b.use_disocclusion_mask ||
+        a.invert_disocclusion_mask != b.invert_disocclusion_mask ||
+        a.clamp_disocclusion_mask != b.clamp_disocclusion_mask ||
+        std::fabs(a.disocclusion_mask_scale - b.disocclusion_mask_scale) > 1e-4f ||
+        a.use_sss_guide != b.use_sss_guide ||
+        a.use_responsivity_mask != b.use_responsivity_mask ||
+        a.use_color_before_transparency != b.use_color_before_transparency ||
+        a.use_depth_of_field_guide != b.use_depth_of_field_guide ||
+        a.use_reflection_motion_vectors != b.use_reflection_motion_vectors ||
+        a.use_layer_opacity_and_motion != b.use_layer_opacity_and_motion;
+    if (guides_changed) add("Guides=updated");
+    if (a.capture_enabled != b.capture_enabled || a.capture_dir != b.capture_dir ||
+        a.capture_frames != b.capture_frames || a.capture_ref != b.capture_ref ||
+        a.capture_hotkey != b.capture_hotkey) {
+        add(std::string("Capture=") + (b.capture_enabled ? "on" : "off") +
+            "[" + b.capture_hotkey + "," + std::to_string(b.capture_frames) + "f]");
+    }
+    return out;
 }
 
 } // namespace
@@ -273,7 +391,9 @@ const char* performance_preset_key(int level) {
 }
 
 Config load_config_file(const std::string& path) {
-    return load_file(path).value_or(Config{});
+    Config c{};
+    if (load_file_checked(path, c, /*strict_syntax=*/false) == LoadStatus::Ok) return c;
+    return Config{};
 }
 
 void restore_ini(const std::string& folder) {
@@ -297,10 +417,43 @@ void touch_config() {
     g_cfg_dirty = true;
 }
 
+void notify_internal_save(const std::string& path) {
+    const std::string folder = module_folder();
+    const std::string prefix = folder.empty() ? std::string() : folder + "\\";
+    const std::string primary = prefix + "OtterRR.ini";
+    const std::string legacy = prefix + "openrr-amd.ini";
+    const std::string norm_in = normalize_cmp_path(path);
+    if (norm_in != normalize_cmp_path(primary) && norm_in != normalize_cmp_path(legacy)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    const StampProbe probe = probe_stamp(path);
+    if (probe.state != StampState::Present) {
+        g_cfg_dirty = true;
+        return;
+    }
+    Config parsed{};
+    if (load_file_checked(path, parsed, /*strict_syntax=*/false) != LoadStatus::Ok) {
+        g_cfg_dirty = true;
+        return;
+    }
+    g_cfg = std::move(parsed);
+    g_cfg_path = path;
+    g_cfg_stamp = probe.stamp;
+    g_cfg_checked_ms = GetTickCount64();
+    g_cfg_dirty = false;
+    g_cfg_initialized = true;
+}
+
+uint64_t config_external_reload_seq() {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    return g_cfg_external_reload_seq;
+}
+
 Config current_config() {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     const ULONGLONG now = GetTickCount64();
-    if (!g_cfg_dirty && g_cfg_checked_ms && now - g_cfg_checked_ms < 500) {
+    if (!g_cfg_dirty && g_cfg_checked_ms && now >= g_cfg_checked_ms && (now - g_cfg_checked_ms) < 500) {
         return g_cfg;
     }
     g_cfg_checked_ms = now;
@@ -309,20 +462,58 @@ Config current_config() {
     const std::string primary = prefix + "OtterRR.ini";
     const std::string legacy = prefix + "openrr-amd.ini";
     std::string path = primary;
-    auto st = stamp_of(primary);
-    if (!st) {
-        if (auto legacy_st = stamp_of(legacy)) {
+    std::optional<FileStamp> st;
+    const StampProbe primary_probe = probe_stamp(primary);
+    if (primary_probe.state == StampState::TransientError) {
+        // Keep cached config on transient OS stat error (e.g. ERROR_SHARING_VIOLATION / ACCESS_DENIED / DELETE_PENDING).
+        return g_cfg;
+    }
+    if (primary_probe.state == StampState::Present) {
+        st = primary_probe.stamp;
+    } else {
+        const StampProbe legacy_probe = probe_stamp(legacy);
+        if (legacy_probe.state == StampState::TransientError) {
+            return g_cfg;
+        }
+        if (legacy_probe.state == StampState::Present) {
             path = legacy;
-            st = legacy_st;
+            st = legacy_probe.stamp;
         }
     }
-    if (g_cfg_dirty || path != g_cfg_path || st != g_cfg_stamp) {
-        auto cfg = load_file(path);
-        if (!cfg && st) return g_cfg;
-        g_cfg = std::move(cfg).value_or(Config{});
+    if (g_cfg_dirty || !g_cfg_initialized || path != g_cfg_path || st != g_cfg_stamp) {
+        const Config prev_cfg = g_cfg;
+        const bool was_init = g_cfg_initialized;
+        if (!st) {
+            Config def_cfg{};
+            const std::string diff = was_init ? describe_effective_diff(prev_cfg, def_cfg) : std::string();
+            g_cfg = std::move(def_cfg);
+            g_cfg_path = path;
+            g_cfg_stamp = std::nullopt;
+            g_cfg_dirty = false;
+            g_cfg_initialized = true;
+            if (was_init && !diff.empty()) {
+                ++g_cfg_external_reload_seq;
+                log("[OtterRR] config reloaded from %s (restored defaults: %s)",
+                    basename_of(path).c_str(), diff.c_str());
+            }
+            return g_cfg;
+        }
+        Config next_cfg{};
+        const LoadStatus status = load_file_checked(path, next_cfg, /*strict_syntax=*/was_init);
+        if (status != LoadStatus::Ok) {
+            // Keep last known good config on concurrent lock or transient empty/malformed editor write.
+            return g_cfg;
+        }
+        const std::string diff = was_init ? describe_effective_diff(prev_cfg, next_cfg) : std::string();
+        g_cfg = std::move(next_cfg);
         g_cfg_path = path;
         g_cfg_stamp = st;
         g_cfg_dirty = false;
+        g_cfg_initialized = true;
+        if (was_init && !diff.empty()) {
+            ++g_cfg_external_reload_seq;
+            log("[OtterRR] config reloaded from %s (%s)", basename_of(path).c_str(), diff.c_str());
+        }
     }
     return g_cfg;
 }

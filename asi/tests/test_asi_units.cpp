@@ -538,6 +538,221 @@ static int test_config_open_failure() {
     return 0;
 }
 
+static int test_config_hot_reload() {
+    namespace fs = std::filesystem;
+    using openrr::pe::config_external_reload_seq;
+    using openrr::pe::current_config;
+    using openrr::pe::module_folder;
+    using openrr::pe::touch_config;
+
+    const fs::path folder = openrr::u8::path(module_folder());
+    const fs::path path = folder / L"OtterRR.ini";
+    const fs::path legacy_path = folder / L"openrr-amd.ini";
+    const std::wstring backup = (folder / L"OtterRR.ini.hotreload.bak").wstring();
+    const std::wstring legacy_backup = (folder / L"openrr-amd.ini.hotreload.bak").wstring();
+    DeleteFileW(backup.c_str());
+    DeleteFileW(legacy_backup.c_str());
+    const bool had_ini = fs::exists(path);
+    const bool had_legacy = fs::exists(legacy_path);
+    if (had_ini && !MoveFileW(path.c_str(), backup.c_str())) {
+        std::fprintf(stderr, "FAIL: hot-reload test could not back up OtterRR.ini\n");
+        return 1;
+    }
+    if (had_legacy && !MoveFileW(legacy_path.c_str(), legacy_backup.c_str())) {
+        if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+        std::fprintf(stderr, "FAIL: hot-reload test could not back up openrr-amd.ini\n");
+        return 1;
+    }
+    struct Restore {
+        const fs::path& path;
+        const std::wstring& backup;
+        bool had_ini;
+        const fs::path& legacy_path;
+        const std::wstring& legacy_backup;
+        bool had_legacy;
+        ~Restore() {
+            DeleteFileW(path.c_str());
+            DeleteFileW(legacy_path.c_str());
+            if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+            if (had_legacy) MoveFileW(legacy_backup.c_str(), legacy_path.c_str());
+            touch_config();
+            (void)current_config();
+        }
+    } restore{path, backup, had_ini, legacy_path, legacy_backup, had_legacy};
+
+    auto write_text = [](const fs::path& p, const std::string& content) -> bool {
+        FILE* f = openrr::u8::fopen(openrr::u8::text(p).c_str(), "wb");
+        if (!f) return false;
+        const bool ok = content.empty() || std::fwrite(content.data(), 1, content.size(), f) == content.size();
+        std::fclose(f);
+        return ok;
+    };
+
+    // 1. Seed initial OtterRR.ini
+    if (!write_text(path, "[OtterRR]\nEnabled = true\nMode = standard\nPreset = balanced\nLanguage = English\n")) {
+        std::fprintf(stderr, "FAIL: hot-reload test could not seed OtterRR.ini\n");
+        return 1;
+    }
+    touch_config();
+    const auto c0 = current_config();
+    const uint64_t seq0 = config_external_reload_seq();
+    if (!c0.enabled || c0.mode != 1 || c0.preset != 2 || c0.language != "English") {
+        std::fprintf(stderr, "FAIL: hot-reload initial config mismatch\n");
+        return 1;
+    }
+
+    // 2. External edit: Preset + Mode + Enabled + Language + Capture (verify 500ms throttle + reload)
+    if (!write_text(path,
+                    "[OtterRR]\nEnabled = false\nMode = fidelity\nPreset = ultra_performance\nLanguage = zh-CN\n"
+                    "[Debug]\nCaptureEnabled = true\nCaptureFrames = 36\nCaptureHotkey = F11\n")) {
+        std::fprintf(stderr, "FAIL: hot-reload test could not write external edit\n");
+        return 1;
+    }
+    // Immediate read within 500ms stays cached (0 disk stat overhead)
+    const auto c_throttled = current_config();
+    if (c_throttled.preset != 2 || config_external_reload_seq() != seq0) {
+        std::fprintf(stderr, "FAIL: hot-reload did not throttle within 500ms window\n");
+        return 1;
+    }
+    Sleep(520);
+    const auto c1 = current_config();
+    const uint64_t seq1 = config_external_reload_seq();
+    if (c1.enabled || c1.mode != 0 || c1.preset != 4 || c1.language != "zh-CN" ||
+        !c1.capture_enabled || c1.capture_frames != 36 || c1.capture_hotkey != "F11" ||
+        seq1 != seq0 + 1) {
+        std::fprintf(stderr, "FAIL: external OtterRR.ini reload failed (en=%d mode=%d preset=%d lang=%s cap=%d/%d/%s seq=%llu/%llu)\n",
+                     int(c1.enabled), c1.mode, c1.preset, c1.language.c_str(),
+                     int(c1.capture_enabled), c1.capture_frames, c1.capture_hotkey.c_str(),
+                     static_cast<unsigned long long>(seq1), static_cast<unsigned long long>(seq0 + 1));
+        return 1;
+    }
+
+    // 3. Same-mtime, different-size comment-only external edit: must NOT bump external reload seq
+    {
+        const auto saved_mtime = fs::last_write_time(path);
+        if (!write_text(path,
+                        "; comment added\n[OtterRR]\nEnabled = false\nMode = fidelity\nPreset = ultra_performance\nLanguage = zh-CN\n"
+                        "[Debug]\nCaptureEnabled = true\nCaptureFrames = 36\nCaptureHotkey = F11\n")) {
+            std::fprintf(stderr, "FAIL: hot-reload test could not write comment-only edit\n");
+            return 1;
+        }
+        fs::last_write_time(path, saved_mtime);
+        Sleep(520);
+        (void)current_config();
+        if (config_external_reload_seq() != seq1) {
+            std::fprintf(stderr, "FAIL: comment-only external edit spuriously incremented reload seq\n");
+            return 1;
+        }
+    }
+
+    // 4. Same-mtime, different-size effective edit: proves (mtime, size) detects change even within same FS tick
+    {
+        const auto saved_mtime = fs::last_write_time(path);
+        if (!write_text(path, "[OtterRR]\nEnabled = true\nMode = standard\nPreset = quality\n")) {
+            std::fprintf(stderr, "FAIL: hot-reload test could not write same-mtime edit\n");
+            return 1;
+        }
+        fs::last_write_time(path, saved_mtime);
+        Sleep(520);
+        const auto c2 = current_config();
+        if (!c2.enabled || c2.mode != 1 || c2.preset != 1 || config_external_reload_seq() != seq1 + 1) {
+            std::fprintf(stderr, "FAIL: same-mtime size-changed edit was not detected\n");
+            return 1;
+        }
+    }
+    const uint64_t seq2 = config_external_reload_seq();
+
+    // 5. Internal UI save via Ini::save(): must update current_config() immediately AND suppress external reload loop
+    {
+        openrr::ini_edit::Ini ui_ini(path);
+        if (ui_ini.refresh() != openrr::ini_edit::Ini::Refresh::Ready) {
+            std::fprintf(stderr, "FAIL: ui_ini.refresh() failed\n");
+            return 1;
+        }
+        ui_ini.set("OtterRR", "Preset", "performance");
+        ui_ini.set("OtterRR", "Mode", "standard");
+        if (!ui_ini.save(/*notify_config=*/true)) {
+            std::fprintf(stderr, "FAIL: ui_ini.save() failed\n");
+            return 1;
+        }
+        const auto c_ui = current_config();
+        if (c_ui.preset != 3 || config_external_reload_seq() != seq2) {
+            std::fprintf(stderr, "FAIL: internal UI save did not update config or spuriously bumped reload seq\n");
+            return 1;
+        }
+        Sleep(520);
+        const auto c_ui_after = current_config();
+        if (c_ui_after.preset != 3 || config_external_reload_seq() != seq2) {
+            std::fprintf(stderr, "FAIL: internal UI save triggered redundant self-reload after 500ms\n");
+            return 1;
+        }
+    }
+
+    // 6. Malformed / empty transient editor writes: must retain last valid config (preset=3, enabled=true)
+    {
+        if (!write_text(path, "")) {
+            std::fprintf(stderr, "FAIL: could not write 0-byte transient INI\n");
+            return 1;
+        }
+        Sleep(520);
+        const auto c_empty = current_config();
+        if (!c_empty.enabled || c_empty.preset != 3 || config_external_reload_seq() != seq2) {
+            std::fprintf(stderr, "FAIL: empty transient INI clobbered last valid config\n");
+            return 1;
+        }
+        if (!write_text(path, "[OtterRR]\nPreset\n[BrokenSection")) {
+            std::fprintf(stderr, "FAIL: could not write malformed transient INI\n");
+            return 1;
+        }
+        Sleep(520);
+        const auto c_bad = current_config();
+        if (!c_bad.enabled || c_bad.preset != 3 || config_external_reload_seq() != seq2) {
+            std::fprintf(stderr, "FAIL: malformed transient INI clobbered last valid config\n");
+            return 1;
+        }
+        // Recover cleanly when editor finishes writing valid INI
+        if (!write_text(path, "[OtterRR]\nEnabled = true\nMode = standard\nPreset = full\n")) {
+            std::fprintf(stderr, "FAIL: could not write recovered INI\n");
+            return 1;
+        }
+        Sleep(520);
+        const auto c_rec = current_config();
+        if (!c_rec.enabled || c_rec.preset != 0 || config_external_reload_seq() != seq2 + 1) {
+            std::fprintf(stderr, "FAIL: config did not recover after transient malformed write\n");
+            return 1;
+        }
+    }
+
+    // 7. Legacy openrr-amd.ini external hot-reload compatibility when OtterRR.ini is absent
+    {
+        DeleteFileW(path.c_str());
+        if (!write_text(legacy_path, "[OpenRR]\nEnabled = true\nMode = standard\nPreset = balanced\n")) {
+            std::fprintf(stderr, "FAIL: could not write legacy openrr-amd.ini\n");
+            return 1;
+        }
+        touch_config();
+        const auto cl0 = current_config();
+        const uint64_t seql0 = config_external_reload_seq();
+        if (cl0.preset != 2) {
+            std::fprintf(stderr, "FAIL: legacy openrr-amd.ini initial load mismatch\n");
+            return 1;
+        }
+        if (!write_text(legacy_path, "[OpenRR]\nEnabled = true\nMode = standard\nPreset = ultra_performance\n")) {
+            std::fprintf(stderr, "FAIL: could not update legacy openrr-amd.ini\n");
+            return 1;
+        }
+        Sleep(520);
+        const auto cl1 = current_config();
+        if (cl1.preset != 4 || config_external_reload_seq() != seql0 + 1) {
+            std::fprintf(stderr, "FAIL: legacy openrr-amd.ini external hot-reload failed\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] OtterRR.ini external hot-reload (throttle, (mtime,size), self-write suppression, malformed safety, legacy openrr-amd.ini)\n");
+    return 0;
+}
+
 static int test_split_hardening_and_eligibility() {
     ID3D12Device* dev = nullptr;
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) || !dev) {
@@ -9485,6 +9700,7 @@ int main() {
     if (test_key_parsing() != 0) return 1;
     if (test_ini_comment_and_edit_failure() != 0) return 1;
     if (test_config_open_failure() != 0) return 1;
+    if (test_config_hot_reload() != 0) return 1;
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
     if (test_onrslim1_loader() != 0) return 1;
