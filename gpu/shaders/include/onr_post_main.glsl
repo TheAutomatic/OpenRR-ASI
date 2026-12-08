@@ -182,6 +182,15 @@ void bicubic_hist_pair(float px, float py, uint tex_idx, out vec3 r0, out vec3 r
         vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xq, yb1), 0.0).xyz)),
         vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xr, yq1), 0.0).xyz)));
 }
+
+#ifdef LT_POST_SEC1
+// 1-tap hardware bilinear history lookup for secondary MV candidates g_q[1..3] (2 taps/pair vs 10):
+// tex_smp is linear + CLAMP_TO_EDGE + unnormalized, so (px, py) and (px, py + 1.0) map directly.
+void bilerp_hist_pair(float px, float py, uint tex_idx, out vec3 r0, out vec3 r1) {
+    r0 = vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(px, py), 0.0).xyz));
+    r1 = vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(px, py + 1.0), 0.0).xyz));
+}
+#endif
 #endif
 
 vec3 bicubic_hist(float px, float py) {
@@ -613,11 +622,19 @@ void pair_fetch(int X, int Y0, float fx, float fy) {
     if (ns > 0u) {
         bicubic_hist_pair(g_q[0].x, g_q[0].y, ti, g_smt0, g_smb0);
         if (ns > 1u) {
+#ifdef LT_POST_SEC1
+            bilerp_hist_pair(g_q[1].x, g_q[1].y, ti, g_smt1, g_smb1);
+            if (ns > 2u) {
+                bilerp_hist_pair(g_q[2].x, g_q[2].y, ti, g_smt2, g_smb2);
+                if (ns > 3u) bilerp_hist_pair(g_q[3].x, g_q[3].y, ti, g_smt3, g_smb3);
+            }
+#else
             bicubic_hist_pair(g_q[1].x, g_q[1].y, ti, g_smt1, g_smb1);
             if (ns > 2u) {
                 bicubic_hist_pair(g_q[2].x, g_q[2].y, ti, g_smt2, g_smb2);
                 if (ns > 3u) bicubic_hist_pair(g_q[3].x, g_q[3].y, ti, g_smt3, g_smb3);
             }
+#endif
         }
     }
 #endif
