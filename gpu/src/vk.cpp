@@ -1267,19 +1267,21 @@ void Device::setup_common() {
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     check(vkCreateFence(dev_, &fci, nullptr, &fence_), "vkCreateFence");
 
-    VkDescriptorSetLayoutBinding binds[2] = {
+    VkDescriptorSetLayoutBinding binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kTexSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
-    VkDescriptorBindingFlags bflags[2] = {
+    VkDescriptorBindingFlags bflags[3] = {
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
     };
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    bfi.bindingCount = 2;
+    bfi.bindingCount = 3;
     bfi.pBindingFlags = bflags;
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi};
-    dli.bindingCount = 2;
+    dli.bindingCount = 3;
     dli.pBindings = binds;
     check(vkCreateDescriptorSetLayout(dev_, &dli, nullptr, &set_layout_), "vkCreateDescriptorSetLayout");
     {
@@ -2064,9 +2066,90 @@ Image Device::alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt,
     return im;
 }
 
+bool Device::supports_rw_image(VkFormat fmt) const {
+    if (!phys_) return false;
+    VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
+    vkGetPhysicalDeviceFormatProperties2(phys_, fmt, &fp2);
+    const VkFormatFeatureFlags2 need_feat =
+        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+        VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+    return (fp3.optimalTilingFeatures & need_feat) == need_feat;
+}
+
+Image Device::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {
+    if (!w || !h || !supports_rw_image(fmt)) return {};
+    Image im;
+    im.w = w, im.h = h;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (hosted_ && families_.size() > 1) {
+        ici.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ici.queueFamilyIndexCount = uint32_t(families_.size());
+        ici.pQueueFamilyIndices = families_.data();
+    }
+    try {
+        if (vkCreateImage(dev_, &ici, nullptr, &im.img) != VK_SUCCESS) return {};
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev_, im.img, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        check(vkAllocateMemory(dev_, &mai, nullptr, &im.mem), "vkAllocateMemory(rw_image)");
+        im.alloc_bytes = req.size;
+        bytes_ += req.size;
+        if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
+        check(vkBindImageMemory(dev_, im.img, im.mem, 0), "vkBindImageMemory(rw_image)");
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = im.img;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView(rw_image)");
+        ensure_own_cmd_idle();
+        vkResetCommandBuffer(cmd_, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd_, &bi);
+        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = im.img;
+        ib.subresourceRange = vci.subresourceRange;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &ib;
+        vkCmdPipelineBarrier2(cmd_, &di);
+        VkClearColorValue zero{};
+        vkCmdClearColorImage(cmd_, im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vci.subresourceRange);
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier2(cmd_, &di);
+        vkEndCommandBuffer(cmd_);
+        submit_own();
+    } catch (...) {
+        destroy(im);
+        return {};
+    }
+    return im;
+}
+
 void Device::destroy(Image& i) {
+    if (i.mem && i.alloc_bytes) bytes_ -= std::min(bytes_, i.alloc_bytes);
     if (i.view) {
         for (auto& sl : slots_)
+            if (sl.imageView == i.view) sl = {};
+        for (auto& sl : storage_slots_)
             if (sl.imageView == i.view) sl = {};
     }
     if ((hosted_ || own_fence_pending_) && (i.img || i.view || i.mem)) {
@@ -2132,14 +2215,15 @@ Device::PoolSet Device::alloc_dset() {
             check(r, "vkAllocateDescriptorSets");
     }
     const uint32_t sets = hosted_ ? 64u : 1u;
-    VkDescriptorPoolSize ps[2] = {
+    VkDescriptorPoolSize ps[3] = {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kTexSlots * sets},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * sets},
         {VK_DESCRIPTOR_TYPE_SAMPLER, sets},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpi.maxSets = sets;
-    dpi.poolSizeCount = 2;
+    dpi.poolSizeCount = 3;
     dpi.pPoolSizes = ps;
     VkDescriptorPool npool = VK_NULL_HANDLE;
     check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &npool), "vkCreateDescriptorPool");
@@ -2188,6 +2272,7 @@ Device::PoolSet Device::alloc_vset() {
 }
 
 void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
+    if (slot < kTexSlots && i.view && slots_[slot].imageView == i.view && (!s || tex_smp_ == s)) return;
     VkDescriptorImageInfo img_info{VK_NULL_HANDLE, i.view, VK_IMAGE_LAYOUT_GENERAL};
     VkSampler active_smp = s ? s : tex_smp_;
     if (s) tex_smp_ = s;
@@ -2214,6 +2299,17 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
             w.pImageInfo = &copy_info;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (!storage_slots_[k].imageView) continue;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set_;
+            w.dstBinding = 1;
+            w.dstArrayElement = k;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &storage_slots_[k];
+            vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        }
     }
     if (slot < kTexSlots) slots_[slot] = img_info;
     VkDescriptorImageInfo smp_info{active_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -2229,7 +2325,7 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
     if (active_smp) {
         writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[1].dstSet = set_;
-        writes[1].dstBinding = 1;
+        writes[1].dstBinding = 2;
         writes[1].dstArrayElement = 0;
         writes[1].descriptorCount = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -2239,8 +2335,70 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
     vkUpdateDescriptorSets(dev_, write_count, writes, 0, nullptr);
 }
 
+void Device::set_storage_image(uint32_t slot, const Image& i) {
+    if (slot >= 2) throw std::runtime_error("Device::set_storage_image: slot out of range");
+    if (!i.view) throw std::runtime_error("Device::set_storage_image: null image view");
+    if (storage_slots_[slot].imageView == i.view) return;
+    VkDescriptorImageInfo img_info{VK_NULL_HANDLE, i.view, VK_IMAGE_LAYOUT_GENERAL};
+    if (hosted_ && set_bound_) {
+        PoolSet fresh = alloc_dset();
+        Grave g;
+        g.set_pool = set_pool_;
+        g.set = set_;
+        bury(g);
+        set_pool_ = fresh.pool;
+        set_ = fresh.set;
+        set_bound_ = false;
+        for (uint32_t k = 0; k < kTexSlots; ++k) {
+            if (!slots_[k].imageView) continue;
+            VkDescriptorImageInfo copy_info = slots_[k];
+            copy_info.sampler = VK_NULL_HANDLE;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set_;
+            w.dstBinding = 0;
+            w.dstArrayElement = k;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w.pImageInfo = &copy_info;
+            vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        }
+        if (tex_smp_) {
+            VkDescriptorImageInfo smp_info{tex_smp_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set_;
+            w.dstBinding = 2;
+            w.dstArrayElement = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            w.pImageInfo = &smp_info;
+            vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        }
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (!storage_slots_[k].imageView || k == slot) continue;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set_;
+            w.dstBinding = 1;
+            w.dstArrayElement = k;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &storage_slots_[k];
+            vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        }
+    }
+    storage_slots_[slot] = img_info;
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set_;
+    w.dstBinding = 1;
+    w.dstArrayElement = slot;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.pImageInfo = &img_info;
+    vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+}
+
 void Device::reset_textures() {
     std::memset(slots_, 0, sizeof(slots_));
+    std::memset(storage_slots_, 0, sizeof(storage_slots_));
     tex_smp_ = VK_NULL_HANDLE;
     if (!dev_ || dpools_.empty() || !set_layout_) {
         set_bound_ = false;

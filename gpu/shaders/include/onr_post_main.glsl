@@ -104,7 +104,8 @@ vec3 hist_texel(int x, int y) { return vec3(AT32(F16x4Buf, pc.hist_in, y * pc.si
 // reset bit 4: InternalHistory through the sampler (linear, clamp, unnormalized; tex[bit 5] is a linear image over
 // hist_in), at texel coordinates already on the reference's 8-bit grid, rounded to fp16 as a fp16 texture fetch is
 layout(set = 0, binding = 0) uniform texture2D tex[8];
-layout(set = 0, binding = 1) uniform sampler tex_smp;
+layout(set = 0, binding = 1) uniform writeonly image2D hist_uav[2];
+layout(set = 0, binding = 2) uniform sampler tex_smp;
 vec3 hist_hw(float x, float y) { return vec3(f16vec3(textureLod(sampler2D(tex[(pc.reset >> 5) & 1u], tex_smp), vec2(x, y), 0.0).xyz)); }
 #endif
 
@@ -914,8 +915,22 @@ void main() {
 #else
         if (p == 0) o1t = o1; else o1b = o1;
 #endif
-        vec3 h = post_encode(o1);
-        AT32(F16x4Buf, pc.hist_out, Y * pc.size.x + X, 8u).v[0] = f16vec4(f16vec3(h), 0.0hf);
+#ifdef POST_PLAIN
+        if ((pc.reset & 128u) != 0u) {
+            // Pre-add +0.5 LSB of shared exponent so hardware round-to-zero R9G9B9E5 UAV store rounds to nearest.
+            vec3 h = post_encode(o1);
+            vec3 hc = vec3(h.x > 0.0 ? min(h.x, 65408.0) : 0.0,
+                           h.y > 0.0 ? min(h.y, 65408.0) : 0.0,
+                           h.z > 0.0 ? min(h.z, 65408.0) : 0.0);
+            uint e = max(floatBitsToUint(max(hc.x, max(hc.y, hc.z))) >> 23, 111u) - 111u;
+            float half_lsb = uintBitsToFloat((102u + e) << 23);
+            imageStore(hist_uav[((pc.reset >> 5) & 1u) ^ 1u], ivec2(X, Y), vec4(hc + vec3(half_lsb), 0.0));
+        } else
+#endif
+        {
+            vec3 h = post_encode(o1);
+            AT32(F16x4Buf, pc.hist_out, Y * pc.size.x + X, 8u).v[0] = f16vec4(f16vec3(h), 0.0hf);
+        }
         int sx = X - pc.origin.x, sy = Y - pc.origin.y;
         if (sx < pc.slice.x && sy < pc.slice.y) {
             vec3 o = post_encode(o2);

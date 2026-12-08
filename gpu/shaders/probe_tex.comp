@@ -8,7 +8,7 @@
 #include "onr_filter.glsl"
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) uniform texture2D tex[8];
-layout(set = 0, binding = 1) uniform sampler tex_sampler;
+layout(set = 0, binding = 2) uniform sampler tex_sampler;
 layout(push_constant, scalar) uniform P {
     F32Buf uv;           // n x (u, v)
     F16x4Buf img;        // texels, w x h

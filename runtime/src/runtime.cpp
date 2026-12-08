@@ -1729,7 +1729,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         }
     }
     if (network && (c->engine.render().x != render.x || c->engine.render().y != render.y || c->engine.output().x != c->out_size.x ||
-                    c->engine.output().y != c->out_size.y)) {
+                    c->engine.output().y != c->out_size.y || !c->engine.sized_for_mode())) {
         idle();
         c->engine.resize(render, c->out_size, {std::max(render.x, c->max_render.x), std::max(render.y, c->max_render.y)});
         const bool skip_prealloc_out16 = ((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) &&

@@ -195,7 +195,12 @@ public:
     const Kernels* kernels() const { return k_; }
     bool fast() const { return fast_; }
     // resize() sizes some buffers for the mode (the fast record, the faithful post's fixup list)
-    bool sized_for_mode() const { return sized_fast_ == fast_; }
+    bool want_hist_opt() const {
+        return fast_ && lite_on_ && !cap_.enabled && sampler_ && dev_ &&
+               dev_->supports_rw_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+    }
+    bool sized_for_mode() const { return sized_fast_ == fast_ && sized_hist_opt_ == want_hist_opt(); }
+    bool hist_opt_active() const { return hist_opt_; }
     // (re)allocates everything sized by the frame (outside a recording: it uploads); the history starts over
     void resize(I2 render, I2 output, I2 max_render = {});
     bool last_resize_allocated() const { return last_resize_allocated_; }
@@ -233,7 +238,7 @@ public:
     // the fast post's history taps on the sampler where the device has it (default); off: its hand blend, as on D3D12
     void set_history_sampler(bool on) { sampler_ = on; }
     I2 internal() const { return internal_; }
-    bool history_sized() const { return hist_[0].addr != 0 && hist_[1].addr != 0; }
+    bool history_sized() const { return (hist_[0].addr != 0 && hist_[1].addr != 0) || (hist_opt_ && hist_img_[0].img && hist_img_[1].img); }
     bool history_sampler_active() const { return sampler_ && hist_img_[0].img && hist_img_[1].img; }
     // the kernel names one mode needs
     static std::vector<std::string> kernel_names(const Weights& w, bool fast);
@@ -302,6 +307,7 @@ private:
     bool lite_on_ = false, frame_lite_ = false;   // frame_lite_: this frame's, taken in record_net
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;
+    bool hist_opt_ = false, sized_hist_opt_ = false;
     bool last_resize_allocated_ = false;
     bool last_ds2_ran_ = false;   // whether the last record_net() dispatched pooled_history2 (tests)
     std::vector<Buffer> fixed_, sized_;

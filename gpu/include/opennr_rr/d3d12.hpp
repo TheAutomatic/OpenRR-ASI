@@ -70,8 +70,8 @@ public:
     static constexpr uint32_t kOverflowDescSlots = 64;
     static constexpr uint32_t kSlotQueries = 192;  // timestamps per recording
     static constexpr uint32_t kSlotViews = 18;     // set 0 of the d3d_ kernels per recording: 16 SRVs, then 2 UAVs
-    static constexpr uint32_t kTableViews = 12;    // set 0 of the others: 8 combined image samplers of 48 bytes
-    static constexpr uint32_t kAcoTableViews = 16; // RADV: 8 combined image samplers of 64 bytes
+    static constexpr uint32_t kTableViews = 12;    // unified set 0 (336 B <= 384 B): b0 SAMPLED[8]@0, b1 STORAGE[2]@256, b2 SAMPLER[1]@320
+    static constexpr uint32_t kAcoTableViews = 16; // RADV/ACO set 0 (336 B <= 512 B): b0@0, b1@256, b2@320
     static constexpr uint32_t kSlotStride = kSlotViews + kTableViews + kAcoTableViews;
 
     ~D3dDevice() override;
@@ -157,12 +157,16 @@ public:
     // it alias_image returns an empty image and the post blends by hand.
     bool init_sampler(std::string& why);
     bool sampler_ready() const { return srd_ok_; }
-    void sampler_off() { srd_ok_ = false, srd_.reset(); }
+    void sampler_off() { srd_ok_ = false; for (auto& b : tex_smp_) b = 0; srd_.reset(); }
     Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) override;
+    bool supports_rw_image(VkFormat fmt) const override;
+    Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
     VkSampler sampler(bool linear, bool unnormalized) override;
     void destroy(VkSampler) override {}
     void set_texture(uint32_t slot, const Image& i, VkSampler s) override;
+    void set_storage_image(uint32_t slot, const Image& i) override;
+    void transition_rw_image(Image& i, bool for_write) override;
 
 private:
     friend struct D3dTestAccess;
@@ -240,6 +244,10 @@ private:
     bool aco_strict_ = false;
     uint8_t tex_table_[8][48] = {};
     uint8_t tex_smp_[16] = {};
+    struct RwView { ID3D12Resource* res = nullptr; uint32_t fmt = 0; };
+    RwView rw_srv_[8] = {};
+    RwView rw_uav_[2] = {};
+    void write_sampled_tables(uint64_t base_desc);
     std::unique_ptr<Device> srd_;      // descriptors of linear images (alias_image)
     bool srd_ok_ = false;
     std::map<uint64_t, std::array<uint8_t, 48>> images_;

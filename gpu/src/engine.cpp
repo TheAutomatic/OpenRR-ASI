@@ -547,6 +547,7 @@ void Engine::destroy() {
     for (auto& i : hist_img_) dev_->destroy(i);
     for (auto& h : hist_)
         if (h.addr) dev_->destroy(h);
+    hist_opt_ = sized_hist_opt_ = false;
     if (hist_smp_) dev_->destroy(hist_smp_), hist_smp_ = VK_NULL_HANDLE;
     for (auto& b : sized_) dev_->destroy(b);
     for (auto& b : fixed_) dev_->destroy(b);
@@ -667,7 +668,9 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
     const bool out_changed = output.x != alloc_output_.x || output.y != alloc_output_.y;
     const bool need_alloc = sized_.empty() || out_changed || sized_fast_ != fast_ ||
                             cap.x > alloc_render_.x || cap.y > alloc_render_.y;
-    last_resize_allocated_ = need_alloc;
+    const bool want_opt = want_hist_opt();
+    const bool need_hist = out_changed || !history_sized() || sized_hist_opt_ != want_opt;
+    last_resize_allocated_ = need_alloc || need_hist;
     if (out_changed) {
         drop_display_history();
         drop_transparency_history();
@@ -691,11 +694,6 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         const I2 apad = {(cap.x + 31) & ~31, (cap.y + 31) & ~31};
         const size_t arp = size_t(cap.x) * cap.y;
         auto S = [&](size_t n) { Buffer b = make(n); sized_.push_back(b); return b; };
-        const bool need_hist = out_changed || !hist_[0].addr;
-        if (need_hist) {
-            for (auto& i : hist_img_) dev_->destroy(i);
-            for (auto& h : hist_) if (h.addr) dev_->destroy(h);
-        }
         dev_->begin_batch();
         struct BatchScope {
             Gpu* d;
@@ -744,23 +742,51 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         for (int i = 0; i < 2; ++i) deep_t_[i] = deep_d_[i] = {};
         for (int i = 0; i < 6; ++i) p_enc_[i] = {};
         for (int i = 0; i < 5; ++i) p_dec0_[i] = p_dec1_[i] = {};
-        if (need_hist) {
-            for (int i = 0; i < 2; ++i) hist_[i] = make(ip * 8);
-        }
         batch.d = nullptr;
         dev_->end_batch();
-        if (need_hist) {
+        sized_fast_ = fast_;
+    }
+    if (need_hist) {
+        for (auto& i : hist_img_) dev_->destroy(i);
+        for (auto& h : hist_) if (h.addr) dev_->destroy(h);
+        hist_opt_ = false;
+        if (want_opt) {
+            for (int i = 0; i < 2; ++i)
+                hist_img_[i] = dev_->create_rw_image(uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+            if (hist_img_[0].img && hist_img_[1].img) {
+                for (int i = 0; i < 2; ++i) {
+                    dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
+                    dev_->set_storage_image(uint32_t(i), hist_img_[i]);
+                }
+                hist_opt_ = true;
+            } else {
+                for (auto& i : hist_img_) dev_->destroy(i);
+            }
+        }
+        if (!hist_opt_) {
+            dev_->begin_batch();
+            struct BatchScope {
+                Gpu* d;
+                ~BatchScope() {
+                    if (d) {
+                        try { d->end_batch(); } catch (...) {}
+                    }
+                }
+            } batch{dev_};
+            for (int i = 0; i < 2; ++i) hist_[i] = make(ip * 8);
+            batch.d = nullptr;
+            dev_->end_batch();
             for (int i = 0; i < 2; ++i) {
                 hist_img_[i] = dev_->alias_image(hist_[i], uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_R16G16B16A16_SFLOAT, 8);
                 if (hist_img_[i].img) dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
             }
         }
-        sized_fast_ = fast_;
+        sized_hist_opt_ = want_opt;
     }
     if (fast_) fast_layout(pad_, rp, ip, arena_.addr);
     if (cap_.enabled) {
         cap_.active_slot = -1;
-        if (need_alloc && cap_.io) {
+        if ((need_alloc || need_hist) && cap_.io) {
             bool was_recording = false;
             bool wait_timed_out = false;
             {
@@ -805,7 +831,7 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         }
     }
     fresh_net_ = true;
-    if (need_alloc || out_changed || frame_ == 0) fresh_post_ = true;
+    if (need_alloc || out_changed || need_hist || frame_ == 0) fresh_post_ = true;
 }
 
 EncBlockPC Engine::block_pc(const StageWeights& s, const StageBufs& b, uint64_t x, uint64_t y, I2 size, I2 shift) const {
@@ -1222,8 +1248,21 @@ void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const
     pp.lr_inv_size[0] = 1.0f / float(f.render.x), pp.lr_inv_size[1] = 1.0f / float(f.render.y);
     pp.size = internal_, pp.lr_size = f.render, pp.origin = {0, 0}, pp.end = internal_, pp.slice = internal_;
     pp.reset = reset_post ? 1u : 0u;
+    if (hist_opt_ && (!fast_ || !sampler_))
+        throw std::runtime_error("Engine::record_post: mode changed without resize()");
     // fast post: the history taps on the sampler (the same values as its hand blend)
-    if (fast_ && sampler_ && hist_img_[0].img && hist_img_[1].img) pp.reset |= 16u | uint32_t(old) << 5;
+    if (fast_ && sampler_ && hist_img_[0].img && hist_img_[1].img) {
+        pp.reset |= 16u | uint32_t(old) << 5;
+        if (hist_opt_) {
+            for (int i = 0; i < 2; ++i) {
+                d.set_texture(uint32_t(i), hist_img_[i], hist_smp_);
+                d.set_storage_image(uint32_t(i), hist_img_[i]);
+            }
+            d.transition_rw_image(hist_img_[old], false);
+            d.transition_rw_image(hist_img_[cur], true);
+            pp.reset |= 128u;
+        }
+    }
     // the mode's post has no hand blend of the history (LT_POST_HW) and keeps its group's tile texels in 16 x 26 of
     // shared memory (LT_POST_LDS: render up to 2/3 of internal, DLAA): without the sampler or above that, the other post
     const bool lite_post = frame_lite_ && (pp.reset & 16u) != 0u && f.render.x * 3 <= internal_.x * 2 && f.render.y * 3 <= internal_.y * 2;

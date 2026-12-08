@@ -521,8 +521,9 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         qrb_ = buffer(dev_, uint64_t(kSlots) * kSlotQueries * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
         // The ELFs read set 0 at the low 32 bits in its user data entry with the high bits of their own code address,
         // 32 bytes a view: the convention the driver's own descriptor tables follow, so a shader-visible heap fits.
-        // Each recording slot owns kSlotViews (18) + kTableViews (12) descriptors so its sampled-image table is
-        // snapshotted per recording and never overwritten in place by a later resize() or set_texture().
+        // Each recording slot owns kSlotViews (18) + kTableViews (12) + kAcoTableViews (16) descriptors so its
+        // unified 336 B set 0 table (b0@0, b1@256, b2@320) is snapshotted per recording and never overwritten
+        // in place by a later resize(), set_texture(), or set_storage_image().
         if (dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) == 32) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, (kSlots + kOverflowDescSlots) * kSlotStride,
                                           D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -779,16 +780,7 @@ uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) try {
         table_lo_ = desc_lo_ + kSlotViews * 32;
         aco_table_lo_ = table_lo_ + kTableViews * 32;
         // CPU descriptor handles can be opaque under third-party hooks.
-        if (srd_ok_) {
-            auto write_sep_table = [&](uint8_t* dst) {
-                for (unsigned i = 0; i < 8; ++i) memcpy(dst + i * 32, tex_table_[i], 32);
-                memcpy(dst + 256, tex_smp_, 16);
-            };
-            write_sep_table(reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + kSlotViews * 32));
-            auto* aco_table = reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + (kSlotViews + kTableViews) * 32);
-            memset(aco_table, 0, kAcoTableViews * 32);
-            write_sep_table(aco_table);
-        }
+        if (srd_ok_) write_sampled_tables(base_desc);
     } else {
         desc_lo_ = table_lo_ = aco_table_lo_ = 0;
     }
@@ -1434,8 +1426,98 @@ bool D3dDevice::init_sampler(std::string& why) {
         put_address(t, a[i ^ 1]);
         if (memcmp(t, d[i ^ 1], 48)) return srd_.reset(), why = "two image descriptors differ past their address", false;
     }
+    memcpy(tex_smp_, d[0] + 32, 16);
     srd_ok_ = true;
     return true;
+}
+
+void D3dDevice::write_sampled_tables(uint64_t base_desc) {
+    if (!heap_ || !srd_ok_) return;
+    auto write_srv = [&](uint8_t* dst, uint32_t slot) {
+        if (rw_srv_[slot].res) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT(rw_srv_[slot].fmt);
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels = 1;
+            dev_->CreateShaderResourceView(rw_srv_[slot].res, &sd, {size_t(dst)});
+        } else {
+            memcpy(dst, tex_table_[slot], 32);
+        }
+    };
+    auto write_uav = [&](uint8_t* dst, uint32_t slot) {
+        if (rw_uav_[slot].res) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT(rw_uav_[slot].fmt);
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(rw_uav_[slot].res, nullptr, &ud, {size_t(dst)});
+        } else {
+            memset(dst, 0, 32);
+        }
+    };
+    // Unified LLPC & RADV/ACO layout: binding 0 (tex[8]) @ 0, binding 1 (uav[2]) @ 256, binding 2 (smp) @ 320
+    auto write_table = [&](uint8_t* dst) {
+        for (unsigned i = 0; i < 8; ++i) write_srv(dst + i * 32, i);
+        for (unsigned i = 0; i < 2; ++i) write_uav(dst + 256 + i * 32, i);
+        memcpy(dst + 320, tex_smp_, 16);
+    };
+    write_table(reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + kSlotViews * 32));
+    auto* aco = reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + (kSlotViews + kTableViews) * 32);
+    memset(aco, 0, kAcoTableViews * 32);
+    write_table(aco);
+}
+
+static DXGI_FORMAT rw_dxgi_format(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool D3dDevice::supports_rw_image(VkFormat fmt) const {
+    if (!dev_ || !heap_ || !srd_ok_) return false;
+    const DXGI_FORMAT dfmt = rw_dxgi_format(fmt);
+    if (dfmt == DXGI_FORMAT_UNKNOWN) return false;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{dfmt};
+    if (FAILED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs))) return false;
+    const UINT need1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                       D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    return (fs.Support1 & need1) == need1 && (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+}
+
+Image D3dDevice::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {
+    if (!w || !h || !supports_rw_image(fmt)) return {};
+    const DXGI_FORMAT dfmt = rw_dxgi_format(fmt);
+
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = dfmt;
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* res = nullptr;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res))) || !res)
+        return {};
+    const uint64_t raw_bytes = dev_->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+    const uint64_t alloc_bytes = (raw_bytes == UINT64_MAX) ? 0 : raw_bytes;
+    bytes_ += alloc_bytes;
+    if (bytes_ > peak_bytes_) peak_bytes_ = bytes_;
+    const uint64_t id = next_image_++;
+    Image im;
+    im.img = reinterpret_cast<VkImage>(uintptr_t(id));
+    im.w = w, im.h = h;
+    im.res = res;
+    im.dxgi_fmt = uint32_t(dfmt);
+    im.d3d_state = uint32_t(D3D12_RESOURCE_STATE_COMMON);
+    im.alloc_bytes = alloc_bytes;
+    return im;
 }
 
 Image D3dDevice::alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) {
@@ -1453,7 +1535,16 @@ Image D3dDevice::alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat f
 }
 
 void D3dDevice::destroy(Image& i) {
-    images_.erase(uint64_t(reinterpret_cast<uintptr_t>(i.img)));
+    const uint64_t id = uint64_t(reinterpret_cast<uintptr_t>(i.img));
+    if (i.res) {
+        auto* r = static_cast<ID3D12Resource*>(i.res);
+        for (auto& v : rw_srv_) if (v.res == r) v = {};
+        for (auto& v : rw_uav_) if (v.res == r) v = {};
+        if (i.alloc_bytes) bytes_ -= std::min(bytes_, i.alloc_bytes);
+        bury(r);
+    } else {
+        images_.erase(id);
+    }
     i = Image{};
 }
 
@@ -1463,18 +1554,38 @@ VkSampler D3dDevice::sampler(bool linear, bool unnormalized) {
 }
 
 void D3dDevice::set_texture(uint32_t slot, const Image& i, VkSampler s) {
-    auto it = images_.find(uint64_t(reinterpret_cast<uintptr_t>(i.img)));
-    if (it == images_.end() || slot >= 8 || s != reinterpret_cast<VkSampler>(uintptr_t(1)))
-        throw std::runtime_error("D3dDevice::set_texture: no such image or sampler");
-    memcpy(tex_table_[slot], it->second.data(), 48);
-    memcpy(tex_smp_, it->second.data() + 32, 16);
-    if (cl_ && heap_) {
-        auto* llpc = reinterpret_cast<uint8_t*>(heap_cpu_ + (uint64_t(desc_slot_) * kSlotStride + kSlotViews) * 32);
-        memcpy(llpc + slot * 32, it->second.data(), 32);
-        memcpy(llpc + 256, tex_smp_, 16);
-        auto* aco = reinterpret_cast<uint8_t*>(heap_cpu_ + (uint64_t(desc_slot_) * kSlotStride + kSlotViews + kTableViews) * 32);
-        memcpy(aco + slot * 32, it->second.data(), 32);
-        memcpy(aco + 256, tex_smp_, 16);
+    if (slot >= 8 || s != reinterpret_cast<VkSampler>(uintptr_t(1)))
+        throw std::runtime_error("D3dDevice::set_texture: invalid slot or sampler");
+    if (i.res) {
+        auto* r = static_cast<ID3D12Resource*>(i.res);
+        if (rw_srv_[slot].res == r && rw_srv_[slot].fmt == i.dxgi_fmt) return;
+        rw_srv_[slot] = {r, i.dxgi_fmt};
+    } else {
+        auto it = images_.find(uint64_t(reinterpret_cast<uintptr_t>(i.img)));
+        if (it == images_.end())
+            throw std::runtime_error("D3dDevice::set_texture: no such image or sampler");
+        rw_srv_[slot] = {};
+        memcpy(tex_table_[slot], it->second.data(), 48);
+        memcpy(tex_smp_, it->second.data() + 32, 16);
+    }
+    if (cl_ && heap_) write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+}
+
+void D3dDevice::set_storage_image(uint32_t slot, const Image& i) {
+    if (slot >= 2) throw std::runtime_error("D3dDevice::set_storage_image: slot out of range");
+    auto* r = static_cast<ID3D12Resource*>(i.res);
+    if (rw_uav_[slot].res == r && rw_uav_[slot].fmt == i.dxgi_fmt) return;
+    rw_uav_[slot] = {r, i.dxgi_fmt};
+    if (cl_ && heap_) write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+}
+
+void D3dDevice::transition_rw_image(Image& i, bool for_write) {
+    if (!cl_ || !i.res) return;
+    const D3D12_RESOURCE_STATES want = for_write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (i.d3d_state != uint32_t(want)) {
+        D3D12_RESOURCE_BARRIER t = transition(static_cast<ID3D12Resource*>(i.res), D3D12_RESOURCE_STATES(i.d3d_state), want);
+        cl_->ResourceBarrier(1, &t);
+        i.d3d_state = uint32_t(want);
     }
 }
 

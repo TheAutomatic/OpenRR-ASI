@@ -42,6 +42,10 @@ struct Image {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     uint32_t w = 0, h = 0;
+    void* res = nullptr;       // ID3D12Resource* for native D3D12 OPTIMAL TEXTURE2D
+    uint32_t dxgi_fmt = 0;     // DXGI_FORMAT for native D3D12 OPTIMAL TEXTURE2D
+    uint32_t d3d_state = 0;    // tracked D3D12_RESOURCE_STATES (COMMON=0 initially)
+    uint64_t alloc_bytes = 0;  // device-local bytes accounted in bytes_/peak_bytes_ (RW images)
 };
 constexpr uint32_t kTexSlots = 8;
 constexpr uint32_t kMaxQueries = 256;   // timestamps per recording
@@ -128,10 +132,15 @@ public:
     virtual uint32_t queries() const = 0;
     // sampled images over buffers (the fast post's history taps); a device without them returns an empty image
     virtual Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) = 0;
+    // native OPTIMAL 2D texture supporting both SRV (binding 0) and UAV (binding 1) + hardware DCC
+    virtual bool supports_rw_image(VkFormat fmt) const { (void)fmt; return false; }
+    virtual Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) { (void)w; (void)h; (void)fmt; return {}; }
     virtual void destroy(Image& i) = 0;
     virtual VkSampler sampler(bool linear, bool unnormalized) = 0;
     virtual void destroy(VkSampler s) = 0;
     virtual void set_texture(uint32_t slot, const Image& i, VkSampler s) = 0;
+    virtual void set_storage_image(uint32_t slot, const Image& i) { (void)slot; (void)i; }
+    virtual void transition_rw_image(Image& i, bool for_write) { (void)i; (void)for_write; }
 };
 
 class Device : public Gpu {
@@ -182,10 +191,13 @@ public:
     // linear image over a buffer's memory (rows of w * bpp bytes from offset 0), left in GENERAL; empty if the driver lays it out
     // otherwise. destroy() leaves the buffer's memory alone (mem stays null).
     Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) override;
+    bool supports_rw_image(VkFormat fmt) const override;
+    Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
     VkSampler sampler(bool linear, bool unnormalized) override;
     void destroy(VkSampler s) override;
     void set_texture(uint32_t slot, const Image& i, VkSampler s) override;   // call outside begin()/submit()
+    void set_storage_image(uint32_t slot, const Image& i) override;
     void reset_textures();
     // hosted: set 0 of the d3d_ kernels (16 sampled images, then 2 storage images) for the bound recording;
     // each recording acquires a provably retired descriptor set (never mutated while bound/executable/pending).
@@ -345,7 +357,8 @@ private:
     bool budget_ = false;                     // the GPU offers VK_EXT_memory_budget
     bool set_bound_ = false;                  // hosted: set_ was bound by a dispatch since it was written
     VkDescriptorImageInfo slots_[kTexSlots] = {};   // hosted: what set_ holds, to write a fresh set
-    VkSampler tex_smp_ = VK_NULL_HANDLE;            // separated binding 1 sampler for fresh sets
+    VkDescriptorImageInfo storage_slots_[2] = {};   // binding 1 storage images (OPTIMAL RW history)
+    VkSampler tex_smp_ = VK_NULL_HANDLE;            // separated binding 2 sampler for fresh sets
     bool aco_ = false;
     bool aco_strict_ = false;
     std::string cache_dir_, shader_dir_, aco_reason_;

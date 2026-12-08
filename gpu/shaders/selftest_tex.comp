@@ -6,7 +6,7 @@
 #include "onr_common.glsl"
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) uniform texture2D tex[8];
-layout(set = 0, binding = 1) uniform sampler tex_smp;
+layout(set = 0, binding = 2) uniform sampler tex_smp;
 
 layout(push_constant, scalar) uniform P {
     F16x4Buf dst;
