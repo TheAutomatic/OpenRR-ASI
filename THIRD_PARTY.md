@@ -11,7 +11,7 @@ applies solely to `TheAutomatic` / this repository and does not grant any
 separate MIT or commercial license to third parties. These files are offline
 build tools only and are not linked into the distributed Windows runtime.
 
-OpenRR-ASI (`openrr-amd.asi`) is derived from upstream OpenRR and incorporates or adapts the following upstream and third-party software components:
+OtterRR (`OtterRR.asi`, formerly OpenRR-ASI) is derived from upstream OpenRR and incorporates or adapts the following upstream and third-party software components:
 
 ---
 
@@ -184,7 +184,7 @@ patch provenance and reproducible build instructions.
 
 ---
 
-## 7. Noto Sans CJK SC (`openrr-amd/lang/fonts/NotoSansCJKsc-Regular.ttf`)
+## 7. Noto Sans CJK SC (`OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf`)
 
 Menu CJK glyph coverage (`zh-CN`, `ja`, `ko`) uses Google Noto Sans CJK SC,
 licensed under the SIL Open Font License, Version 1.1.

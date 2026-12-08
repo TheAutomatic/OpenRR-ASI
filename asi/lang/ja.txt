@@ -1,8 +1,8 @@
-# OpenRR: the menu's texts in 日本語. Copy it into openrr-amd\lang in the game's folder and set
-# [OpenRR] Language=ja in openrr-amd.ini (or pick it in the menu).
+# OtterRR: the menu's texts in 日本語. Copy it into OtterRR\lang in the game's folder and set
+# [OtterRR] Language=ja in OtterRR.ini (or pick it in the menu).
 #
 # The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
-# OpenRR language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
+# OtterRR language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
 # OptiScaler has no CJK TTFFontPath configured, the tab falls back to English until configured and restarted.
 
 msgid "@language"
@@ -17,11 +17,11 @@ msgstr "状態"
 msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
 msgstr "OptiScaler Plugin API v3（RegisterProvider）が利用できません。OptiScaler v0.10 nightly に更新してください。"
 
-msgid "OpenRR provider registration was disabled at startup ([OpenRR] Enabled = false). Enable it below and restart the game."
-msgstr "起動時に OpenRR プロバイダー登録が無効でした（[OpenRR] Enabled = false）。下で有効化してゲームを再起動してください。"
+msgid "OtterRR provider registration was disabled at startup ([OtterRR] Enabled = false). Enable it below and restart the game."
+msgstr "起動時に OtterRR プロバイダー登録が無効でした（[OtterRR] Enabled = false）。下で有効化してゲームを再起動してください。"
 
-msgid "OpenRR could not register as an OptiScaler DLSSD provider. Check openrr-amd.log."
-msgstr "OpenRR を OptiScaler DLSSD プロバイダーとして登録できませんでした。openrr-amd.log を確認してください。"
+msgid "OtterRR could not register as an OptiScaler DLSSD provider. Check OtterRR.log."
+msgstr "OtterRR を OptiScaler DLSSD プロバイダーとして登録できませんでした。OtterRR.log を確認してください。"
 
 msgid "Idle: waiting for the game to create a DLSS Ray Reconstruction feature."
 msgstr "待機中：ゲーム側で DLSS レイ再構成が有効になるのを待っています。"
@@ -59,8 +59,8 @@ msgstr "バックエンド：%s"
 msgid "Backend note: %s"
 msgstr "バックエンド補足：%s"
 
-msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
-msgstr "履歴サンプラーがフォールバック中（手動ポスト合成；openrr-amd.log を確認）"
+msgid "History sampler fallback active (manual post blend; check OtterRR.log)"
+msgstr "履歴サンプラーがフォールバック中（手動ポスト合成；OtterRR.log を確認）"
 
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "解像度：%ux%u -> %ux%u"
@@ -80,11 +80,11 @@ msgstr "共存：dlssnr-amd.asi を検出（ダイレクトパス有効）"
 msgid "Execution & Backend"
 msgstr "実行とバックエンド"
 
-msgid "Enable OpenRR (Ray Reconstruction)"
-msgstr "OpenRR（レイ再構成）を有効化"
+msgid "Enable OtterRR (Ray Reconstruction)"
+msgstr "OtterRR（レイ再構成）を有効化"
 
-msgid "Registers OpenRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
-msgstr "OpenRR を OptiScaler のレイ再構成プロバイダーとして登録します（切替時は再起動が必要）。リアルタイム切替は OptiScaler の Upscalers -> RR Upscaler を使用してください。"
+msgid "Registers OtterRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
+msgstr "OtterRR を OptiScaler のレイ再構成プロバイダーとして登録します（切替時は再起動が必要）。リアルタイム切替は OptiScaler の Upscalers -> RR Upscaler を使用してください。"
 
 msgid "Auto (D3D12 Direct preferred)"
 msgstr "自動（D3D12 ダイレクト優先）"
@@ -92,11 +92,8 @@ msgstr "自動（D3D12 ダイレクト優先）"
 msgid "D3D12 Backend"
 msgstr "D3D12 バックエンド"
 
-msgid "Legacy"
-msgstr "レガシー"
-
-msgid "Legacy (Not Recommended)"
-msgstr "レガシー（非推奨）"
+msgid "Fidelity"
+msgstr "高精細 (Fidelity)"
 
 msgid "Standard"
 msgstr "標準"
@@ -104,14 +101,14 @@ msgstr "標準"
 msgid "Network Mode"
 msgstr "ネットワークモード"
 
-msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
-msgstr "標準モードは最適化パイプラインを実行し、下のパフォーマンスプリセットを有効にします。レガシーモードは未変更の FP16 参照カーネルを実行します（低速、プリセット無効）。"
+msgid "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
+msgstr "標準モードは高速化された最適化パイプラインを実行し、下のパフォーマンスプリセットを有効にします。高精細モードは完全な未削減リファレンスネットワークを実行します（最高画質・低速・プリセット無効）。"
 
 msgid "Performance Preset"
 msgstr "パフォーマンスプリセット"
 
-msgid "N/A (Legacy mode)"
-msgstr "利用不可（レガシーモード）"
+msgid "N/A (Fidelity mode)"
+msgstr "利用不可（高精細モード）"
 
 msgid "Performance presets are only available in Standard mode."
 msgstr "パフォーマンスプリセットは標準モードでのみ利用可能です。"
@@ -233,8 +230,8 @@ msgstr "半透明レイヤー不透明度・モーションを使用"
 msgid "Language"
 msgstr "言語"
 
-msgid "openrr-amd\\lang\\<name>.txt; the file reloads when it changes."
-msgstr "openrr-amd\\lang\\<name>.txt を読み込みます。ファイル変更時は自動再読込されます。"
+msgid "OtterRR\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "OtterRR\\lang\\<name>.txt を読み込みます。ファイル変更時は自動再読込されます。"
 
 msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
 msgstr "OptiScaler.ini のフォント設定を更新しました。ゲームを再起動すると反映されます。"
@@ -245,8 +242,8 @@ msgstr "OptiScaler の内蔵フォントは英語のみ対応です。日本語�
 msgid "Configure CJK Font in OptiScaler.ini"
 msgstr "OptiScaler.ini に日本語フォントを設定"
 
-msgid "No CJK font file found in openrr-amd\\lang\\fonts or C:\\Windows\\Fonts."
-msgstr "openrr-amd\\lang\\fonts または C:\\Windows\\Fonts に日本語フォントが見つかりません。"
+msgid "No CJK font file found in OtterRR\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "OtterRR\\lang\\fonts または C:\\Windows\\Fonts に日本語フォントが見つかりません。"
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "OptiScaler.ini に書き込めませんでした。ファイルの権限を確認してください。"

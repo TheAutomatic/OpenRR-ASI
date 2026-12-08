@@ -1,6 +1,6 @@
 // Adapted from mochi / DLSSNR-AMD (MIT, Copyright (c) 2026 mochizuki0323).
 #pragma once
-// A stall report in openrr-amd.log: when the game's frames stop for a while (or none came at all a minute after the
+// A stall report in OtterRR.log: when the game's frames stop for a while (or none came at all a minute after the
 // module loaded), what every thread of the process is doing - each thread's stack as return addresses into the
 // modules (module+offset, with the nearest export when the module has one) and, for the threads in OpenRR's own code, the
 // step they are in (Phase). A game that freezes leaves the place it froze in the log instead of nothing.

@@ -20,6 +20,8 @@ from .common import (
     REPO_ROOT,
     prepare_worktree,
     remove_worktree,
+    resolve_stage_asi,
+    resolve_stage_data,
     sync_win_file,
     sync_win_stage,
 )
@@ -84,8 +86,8 @@ def cmd_layer2(args: argparse.Namespace) -> int:
     cand_stage = Path(args.cand_stage)
     rep = run_layer2(
         run_dir=run_dir,
-        cand_asi=cand_stage / "OptiScaler/plugins/openrr-amd.asi",
-        cand_data=cand_stage / "openrr-amd",
+        cand_asi=resolve_stage_asi(cand_stage),
+        cand_data=resolve_stage_data(cand_stage),
         cand_stage=cand_stage,
         bench_exe=Path(args.bench_exe) if args.bench_exe else ACCEPTED_BENCH,
         units_exe=Path(args.units_exe) if args.units_exe else ACCEPTED_UNITS,
@@ -154,8 +156,8 @@ def cmd_layer3(args: argparse.Namespace) -> int:
     rep = run_layer3(
         run_dir=run_dir,
         candidate_id=args.candidate_id,
-        cand_asi=cand_stage / "OptiScaler/plugins/openrr-amd.asi",
-        cand_data=cand_stage / "openrr-amd",
+        cand_asi=resolve_stage_asi(cand_stage),
+        cand_data=resolve_stage_data(cand_stage),
         target_lock=args.target_lock,
         fast2_guardrail_max_reg_us=args.fast2_max_reg_us,
         noise_floor_us=args.noise_floor_us,

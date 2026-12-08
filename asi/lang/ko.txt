@@ -1,8 +1,8 @@
-# OpenRR: the menu's texts in 한국어. Copy it into openrr-amd\lang in the game's folder and set
-# [OpenRR] Language=ko in openrr-amd.ini (or pick it in the menu).
+# OtterRR: the menu's texts in 한국어. Copy it into OtterRR\lang in the game's folder and set
+# [OtterRR] Language=ko in OtterRR.ini (or pick it in the menu).
 #
 # The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
-# OpenRR language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
+# OtterRR language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
 # OptiScaler has no CJK TTFFontPath configured, the tab falls back to English until configured and restarted.
 
 msgid "@language"
@@ -17,11 +17,11 @@ msgstr "상태"
 msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
 msgstr "OptiScaler Plugin API v3(RegisterProvider)를 사용할 수 없습니다. OptiScaler v0.10 nightly로 업데이트하세요."
 
-msgid "OpenRR provider registration was disabled at startup ([OpenRR] Enabled = false). Enable it below and restart the game."
-msgstr "시작 시 OpenRR 공급자 등록이 비활성화되었습니다([OpenRR] Enabled = false). 아래에서 활성화한 뒤 게임을 재시작하세요."
+msgid "OtterRR provider registration was disabled at startup ([OtterRR] Enabled = false). Enable it below and restart the game."
+msgstr "시작 시 OtterRR 공급자 등록이 비활성화되었습니다([OtterRR] Enabled = false). 아래에서 활성화한 뒤 게임을 재시작하세요."
 
-msgid "OpenRR could not register as an OptiScaler DLSSD provider. Check openrr-amd.log."
-msgstr "OpenRR를 OptiScaler DLSSD 공급자로 등록하지 못했습니다. openrr-amd.log를 확인하세요."
+msgid "OtterRR could not register as an OptiScaler DLSSD provider. Check OtterRR.log."
+msgstr "OtterRR를 OptiScaler DLSSD 공급자로 등록하지 못했습니다. OtterRR.log를 확인하세요."
 
 msgid "Idle: waiting for the game to create a DLSS Ray Reconstruction feature."
 msgstr "대기 중: 게임에서 DLSS 레이 리컨스트럭션이 활성화되기를 기다리는 중입니다."
@@ -59,8 +59,8 @@ msgstr "백엔드: %s"
 msgid "Backend note: %s"
 msgstr "백엔드 참고: %s"
 
-msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
-msgstr "히스토리 샘플러 폴백 활성 (수동 포스트 블렌딩; openrr-amd.log 확인)"
+msgid "History sampler fallback active (manual post blend; check OtterRR.log)"
+msgstr "히스토리 샘플러 폴백 활성 (수동 포스트 블렌딩; OtterRR.log 확인)"
 
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "해상도: %ux%u -> %ux%u"
@@ -80,11 +80,11 @@ msgstr "공존: dlssnr-amd.asi 감지됨 (다이렉트 경로 활성)"
 msgid "Execution & Backend"
 msgstr "실행 및 백엔드"
 
-msgid "Enable OpenRR (Ray Reconstruction)"
-msgstr "OpenRR 활성화 (레이 리컨스트럭션)"
+msgid "Enable OtterRR (Ray Reconstruction)"
+msgstr "OtterRR 활성화 (레이 리컨스트럭션)"
 
-msgid "Registers OpenRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
-msgstr "OpenRR를 OptiScaler 레이 리컨스트럭션 공급자로 등록합니다(전환 시 재시작 필요). 실시간 전환은 OptiScaler의 Upscalers -> RR Upscaler를 사용하세요."
+msgid "Registers OtterRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
+msgstr "OtterRR를 OptiScaler 레이 리컨스트럭션 공급자로 등록합니다(전환 시 재시작 필요). 실시간 전환은 OptiScaler의 Upscalers -> RR Upscaler를 사용하세요."
 
 msgid "Auto (D3D12 Direct preferred)"
 msgstr "자동 (D3D12 다이렉트 우선)"
@@ -92,11 +92,8 @@ msgstr "자동 (D3D12 다이렉트 우선)"
 msgid "D3D12 Backend"
 msgstr "D3D12 백엔드"
 
-msgid "Legacy"
-msgstr "레거시"
-
-msgid "Legacy (Not Recommended)"
-msgstr "레거시 (비권장)"
+msgid "Fidelity"
+msgstr "고화질 (Fidelity)"
 
 msgid "Standard"
 msgstr "표준"
@@ -104,14 +101,14 @@ msgstr "표준"
 msgid "Network Mode"
 msgstr "네트워크 모드"
 
-msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
-msgstr "표준 모드는 최적화된 파이프라인을 실행하며 아래 성능 프리셋을 활성화합니다. 레거시 모드는 원본 FP16 참조 커널을 실행합니다(느림, 프리셋 비활성화)."
+msgid "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
+msgstr "표준 모드는 빠른 최적화 파이프라인을 실행하며 아래 성능 프리셋을 활성화합니다. 고화질 모드는 전체 미압축 참조 네트워크를 실행합니다(최고 화질, 느림, 프리셋 비활성화)."
 
 msgid "Performance Preset"
 msgstr "성능 프리셋"
 
-msgid "N/A (Legacy mode)"
-msgstr "사용 불가 (레거시 모드)"
+msgid "N/A (Fidelity mode)"
+msgstr "사용 불가 (고화질 모드)"
 
 msgid "Performance presets are only available in Standard mode."
 msgstr "성능 프리셋은 표준 모드에서만 사용할 수 있습니다."
@@ -233,8 +230,8 @@ msgstr "반투명 레이어 불투명도 및 모션 사용"
 msgid "Language"
 msgstr "언어"
 
-msgid "openrr-amd\\lang\\<name>.txt; the file reloads when it changes."
-msgstr "openrr-amd\\lang\\<name>.txt 파일을 읽으며, 변경 시 자동으로 다시 로드됩니다."
+msgid "OtterRR\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "OtterRR\\lang\\<name>.txt 파일을 읽으며, 변경 시 자동으로 다시 로드됩니다."
 
 msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
 msgstr "OptiScaler.ini 글꼴 설정이 업데이트되었습니다. 게임을 재시작하면 적용됩니다."
@@ -245,8 +242,8 @@ msgstr "OptiScaler 기본 글꼴은 영문만 지원합니다. 한국어를 표�
 msgid "Configure CJK Font in OptiScaler.ini"
 msgstr "OptiScaler.ini에 한글 글꼴 설정"
 
-msgid "No CJK font file found in openrr-amd\\lang\\fonts or C:\\Windows\\Fonts."
-msgstr "openrr-amd\\lang\\fonts 또는 C:\\Windows\\Fonts에서 한글 글꼴 파일을 찾을 수 없습니다."
+msgid "No CJK font file found in OtterRR\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "OtterRR\\lang\\fonts 또는 C:\\Windows\\Fonts에서 한글 글꼴 파일을 찾을 수 없습니다."
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "OptiScaler.ini에 쓸 수 없습니다. 파일 권한을 확인하세요."

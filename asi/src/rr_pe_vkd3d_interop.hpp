@@ -144,7 +144,7 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
 
     rr_vk_use_loader(0);
     openrr::pe::vulkan_entry_points();
-    log("[openrr] vkd3d-proton interop: Vulkan entry points from %s (missing=%d%s%s)",
+    log("[OtterRR] vkd3d-proton interop: Vulkan entry points from %s (missing=%d%s%s)",
         rr_vk_source ? rr_vk_source : "none", rr_vk_missing,
         rr_vk_missing ? ", first=" : "", rr_vk_missing && rr_vk_first_missing ? rr_vk_first_missing : "");
 
@@ -272,7 +272,7 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
     out.queue_index = qidx;
     out.supports_d24s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
 
-    log("[openrr] vkd3d-proton direct Vulkan interop active (prepared=%d, fp8_ext=%d, interop1=%d, qfam=%u, qidx=%u)",
+    log("[OtterRR] vkd3d-proton direct Vulkan interop active (prepared=%d, fp8_ext=%d, interop1=%d, qfam=%u, qidx=%u)",
         int(has_prepared), int(has_f8), int(interop1 != nullptr), qfam, qidx);
     return true;
 }

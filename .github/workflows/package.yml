@@ -1,4 +1,4 @@
-name: Package OpenRR OptiScaler Release
+name: Package OtterRR OptiScaler Release
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       package_name:
-        description: 'Optional custom zip stem (leave empty for OpenRR-v<version>-OptiScaler)'
+        description: 'Optional custom zip stem (leave empty for OtterRR-v<version>-OptiScaler)'
         required: false
         default: ''
         type: string
@@ -103,7 +103,7 @@ jobs:
           OPENRR_CJK_FONT_SHA256: ${{ vars.OPENRR_CJK_FONT_SHA256 }}
         run: bash asi/build/ci/prepare_ci_deps.sh
 
-      - name: Build OpenRR ASI, offline ACO records & release zip
+      - name: Build OtterRR ASI, offline ACO records & release zip
         env:
           OPENRR_CLEAN_STAGE: '1'
           OPENRR_BUILD_ACO: '1'
@@ -116,14 +116,14 @@ jobs:
       - name: Validate all SPIR-V shaders & Python unit tests
         run: |
           set -euo pipefail
-          printf '%s\0' build/asi/stage/openrr-amd/shaders/*.spv build/asi/stage/openrr-amd/shaders-gfx11/*.spv | \
+          printf '%s\0' build/asi/stage/OtterRR/shaders/*.spv build/asi/stage/OtterRR/shaders-gfx11/*.spv | \
             xargs -0 -n 1 -P "${OPENRR_BUILD_JOBS:-4}" spirv-val --scalar-block-layout
           python3 -m unittest discover -s asi/tests -p "test_*.py" -v
 
       - name: Upload release package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: OpenRR-OptiScaler-Package
+          name: OtterRR-OptiScaler-Package
           path: dist/*
           if-no-files-found: error
           retention-days: 30
@@ -131,8 +131,8 @@ jobs:
       - name: Upload separated debug symbols
         uses: actions/upload-artifact@v7
         with:
-          name: OpenRR-Debug-Symbols
-          path: build/asi/openrr-amd.debug
+          name: OtterRR-Debug-Symbols
+          path: build/asi/OtterRR.debug
           if-no-files-found: error
           retention-days: 30
 
@@ -147,13 +147,13 @@ jobs:
       - name: Download packaged release artifacts
         uses: actions/download-artifact@v8
         with:
-          name: OpenRR-OptiScaler-Package
+          name: OtterRR-OptiScaler-Package
           path: dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          name: OpenRR ${{ github.ref_name }} (OptiScaler Plugin)
+          name: OtterRR ${{ github.ref_name }} (OptiScaler Plugin)
           files: |
             dist/*.zip
             dist/*.sha256

@@ -27,31 +27,31 @@ def _make_pe64(extra: bytes = b"") -> bytes:
 def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
     stage = root / "stage"
     (stage / "OptiScaler" / "plugins").mkdir(parents=True)
-    (stage / "openrr-amd" / "shaders").mkdir(parents=True)
-    (stage / "openrr-amd" / "shaders-gfx11").mkdir(parents=True)
-    (stage / "openrr-amd" / "lang" / "fonts").mkdir(parents=True)
-    (stage / "openrr-amd" / "patches").mkdir(parents=True)
-    (stage / "openrr-amd" / "tools").mkdir(parents=True)
+    (stage / "OtterRR" / "shaders").mkdir(parents=True)
+    (stage / "OtterRR" / "shaders-gfx11").mkdir(parents=True)
+    (stage / "OtterRR" / "lang" / "fonts").mkdir(parents=True)
+    (stage / "OtterRR" / "patches").mkdir(parents=True)
+    (stage / "OtterRR" / "tools").mkdir(parents=True)
 
-    (stage / "OptiScaler" / "plugins" / "openrr-amd.asi").write_bytes(
+    (stage / "OptiScaler" / "plugins" / "OtterRR.asi").write_bytes(
         _make_pe64(b"\0InitializeASI\0OptiPluginInit\0")
     )
-    (stage / "openrr-amd.ini").write_text("openrr-amd.ini content\n", encoding="utf-8")
+    (stage / "OtterRR.ini").write_text("OtterRR.ini content\n", encoding="utf-8")
     for dname in package_release.DATA_DOC_FILES:
-        (stage / "openrr-amd" / dname).write_text(f"{dname} content\n", encoding="utf-8")
+        (stage / "OtterRR" / dname).write_text(f"{dname} content\n", encoding="utf-8")
 
     for lname in package_release.LANG_FILES:
-        (stage / "openrr-amd" / "lang" / lname).write_text('msgid "k"\nmsgstr "v"\n', encoding="utf-8")
+        (stage / "OtterRR" / "lang" / lname).write_text('msgid "k"\nmsgstr "v"\n', encoding="utf-8")
     for fname in package_release.FONT_FILES:
-        (stage / "openrr-amd" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
+        (stage / "OtterRR" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
     for pname in package_release.PATCH_FILES:
-        (stage / "openrr-amd" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
+        (stage / "OtterRR" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
     for tname in package_release.TOOL_FILES:
         if tname.endswith(".exe"):
-            (stage / "openrr-amd" / "tools" / tname).write_bytes(_make_pe64(b"\0openrr-cap-check\0"))
+            (stage / "OtterRR" / "tools" / tname).write_bytes(_make_pe64(b"\0otterrr-cap-check\0"))
         else:
-            (stage / "openrr-amd" / "tools" / tname).write_text(
-                "#!/usr/bin/env python3\n\"\"\"OpenRR capture checker test stub.\"\"\"\nprint('ok')\n",
+            (stage / "OtterRR" / "tools" / tname).write_text(
+                "#!/usr/bin/env python3\n\"\"\"OtterRR capture checker test stub.\"\"\"\nprint('ok')\n",
                 encoding="utf-8",
             )
 
@@ -59,8 +59,8 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
     for idx in range(shader_count):
         stem = f"kernel_{idx:03d}"
         spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + idx, 0) + struct.pack("<I", idx)
-        (stage / "openrr-amd" / "shaders" / f"{stem}.spv").write_bytes(spv)
-        (stage / "openrr-amd" / "shaders-gfx11" / f"{stem}.spv").write_bytes(spv)
+        (stage / "OtterRR" / "shaders" / f"{stem}.spv").write_bytes(spv)
+        (stage / "OtterRR" / "shaders-gfx11" / f"{stem}.spv").write_bytes(spv)
 
         key = f"{fnv(spv):016x}"
         nrp_body = bytearray(104)
@@ -80,7 +80,7 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         )
 
     for tgt in package_release.ACO_TARGETS:
-        pkg = stage / "openrr-amd" / "aco" / tgt / "openrr-d3d12-v1"
+        pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
         pkg.mkdir(parents=True)
         mani = {
             "schema": 1,
@@ -123,32 +123,34 @@ class PackageReleaseTests(unittest.TestCase):
             stage = _build_valid_stage(root)
             out1 = root / "out1"
             out2 = root / "out2"
-            z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OpenRR-test")
-            z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OpenRR-test")
+            z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OtterRR-test")
+            z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OtterRR-test")
             expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
-            self.assertEqual(s1.read_text(encoding="utf-8"), f"{h1}  OpenRR-test.zip\n")
+            self.assertEqual(s1.read_text(encoding="utf-8"), f"{h1}  OtterRR-test.zip\n")
             with zipfile.ZipFile(z1, "r") as zf:
                 names = zf.namelist()
-                tool_info = zf.getinfo("openrr-amd/tools/openrr-cap-check.exe")
+                tool_info = zf.getinfo("OtterRR/tools/otterrr-cap-check.exe")
                 self.assertEqual((tool_info.external_attr >> 16) & 0o777, 0o755)
-                py_tool_info = zf.getinfo("openrr-amd/tools/openrr-cap-check.py")
+                py_tool_info = zf.getinfo("OtterRR/tools/otterrr-cap-check.py")
                 self.assertEqual((py_tool_info.external_attr >> 16) & 0o777, 0o755)
-            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "0.1.8plus2")
+            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "1.0.0-beta1")
             self.assertEqual(len(names), expected_count)
-            self.assertIn("OptiScaler/plugins/openrr-amd.asi", names)
-            self.assertIn("openrr-amd/tools/openrr-cap-check.exe", names)
-            self.assertIn("openrr-amd/tools/openrr-cap-check.py", names)
-            self.assertIn("openrr-amd/OpenRR_LICENSE.txt", names)
-            self.assertIn("openrr-amd/OpenRR_NOTICE.txt", names)
-            self.assertIn("openrr-amd/OpenRR_THIRD_PARTY.md", names)
+            self.assertIn("OptiScaler/plugins/OtterRR.asi", names)
+            self.assertIn("OtterRR.ini", names)
+            self.assertIn("OtterRR/tools/otterrr-cap-check.exe", names)
+            self.assertIn("OtterRR/tools/otterrr-cap-check.py", names)
+            self.assertIn("OtterRR/OtterRR_LICENSE.txt", names)
+            self.assertIn("OtterRR/OtterRR_NOTICE.txt", names)
+            self.assertIn("OtterRR/OtterRR_THIRD_PARTY.md", names)
             self.assertNotIn("openrr-ngx-host.dll", names)
             self.assertNotIn("LICENSE", names)
             self.assertNotIn("NOTICE", names)
             self.assertNotIn("THIRD_PARTY.md", names)
-            self.assertNotIn("plugins/openrr-amd.asi", names)
+            self.assertNotIn("plugins/OtterRR.asi", names)
+            self.assertNotIn("OptiScaler/plugins/openrr-amd.asi", names)
             self.assertTrue(all("\\" not in n for n in names))
 
     def test_rejects_root_license_or_wrong_doc_casing(self):
@@ -169,9 +171,9 @@ class PackageReleaseTests(unittest.TestCase):
                 package_release.validate_stage(stage)
             (stage / "NOTICE").unlink()
 
-            tmp_doc = stage / "openrr-amd" / "_tmp_tp.md"
-            (stage / "openrr-amd" / "OpenRR_THIRD_PARTY.md").rename(tmp_doc)
-            tmp_doc.rename(stage / "openrr-amd" / "openrr_third_party.md")
+            tmp_doc = stage / "OtterRR" / "_tmp_tp.md"
+            (stage / "OtterRR" / "OtterRR_THIRD_PARTY.md").rename(tmp_doc)
+            tmp_doc.rename(stage / "OtterRR" / "otterrr_third_party.md")
             with self.assertRaisesRegex(RuntimeError, "Exact case mismatch"):
                 package_release.validate_stage(stage)
 
@@ -188,14 +190,14 @@ class PackageReleaseTests(unittest.TestCase):
     def test_rejects_log_residue(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            (stage / "OptiScaler" / "plugins" / "openrr-amd.log").write_text("leftover\n", encoding="utf-8")
+            (stage / "OptiScaler" / "plugins" / "OtterRR.log").write_text("leftover\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Forbidden staged artifact"):
                 package_release.validate_stage(stage)
 
     def test_rejects_forbidden_env_string_in_asi(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            asi = stage / "OptiScaler" / "plugins" / "openrr-amd.asi"
+            asi = stage / "OptiScaler" / "plugins" / "OtterRR.asi"
             asi.write_bytes(_make_pe64(b"\0InitializeASI\0OptiPluginInit\0ONR_RR_COMPILER\0"))
             with self.assertRaisesRegex(RuntimeError, "Forbidden test/override strings"):
                 package_release.validate_stage(stage)
@@ -203,14 +205,14 @@ class PackageReleaseTests(unittest.TestCase):
     def test_rejects_gfx11_fp8_extension_and_corrupt_nrp(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            gfx11_spv = stage / "openrr-amd" / "shaders-gfx11" / "kernel_000.spv"
+            gfx11_spv = stage / "OtterRR" / "shaders-gfx11" / "kernel_000.spv"
             orig = gfx11_spv.read_bytes()
             gfx11_spv.write_bytes(orig + b"\0SPV_EXT_shader_float8\0")
             with self.assertRaisesRegex(RuntimeError, "SPV_EXT_shader_float8"):
                 package_release.validate_stage(stage)
 
             gfx11_spv.write_bytes(orig)
-            nrp = next((stage / "openrr-amd" / "aco" / "gfx1200" / "openrr-d3d12-v1").glob("*.nrp"))
+            nrp = next((stage / "OtterRR" / "aco" / "gfx1200" / "openrr-d3d12-v1").glob("*.nrp"))
             nrp.write_bytes(b"CORRUPT!" + nrp.read_bytes()[8:])
             with self.assertRaisesRegex(RuntimeError, "NRPAL002"):
                 package_release.validate_stage(stage)
@@ -218,7 +220,7 @@ class PackageReleaseTests(unittest.TestCase):
     def test_rejects_corrupt_or_missing_tool_pe(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            tool = stage / "openrr-amd" / "tools" / "openrr-cap-check.exe"
+            tool = stage / "OtterRR" / "tools" / "otterrr-cap-check.exe"
             tool.write_bytes(b"not a PE binary")
             with self.assertRaisesRegex(RuntimeError, "Invalid DOS header"):
                 package_release.validate_stage(stage)
@@ -229,7 +231,7 @@ class PackageReleaseTests(unittest.TestCase):
     def test_rejects_corrupt_or_missing_script_tool(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            py_tool = stage / "openrr-amd" / "tools" / "openrr-cap-check.py"
+            py_tool = stage / "OtterRR" / "tools" / "otterrr-cap-check.py"
             py_tool.write_bytes(b"no shebang here" + b"x" * 64)
             with self.assertRaisesRegex(RuntimeError, "Invalid script tool asset"):
                 package_release.validate_stage(stage)
@@ -283,8 +285,8 @@ class PackageReleaseTests(unittest.TestCase):
             root = Path(td)
             stage = _build_valid_stage(root, shader_count=94)
             # Duplicate two SPV pairs (94 files -> 92 unique FNV hashes) and drop their stale records.
-            spv_dir = stage / "openrr-amd" / "shaders"
-            gfx_dir = stage / "openrr-amd" / "shaders-gfx11"
+            spv_dir = stage / "OtterRR" / "shaders"
+            gfx_dir = stage / "OtterRR" / "shaders-gfx11"
             stale_keys = set()
             for dst_idx, src_idx in ((92, 0), (93, 1)):
                 dst_spv = spv_dir / f"kernel_{dst_idx:03d}.spv"
@@ -293,7 +295,7 @@ class PackageReleaseTests(unittest.TestCase):
                 dst_spv.write_bytes(src_bytes)
                 (gfx_dir / f"kernel_{dst_idx:03d}.spv").write_bytes(src_bytes)
             for tgt in package_release.ACO_TARGETS:
-                pkg = stage / "openrr-amd" / "aco" / tgt / "openrr-d3d12-v1"
+                pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
                 mani_path = pkg / "manifest.json"
                 mani = json.loads(mani_path.read_text(encoding="utf-8"))
                 for key in stale_keys:
@@ -304,7 +306,7 @@ class PackageReleaseTests(unittest.TestCase):
             package_release.validate_stage(stage)
 
             # Removing one active hash must still fail coverage validation.
-            tgt_pkg = stage / "openrr-amd" / "aco" / "gfx1201" / "openrr-d3d12-v1"
+            tgt_pkg = stage / "OtterRR" / "aco" / "gfx1201" / "openrr-d3d12-v1"
             mani = json.loads((tgt_pkg / "manifest.json").read_text(encoding="utf-8"))
             dropped_key = next(iter(mani["records"]))
             dropped_row = mani["records"].pop(dropped_key)

@@ -14,10 +14,32 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+def resolve_stage_asi(stage: Path) -> Path:
+    """Resolve the staged ASI binary, preferring OtterRR.asi with fallback to legacy openrr-amd.asi."""
+    otter = stage / "OptiScaler" / "plugins" / "OtterRR.asi"
+    if otter.is_file():
+        return otter
+    legacy = stage / "OptiScaler" / "plugins" / "openrr-amd.asi"
+    if legacy.is_file():
+        return legacy
+    return otter
+
+
+def resolve_stage_data(stage: Path) -> Path:
+    """Resolve the staged data directory, preferring OtterRR/ with fallback to legacy openrr-amd/."""
+    otter = stage / "OtterRR"
+    if otter.is_dir():
+        return otter
+    legacy = stage / "openrr-amd"
+    if legacy.is_dir():
+        return legacy
+    return otter
+
+
 ACCEPTED_DIR = REPO_ROOT / "build" / "s2-5-accepted"
 ACCEPTED_STAGE = ACCEPTED_DIR / "stage"
-ACCEPTED_ASI = ACCEPTED_STAGE / "OptiScaler" / "plugins" / "openrr-amd.asi"
-ACCEPTED_DATA = ACCEPTED_STAGE / "openrr-amd"
+ACCEPTED_ASI = resolve_stage_asi(ACCEPTED_STAGE)
+ACCEPTED_DATA = resolve_stage_data(ACCEPTED_STAGE)
 ACCEPTED_BENCH = ACCEPTED_DIR / "openrr_bench.exe"
 ACCEPTED_UNITS = ACCEPTED_DIR / "test_asi_units.exe"
 ACCEPTED_OVFL = REPO_ROOT / "build" / "wave-e" / "wave_e_ovfl_stress.exe"
@@ -297,13 +319,15 @@ def sync_win_stage(
     protected: tuple[Path, ...] = (),
 ) -> tuple[Path, Path]:
     """Ensure dst_root holds an exact, up-to-date copy of (src_asi, src_data)."""
-    dst_asi = dst_root / "OptiScaler" / "plugins" / "openrr-amd.asi"
-    dst_data = dst_root / "openrr-amd"
+    dst_asi = dst_root / "OptiScaler" / "plugins" / src_asi.name
+    dst_data = dst_root / src_data.name
     sig_file = dst_root / ".stage_sig.json"
 
     src_asi_r, src_data_r = src_asi.resolve(), src_data.resolve()
     dst_root_r, dst_asi_r, dst_data_r = dst_root.resolve(), dst_asi.resolve(), dst_data.resolve()
     want = {
+        "asi_name": src_asi.name,
+        "data_name": src_data.name,
         "asi_sha256": sha256_file(src_asi),
         "data_sig": _dir_content_signature(src_data),
     }

@@ -1,7 +1,7 @@
-# OpenRR: the menu's texts in English, made from the code by asi/build/make_lang.py.
-# A copy with its msgstr lines translated is a new language (openrr-amd\lang\<name>.txt,
-# [OpenRR] Language in openrr-amd.ini); msgid "@language" names it in the menu, msgid "@font" its
-# letters (openrr-amd\lang\fonts\..., else the Windows CJK fonts, else English stays).
+# OtterRR: the menu's texts in English, made from the code by asi/build/make_lang.py.
+# A copy with its msgstr lines translated is a new language (OtterRR\lang\<name>.txt,
+# [OtterRR] Language in OtterRR.ini); msgid "@language" names it in the menu, msgid "@font" its
+# letters (OtterRR\lang\fonts\..., else the Windows CJK fonts, else English stays).
 
 msgid "@language"
 msgstr "English"
@@ -12,11 +12,11 @@ msgstr "Status"
 msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
 msgstr "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
 
-msgid "OpenRR provider registration was disabled at startup ([OpenRR] Enabled = false). Enable it below and restart the game."
-msgstr "OpenRR provider registration was disabled at startup ([OpenRR] Enabled = false). Enable it below and restart the game."
+msgid "OtterRR provider registration was disabled at startup ([OtterRR] Enabled = false). Enable it below and restart the game."
+msgstr "OtterRR provider registration was disabled at startup ([OtterRR] Enabled = false). Enable it below and restart the game."
 
-msgid "OpenRR could not register as an OptiScaler DLSSD provider. Check openrr-amd.log."
-msgstr "OpenRR could not register as an OptiScaler DLSSD provider. Check openrr-amd.log."
+msgid "OtterRR could not register as an OptiScaler DLSSD provider. Check OtterRR.log."
+msgstr "OtterRR could not register as an OptiScaler DLSSD provider. Check OtterRR.log."
 
 msgid "Idle: waiting for the game to create a DLSS Ray Reconstruction feature."
 msgstr "Idle: waiting for the game to create a DLSS Ray Reconstruction feature."
@@ -54,8 +54,8 @@ msgstr "Backend: %s"
 msgid "Backend note: %s"
 msgstr "Backend note: %s"
 
-msgid "History sampler fallback active (manual post blend; check openrr-amd.log)"
-msgstr "History sampler fallback active (manual post blend; check openrr-amd.log)"
+msgid "History sampler fallback active (manual post blend; check OtterRR.log)"
+msgstr "History sampler fallback active (manual post blend; check OtterRR.log)"
 
 msgid "Resolution: %ux%u -> %ux%u"
 msgstr "Resolution: %ux%u -> %ux%u"
@@ -75,11 +75,11 @@ msgstr "Coexistence: dlssnr-amd.asi detected (Direct path active)"
 msgid "Execution & Backend"
 msgstr "Execution & Backend"
 
-msgid "Enable OpenRR (Ray Reconstruction)"
-msgstr "Enable OpenRR (Ray Reconstruction)"
+msgid "Enable OtterRR (Ray Reconstruction)"
+msgstr "Enable OtterRR (Ray Reconstruction)"
 
-msgid "Registers OpenRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
-msgstr "Registers OpenRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
+msgid "Registers OtterRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
+msgstr "Registers OtterRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."
 
 msgid "Auto (D3D12 Direct preferred)"
 msgstr "Auto (D3D12 Direct preferred)"
@@ -87,8 +87,8 @@ msgstr "Auto (D3D12 Direct preferred)"
 msgid "D3D12 Backend"
 msgstr "D3D12 Backend"
 
-msgid "Legacy (Not Recommended)"
-msgstr "Legacy (Not Recommended)"
+msgid "Fidelity"
+msgstr "Fidelity"
 
 msgid "Standard"
 msgstr "Standard"
@@ -96,11 +96,11 @@ msgstr "Standard"
 msgid "Network Mode"
 msgstr "Network Mode"
 
-msgid "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
-msgstr "Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."
+msgid "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
+msgstr "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
 
-msgid "N/A (Legacy mode)"
-msgstr "N/A (Legacy mode)"
+msgid "N/A (Fidelity mode)"
+msgstr "N/A (Fidelity mode)"
 
 msgid "Performance Preset"
 msgstr "Performance Preset"
@@ -137,9 +137,6 @@ msgstr "Ultra Performance"
 
 msgid "Runtime: %s"
 msgstr "Runtime: %s"
-
-msgid "Legacy"
-msgstr "Legacy"
 
 msgid "Building fast kernels"
 msgstr "Building fast kernels"
@@ -228,8 +225,8 @@ msgstr "Use Transparency Layer Opacity & Motion"
 msgid "Language"
 msgstr "Language"
 
-msgid "openrr-amd\\lang\\<name>.txt; the file reloads when it changes."
-msgstr "openrr-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgid "OtterRR\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "OtterRR\\lang\\<name>.txt; the file reloads when it changes."
 
 msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
 msgstr "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
@@ -240,8 +237,8 @@ msgstr "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFo
 msgid "Configure CJK Font in OptiScaler.ini"
 msgstr "Configure CJK Font in OptiScaler.ini"
 
-msgid "No CJK font file found in openrr-amd\\lang\\fonts or C:\\Windows\\Fonts."
-msgstr "No CJK font file found in openrr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgid "No CJK font file found in OtterRR\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "No CJK font file found in OtterRR\\lang\\fonts or C:\\Windows\\Fonts."
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "Could not write OptiScaler.ini. Check file permissions."

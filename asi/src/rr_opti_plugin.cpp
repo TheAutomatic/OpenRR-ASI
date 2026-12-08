@@ -80,9 +80,9 @@ std::string lang_folder() {
         if (!found.empty()) return openrr::u8::text(found / L"lang");
     }
     WIN32_FILE_ATTRIBUTE_DATA a{};
-    if (openrr::u8::attributes_ex(base + "\\openrr-amd\\lang", &a) &&
+    if (openrr::u8::attributes_ex(base + "\\OtterRR\\lang", &a) &&
         (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        return base + "\\openrr-amd\\lang";
+        return base + "\\OtterRR\\lang";
     return base + "\\lang";
 }
 
@@ -297,7 +297,7 @@ void poll_pending_font() {
         g->pending_stamp = {};
         g->change_seen_ms = 0;
         g->last_write_ms = now;
-        openrr::pe::log("[openrr] restored OptiScaler.ini [Menu] TTFFontPath after external save");
+        openrr::pe::log("[OtterRR] restored OptiScaler.ini [Menu] TTFFontPath after external save");
     } else if (r == FontRepairResult::CustomFont) {
         // User manually configured a different custom TTF font; respect their edit and stop guarding.
         g->last_known_stamp = cur_stamp;
@@ -329,7 +329,10 @@ std::string fmt(const char* pattern, ...) {
 }
 
 struct TabState {
-    openrr::ini_edit::Ini ini{openrr::u8::path(module_dir()) / L"openrr-amd.ini"};
+    openrr::ini_edit::Ini ini{openrr::u8::path(module_dir()) / L"OtterRR.ini"};
+    openrr::ini_edit::Ini legacy_ini{openrr::u8::path(module_dir()) / L"openrr-amd.ini"};
+    bool ini_missing = false;
+    bool legacy_ready = false;
     bool opti_font_ready_at_launch = false;
     bool font_checked = false;
     bool font_configured_pending_restart = false;
@@ -376,7 +379,7 @@ struct TabState {
         const std::filesystem::path base = openrr::u8::path(module_dir());
         std::filesystem::path data_dir = openrr::pe::installed_data_dir(base, L"patches");
         if (data_dir.empty()) data_dir = openrr::pe::installed_data_dir(base, L"shaders");
-        if (data_dir.empty()) data_dir = base / L"openrr-amd";
+        if (data_dir.empty()) data_dir = base / L"OtterRR";
 
         const std::filesystem::path shader_dir = data_dir / L"shaders";
         const bool hfa_spvs =
@@ -387,7 +390,7 @@ struct TabState {
         if (!hfa_spvs) {
             preset_probe.balanced_ok = false;
             preset_probe.performance_ok = false;
-            preset_probe.reason = "4-Dec HeadFA shaders missing in openrr-amd\\shaders";
+            preset_probe.reason = "4-Dec HeadFA shaders missing in OtterRR\\shaders";
             return;
         }
 
@@ -433,12 +436,32 @@ struct TabState {
         cached_langs = openrr::lang::list(lang_folder());
     }
 
+    std::string get_opt(const char* key, const char* def = "") const {
+        if (auto v = ini.try_get("OtterRR", key)) return *v;
+        if (auto v = ini.try_get("OpenRR", key)) return *v;
+        if (legacy_ready) {
+            if (auto v = legacy_ini.try_get("OtterRR", key)) return *v;
+            if (auto v = legacy_ini.try_get("OpenRR", key)) return *v;
+        }
+        return def ? std::string(def) : std::string();
+    }
+
+    void set_opt(const char* key, const std::string& val) {
+        if (ini_missing && legacy_ready) {
+            openrr::ini_edit::migrate_legacy_ini(ini, legacy_ini);
+            ini_missing = false;
+        } else {
+            (void)ini.rename_section_if_absent("OpenRR", "OtterRR");
+        }
+        ini.set("OtterRR", key, val);
+    }
+
     void sync_language() {
         if (!font_checked) {
             opti_font_ready_at_launch = optiscaler_has_custom_ttf();
             font_checked = true;
         }
-        (void)openrr::lang::sync(lang_folder(), ini.get("OpenRR", "Language", ""));
+        (void)openrr::lang::sync(lang_folder(), get_opt("Language", ""));
         if (table_needs_non_latin_font() && !opti_font_ready_at_launch) {
             openrr::lang::suspended() = true;
         } else {
@@ -447,9 +470,9 @@ struct TabState {
     }
 
     bool checkbox_ini(const char* label, const char* id_suffix, const char* key, bool def) {
-        bool v = bool_val(ini.get("OpenRR", key, def ? "true" : "false"), def);
+        bool v = bool_val(get_opt(key, def ? "true" : "false"), def);
         if (g_api->Checkbox(tr_id(label, id_suffix), &v)) {
-            ini.set("OpenRR", key, v ? "true" : "false");
+            set_opt(key, v ? "true" : "false");
             return true;
         }
         return false;
@@ -462,7 +485,8 @@ struct TabState {
         const bool tab_reopened = (last_draw_ms == 0) || (now_draw >= last_draw_ms && (now_draw - last_draw_ms) > 250);
         last_draw_ms = now_draw;
 
-        ini.refresh();
+        ini_missing = (ini.refresh() == openrr::ini_edit::Ini::Refresh::Missing);
+        legacy_ready = ini_missing && (legacy_ini.refresh() == openrr::ini_edit::Ini::Refresh::Ready);
         sync_language();
 
         const openrr::control::Shared st = openrr::pe::control::snapshot();
@@ -471,7 +495,7 @@ struct TabState {
 
         // ---- Status card ----
         g_api->Section(tr("Status"));
-        g_api->TextDisabled(fmt("OpenRR %s (%s)  |  %s",
+        g_api->TextDisabled(fmt("OtterRR %s (%s)  |  %s",
                                 ONR_RR_RUNTIME_VERSION, build_str, api_name)
                                 .c_str());
 
@@ -480,10 +504,10 @@ struct TabState {
                                tr("OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."));
         } else if (g_disabled_at_launch.load(std::memory_order_acquire)) {
             g_api->TextColored(0.95f, 0.78f, 0.25f, 1.0f,
-                               tr("OpenRR provider registration was disabled at startup ([OpenRR] Enabled = false). Enable it below and restart the game."));
+                               tr("OtterRR provider registration was disabled at startup ([OtterRR] Enabled = false). Enable it below and restart the game."));
         } else if (!g_provider_registered.load(std::memory_order_acquire)) {
             g_api->TextColored(1.0f, 0.45f, 0.40f, 1.0f,
-                               tr("OpenRR could not register as an OptiScaler DLSSD provider. Check openrr-amd.log."));
+                               tr("OtterRR could not register as an OptiScaler DLSSD provider. Check OtterRR.log."));
         } else if (!st.rr_active) {
             g_api->TextDisabled(tr("Idle: waiting for the game to create a DLSS Ray Reconstruction feature."));
             if (st.message[0]) {
@@ -517,7 +541,7 @@ struct TabState {
             }
             if (st.state == ONR_RR_STATE_READY && st.backend == ONR_RR_BACKEND_D3D12 && st.sampler_fallback) {
                 g_api->TextColored(0.95f, 0.78f, 0.25f, 1.0f,
-                                   tr("History sampler fallback active (manual post blend; check openrr-amd.log)"));
+                                   tr("History sampler fallback active (manual post blend; check OtterRR.log)"));
                 if (st.sampler_fallback_reason[0]) {
                     g_api->ItemTooltip(st.sampler_fallback_reason);
                 }
@@ -543,10 +567,10 @@ struct TabState {
 
         // ---- Execution & Backend card ----
         g_api->Section(tr("Execution & Backend"));
-        checkbox_ini(tr("Enable OpenRR (Ray Reconstruction)"), "##rr_enabled", "Enabled", true);
-        g_api->ItemTooltip(tr("Registers OpenRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."));
+        checkbox_ini(tr("Enable OtterRR (Ray Reconstruction)"), "##rr_enabled", "Enabled", true);
+        g_api->ItemTooltip(tr("Registers OtterRR as an OptiScaler Ray Reconstruction provider (restart required when toggling). Use OptiScaler's Upscalers -> RR Upscaler selector to switch providers live."));
 
-        const std::string be = lower(trim(ini.get("OpenRR", "Backend", "auto")));
+        const std::string be = lower(trim(get_opt("Backend", "auto")));
         int32_t be_idx = (be == "d3d12") ? 1 : (be == "vulkan") ? 2 : 0;
         const char* be_items[] = {
             tr("Auto (D3D12 Direct preferred)"),
@@ -554,33 +578,33 @@ struct TabState {
             tr("Vulkan Bridge"),
         };
         if (g_api->Combo(tr_id(tr("D3D12 Backend"), "##rr_backend"), &be_idx, be_items, 3, nullptr)) {
-            ini.set("OpenRR", "Backend", be_idx == 1 ? "d3d12" : be_idx == 2 ? "vulkan" : "auto");
+            set_opt("Backend", be_idx == 1 ? "d3d12" : be_idx == 2 ? "vulkan" : "auto");
         }
 
-        const std::string raw_mode = ini.get("OpenRR", "Mode", "standard");
-        int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 legacy, 1 standard
-        const char* mode_values[] = {"legacy", "standard"};
+        const std::string raw_mode = get_opt("Mode", "standard");
+        int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 fidelity (alias: legacy), 1 standard
+        const char* mode_values[] = {"fidelity", "standard"};
         const char* mode_items[] = {
-            tr("Legacy (Not Recommended)"),
+            tr("Fidelity"),
             tr("Standard"),
         };
         bool trigger_reinit = false;
         if (g_api->Combo(tr_id(tr("Network Mode"), "##rr_mode"), &mode_idx, mode_items, 2, nullptr)) {
             const int32_t clamped = std::clamp(mode_idx, int32_t(0), int32_t(1));
-            ini.set("OpenRR", "Mode", mode_values[clamped]);
+            set_opt("Mode", mode_values[clamped]);
             trigger_reinit = true;
         }
-        g_api->ItemTooltip(tr("Standard runs the optimized pipeline and unlocks Performance Presets below. Legacy runs unmodified FP16 reference kernels (slower; disables presets)."));
+        g_api->ItemTooltip(tr("Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."));
 
         if (mode_idx == 0) {
             int32_t na_idx = 0;
-            const char* na_items[] = {tr("N/A (Legacy mode)")};
+            const char* na_items[] = {tr("N/A (Fidelity mode)")};
             const bool na_disabled[] = {true};
             (void)g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &na_idx, na_items, 1, na_disabled);
             g_api->ItemTooltip(tr("Performance presets are only available in Standard mode."));
         } else {
             refresh_preset_availability(st);
-            const std::string raw_preset = ini.get("OpenRR", "Preset", "");
+            const std::string raw_preset = get_opt("Preset", "");
             int32_t preset_idx = raw_preset.empty()
                                      ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : 2)
                                      : openrr::pe::performance_preset_level(raw_preset);
@@ -600,7 +624,7 @@ struct TabState {
             };
             if (g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &preset_idx, preset_items, 5, preset_disabled)) {
                 const int32_t clamped = std::clamp(preset_idx, int32_t(0), int32_t(4));
-                ini.set("OpenRR", "Preset", openrr::pe::performance_preset_key(clamped));
+                set_opt("Preset", openrr::pe::performance_preset_key(clamped));
                 trigger_reinit = true;
             }
             g_api->ItemTooltip(tr("Full: stock DLL weights, maximum fidelity. Quality: distilled L4+L5. Balanced (Default): distilled 4-Dec HeadFA + L4+L5 (+0 MB VRAM). Performance: distilled 4-Dec HeadFA + L3-L5 (+22 MB). Ultra Performance (Exp): L2-L5 (+100 MB, experimental)."));
@@ -626,7 +650,7 @@ struct TabState {
                 tr("Ultra Performance"),
             };
             if (st.fast_mode == 0) {
-                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Legacy")).c_str());
+                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fidelity")).c_str());
             } else if (st.fast_mode == 2) {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Building fast kernels")).c_str());
             } else if (st.fast_mode == 3) {
@@ -641,17 +665,17 @@ struct TabState {
             }
         }
 
-        const std::string cs = lower(trim(ini.get("OpenRR", "CoexistSplit", "auto")));
+        const std::string cs = lower(trim(get_opt("CoexistSplit", "auto")));
         int32_t cs_idx = (cs == "off" || cs == "0" || cs == "false") ? 1 : 0;
         const char* cs_items[] = {
             tr("Auto (disable split when dlssnr-amd is present)"),
             tr("Off (never split command lists)"),
         };
         if (g_api->Combo(tr_id(tr("Coexist Split"), "##rr_coexist"), &cs_idx, cs_items, 2, nullptr)) {
-            ini.set("OpenRR", "CoexistSplit", cs_idx == 1 ? "off" : "auto");
+            set_opt("CoexistSplit", cs_idx == 1 ? "off" : "auto");
         }
 
-        const std::string hw = lower(trim(ini.get("OpenRR", "HardwareDepth", "auto")));
+        const std::string hw = lower(trim(get_opt("HardwareDepth", "auto")));
         int32_t hw_idx = (hw == "true" || hw == "1" || hw == "on" || hw == "yes") ? 1
                        : (hw == "false" || hw == "0" || hw == "off" || hw == "no") ? 2
                                                                                    : 0;
@@ -661,17 +685,17 @@ struct TabState {
             tr("Linear Depth"),
         };
         if (g_api->Combo(tr_id(tr("Depth Type"), "##rr_depth"), &hw_idx, hw_items, 3, nullptr)) {
-            ini.set("OpenRR", "HardwareDepth", hw_idx == 1 ? "true" : hw_idx == 2 ? "false" : "auto");
+            set_opt("HardwareDepth", hw_idx == 1 ? "true" : hw_idx == 2 ? "false" : "auto");
         }
 
-        const std::string vkl = lower(trim(ini.get("OpenRR", "VkInputLayout", "shader_read")));
+        const std::string vkl = lower(trim(get_opt("VkInputLayout", "shader_read")));
         int32_t vkl_idx = (vkl == "general") ? 1 : 0;
         const char* vkl_items[] = {
             tr("Shader Read Optimal"),
             tr("General"),
         };
         if (g_api->Combo(tr_id(tr("Vulkan Input Layout"), "##rr_vk_layout"), &vkl_idx, vkl_items, 2, nullptr)) {
-            ini.set("OpenRR", "VkInputLayout", vkl_idx == 1 ? "general" : "shader_read");
+            set_opt("VkInputLayout", vkl_idx == 1 ? "general" : "shader_read");
         }
 
         if (OPTI_API_HAS(g_api, ReInitUpscalers)) {
@@ -696,7 +720,7 @@ struct TabState {
         checkbox_ini(tr("Invert Disocclusion Mask"), "##rr_dm_inv", "InvertDisocclusionMask", false);
         checkbox_ini(tr("Clamp Disocclusion Mask (0..1)"), "##rr_dm_clamp", "ClampDisocclusionMask", true);
 
-        const float ini_scale = std::clamp(openrr::parse_float(ini.get("OpenRR", "DisocclusionMaskScale", "1.0"), 1.0f), 0.1f, 4.0f);
+        const float ini_scale = std::clamp(openrr::parse_float(get_opt("DisocclusionMaskScale", "1.0"), 1.0f), 0.1f, 4.0f);
         if (tab_reopened || ini_scale != dm_scale_ini) {
             dm_scale_ini = ini_scale;
             dm_scale_edit = ini_scale;
@@ -706,7 +730,7 @@ struct TabState {
             dm_scale_edit = std::clamp(dm_scale_edit, 0.1f, 4.0f);
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%.2f", double(dm_scale_edit));
-            ini.set("OpenRR", "DisocclusionMaskScale", buf);
+            set_opt("DisocclusionMaskScale", buf);
             dm_scale_ini = dm_scale_edit;
         }
 
@@ -724,7 +748,7 @@ struct TabState {
         std::vector<const char*> lang_items;
         lang_items.reserve(cached_langs.size());
         int32_t lang_sel = 0;
-        const std::string lang_cur = lower(trim(ini.get("OpenRR", "Language", "")));
+        const std::string lang_cur = lower(trim(get_opt("Language", "")));
         for (const auto& [stem, shown] : cached_langs) {
             // While OptiScaler lacks a CJK font, show ASCII stem for non-ASCII language labels so the dropdown stays readable.
             const bool has_non_ascii = std::any_of(shown.begin(), shown.end(),
@@ -737,11 +761,11 @@ struct TabState {
         if (!lang_items.empty() &&
             g_api->Combo(tr_id(tr("Language"), "##rr_lang"), &lang_sel, lang_items.data(), int32_t(lang_items.size()), nullptr)) {
             if (lang_sel >= 0 && size_t(lang_sel) < cached_langs.size()) {
-                ini.set("OpenRR", "Language", cached_langs[size_t(lang_sel)].first);
-                openrr::pe::log("[openrr] Language -> %s", cached_langs[size_t(lang_sel)].first.c_str());
+                set_opt("Language", cached_langs[size_t(lang_sel)].first);
+                openrr::pe::log("[OtterRR] Language -> %s", cached_langs[size_t(lang_sel)].first.c_str());
             }
         }
-        g_api->ItemTooltip(tr("openrr-amd\\lang\\<name>.txt; the file reloads when it changes."));
+        g_api->ItemTooltip(tr("OtterRR\\lang\\<name>.txt; the file reloads when it changes."));
 
         if (table_needs_non_latin_font() && !opti_font_ready_at_launch) {
             if (font_configured_pending_restart) {
@@ -753,7 +777,7 @@ struct TabState {
                 if (g_api->Button(tr_id(tr("Configure CJK Font in OptiScaler.ini"), "##rr_cfg_font"))) {
                     const std::string font_path = pick_cjk_font_path();
                     if (font_path.empty()) {
-                        font_error = tr("No CJK font file found in openrr-amd\\lang\\fonts or C:\\Windows\\Fonts.");
+                        font_error = tr("No CJK font file found in OtterRR\\lang\\fonts or C:\\Windows\\Fonts.");
                     } else {
                         const std::string opti_path = optiscaler_ini_path();
                         IniStamp stamp{};
@@ -762,10 +786,10 @@ struct TabState {
                             arm_pending_font(opti_path, font_path, stamp);
                             font_configured_pending_restart = true;
                             font_error.clear();
-                            openrr::pe::log("[openrr] configured OptiScaler.ini [Menu] TTFFontPath = %s", font_path.c_str());
+                            openrr::pe::log("[OtterRR] configured OptiScaler.ini [Menu] TTFFontPath = %s", font_path.c_str());
                         } else {
                             font_error = tr("Could not write OptiScaler.ini. Check file permissions.");
-                            openrr::pe::log("[openrr] failed to write OptiScaler.ini for CJK font");
+                            openrr::pe::log("[OtterRR] failed to write OptiScaler.ini for CJK font");
                         }
                     }
                 }
@@ -819,40 +843,40 @@ bool init(const OptiPluginApi* api, OptiPlugin* plugin, OptiGetProcFn provider_g
         g_plugin = plugin;
         g_deferred_init = deferred_init;
 
-        const bool tab_ok = api->RegisterTab(plugin, "OpenRR", "OpenRR Ray Reconstruction for AMD GPUs", &draw_tab, nullptr);
+        const bool tab_ok = api->RegisterTab(plugin, "OtterRR", "OtterRR Ray Reconstruction for AMD GPUs", &draw_tab, nullptr);
         if (!tab_ok) {
             g_active.store(false, std::memory_order_release);
-            openrr::pe::log("[openrr] OptiScaler RegisterTab failed");
+            openrr::pe::log("[OtterRR] OptiScaler RegisterTab failed");
             return false;
         }
 
         const openrr::pe::Config cfg = openrr::pe::current_config();
         if (!cfg.enabled) {
             g_disabled_at_launch.store(true, std::memory_order_release);
-            openrr::pe::log("[openrr] OptiPluginInit: [OpenRR] Enabled = false; skipping OptiProvider_Dlssd registration");
+            openrr::pe::log("[OtterRR] OptiPluginInit: [OtterRR] Enabled = false; skipping OptiProvider_Dlssd registration");
             if (OPTI_API_HAS(api, Log)) {
-                api->Log(plugin, OptiLog_Info, "OpenRR tab registered; DLSSD provider disabled by openrr-amd.ini (Enabled = false)");
+                api->Log(plugin, OptiLog_Info, "OtterRR tab registered; DLSSD provider disabled by OtterRR.ini (Enabled = false)");
             }
             return true;
         }
 
         if (!OPTI_API_HAS(api, RegisterProvider) || !provider_get_proc) {
             g_missing_provider_api.store(true, std::memory_order_release);
-            openrr::pe::log("[openrr] OptiPluginInit: OptiScaler Plugin API v%u lacks RegisterProvider (v3 required)",
+            openrr::pe::log("[OtterRR] OptiPluginInit: OptiScaler Plugin API v%u lacks RegisterProvider (v3 required)",
                             unsigned(api->version));
             if (OPTI_API_HAS(api, Log)) {
-                api->Log(plugin, OptiLog_Warn, "OptiScaler Plugin API v3 (RegisterProvider) is required for OpenRR");
+                api->Log(plugin, OptiLog_Warn, "OptiScaler Plugin API v3 (RegisterProvider) is required for OtterRR");
             }
             return true;
         }
 
-        const bool reg_ok = api->RegisterProvider(plugin, "OpenRR", OptiProvider_Dlssd, provider_get_proc, nullptr);
+        const bool reg_ok = api->RegisterProvider(plugin, "OtterRR", OptiProvider_Dlssd, provider_get_proc, nullptr);
         g_provider_registered.store(reg_ok, std::memory_order_release);
-        openrr::pe::log("[openrr] OptiPluginInit: API v%u, tab=ok, OptiProvider_Dlssd(\"OpenRR\")=%s",
+        openrr::pe::log("[OtterRR] OptiPluginInit: API v%u, tab=ok, OptiProvider_Dlssd(\"OtterRR\")=%s",
                         unsigned(api->version), reg_ok ? "ok" : "failed");
         if (OPTI_API_HAS(api, Log)) {
             api->Log(plugin, reg_ok ? OptiLog_Info : OptiLog_Error,
-                     reg_ok ? "Registered OpenRR tab and DLSSD provider" : "Failed to register OpenRR DLSSD provider");
+                     reg_ok ? "Registered OtterRR tab and DLSSD provider" : "Failed to register OtterRR DLSSD provider");
         }
         return true;
     } catch (...) {

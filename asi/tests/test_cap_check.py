@@ -1,4 +1,4 @@
-"""Unit tests for asi/tools/openrr-cap-check.py across both stdlib and optional NumPy paths."""
+"""Unit tests for asi/tools/otterrr-cap-check.py across both stdlib and optional NumPy paths."""
 import importlib.util
 import json
 from pathlib import Path
@@ -6,8 +6,8 @@ import struct
 import tempfile
 import unittest
 
-_TOOL_PATH = Path(__file__).resolve().parents[1] / "tools" / "openrr-cap-check.py"
-_SPEC = importlib.util.spec_from_file_location("openrr_cap_check", _TOOL_PATH)
+_TOOL_PATH = Path(__file__).resolve().parents[1] / "tools" / "otterrr-cap-check.py"
+_SPEC = importlib.util.spec_from_file_location("otterrr_cap_check", _TOOL_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 cap_check = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(cap_check)
@@ -116,12 +116,16 @@ class CapCheckTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 cn_bytes = (root / "CAPTURE_CHECK_SUMMARY_CN.txt").read_bytes()
                 self.assertTrue(cn_bytes.startswith(b"\xef\xbb\xbf"))
-                self.assertIn("合格 / OK", cn_bytes.decode("utf-8-sig"))
-                self.assertIn("不合格 / NO", cn_bytes.decode("utf-8-sig"))
+                cn_text = cn_bytes.decode("utf-8-sig")
+                self.assertIn("OtterRR Capture Check", cn_text)
+                self.assertIn("合格 / OK", cn_text)
+                self.assertIn("不合格 / NO", cn_text)
                 en_text = (root / "CAPTURE_CHECK_SUMMARY_EN.txt").read_text(encoding="utf-8")
+                self.assertIn("OtterRR Capture Check", en_text)
                 self.assertIn("[OK]", en_text)
                 self.assertIn("[NO]", en_text)
                 detail = json.loads((root / "CAPTURE_CHECK_DETAIL.json").read_text(encoding="utf-8"))
+                self.assertEqual(detail["tool"], "otterrr-cap-check.py")
                 self.assertEqual(detail["total_clips"], 9)
                 self.assertEqual(detail["ok_clips"], 2)
                 self.assertEqual(detail["failed_clips"], 7)

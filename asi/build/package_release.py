@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate an OpenRR-ASI staged release directory and build a deterministic release archive."""
+"""Validate an OtterRR (OtterRR.asi) staged release directory and build a deterministic release archive."""
 import argparse
 import concurrent.futures
 import hashlib
@@ -25,10 +25,10 @@ FORBIDDEN_SUFFIXES = {".log", ".pdb", ".debug", ".tmp", ".bak", ".pyc", ".onrw"}
 ACO_TARGETS = ("gfx1201", "gfx1200")
 LANG_FILES = ("English.txt", "zh-CN.txt", "ja.txt", "ko.txt")
 FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
-ROOT_FILES = ("openrr-amd.ini",)
-DATA_DOC_FILES = ("OpenRR_LICENSE.txt", "OpenRR_NOTICE.txt", "OpenRR_THIRD_PARTY.md")
+ROOT_FILES = ("OtterRR.ini",)
+DATA_DOC_FILES = ("OtterRR_LICENSE.txt", "OtterRR_NOTICE.txt", "OtterRR_THIRD_PARTY.md")
 PATCH_FILES = ("q3c.onrwdiff", "p3_1.onrwdiff", "q4a_v2.onrwdiff", "q6b.onrwdiff")
-TOOL_FILES = ("openrr-cap-check.exe", "openrr-cap-check.py")
+TOOL_FILES = ("otterrr-cap-check.exe", "otterrr-cap-check.py")
 
 _FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 _ZIP_CD_STRUCT = struct.Struct("<4s4B4HL2L5H2L")
@@ -138,7 +138,7 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
 
     opti_dir = _require_exact_child(stage, "OptiScaler", expect_dir=True, dir_cache=dir_cache)
     plugins_dir = _require_exact_child(opti_dir, "plugins", expect_dir=True, dir_cache=dir_cache)
-    asi_path = _require_exact_child(plugins_dir, "openrr-amd.asi", expect_dir=False, dir_cache=dir_cache)
+    asi_path = _require_exact_child(plugins_dir, "OtterRR.asi", expect_dir=False, dir_cache=dir_cache)
 
     prefetched: dict[Path, bytes] = {}
     asi_bytes = _verify_pe64(asi_path)
@@ -151,14 +151,14 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         raise RuntimeError(f"Forbidden test/override strings present in {asi_path}: {leaked}")
     prefetched[asi_path] = asi_bytes
 
-    expected: set[str] = {"OptiScaler/plugins/openrr-amd.asi"}
+    expected: set[str] = {"OptiScaler/plugins/OtterRR.asi"}
     for fname in ROOT_FILES:
         f = _require_exact_child(stage, fname, expect_dir=False, dir_cache=dir_cache)
         if f.stat().st_size == 0:
             raise RuntimeError(f"Empty root file: {f}")
         expected.add(fname)
 
-    data_dir = _require_exact_child(stage, "openrr-amd", expect_dir=True, dir_cache=dir_cache)
+    data_dir = _require_exact_child(stage, "OtterRR", expect_dir=True, dir_cache=dir_cache)
     for dname in DATA_DOC_FILES:
         df = _require_exact_child(data_dir, dname, expect_dir=False, dir_cache=dir_cache)
         if df.stat().st_size == 0:
@@ -520,7 +520,7 @@ def main() -> int:
         ap.error("--jobs must be >= 1")
 
     version = ns.version or _read_version_header(repo_root)
-    name = ns.name if ns.name is not None else f"OpenRR-v{version}-OptiScaler"
+    name = ns.name if ns.name is not None else f"OtterRR-v{version}-OptiScaler"
     try:
         zip_path, sha_path, zip_sha, count, raw_bytes = package_release(ns.stage, ns.out_dir, name, jobs=ns.jobs)
     except Exception as exc:

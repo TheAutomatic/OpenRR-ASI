@@ -1,4 +1,4 @@
-// openrr-amd.asi: Native OptiScaler plugin & Ray Reconstruction (DLSSD) provider for AMD GPUs.
+// OtterRR.asi: Native OptiScaler plugin & Ray Reconstruction (DLSSD) provider for AMD GPUs.
 // Shell adapted from mochi / DLSSNR-AMD (MIT, Copyright (c) 2026 mochizuki0323).
 #include "rr_path_win.hpp"
 #include "rr_ngx_abi.hpp"
@@ -177,7 +177,7 @@ void log_hook_mem_window(const char* what, void* target, MH_STATUS mh) {
         if (next <= at) break;
         at = next;
     }
-    log("[openrr] %s hook memory window: target=%p free within +/-1.75GB=%llu KiB (largest %llu KiB)",
+    log("[OtterRR] %s hook memory window: target=%p free within +/-1.75GB=%llu KiB (largest %llu KiB)",
         what, target, static_cast<unsigned long long>(free_bytes >> 10),
         static_cast<unsigned long long>(largest >> 10));
 }
@@ -703,20 +703,20 @@ bool ensure_cmd_sig_hook(ID3D12Device* dev) {
         case openrr::pe::EntryHookOutcome::AlreadyFailed:
             return false;
         case openrr::pe::EntryHookOutcome::RefusedPolicy:
-            log("[openrr] CreateCommandSignature slot 41 refused (%s)", mod.c_str());
+            log("[OtterRR] CreateCommandSignature slot 41 refused (%s)", mod.c_str());
             return false;
         case openrr::pe::EntryHookOutcome::DuplicateOtherHook:
-            log("[openrr] CreateCommandSignature slot 41 duplicates another hook (%s)", mod.c_str());
+            log("[OtterRR] CreateCommandSignature slot 41 duplicates another hook (%s)", mod.c_str());
             return false;
         case openrr::pe::EntryHookOutcome::SlotsFull:
-            log("[openrr] CreateCommandSignature hook slots full (%s)", mod.c_str());
+            log("[OtterRR] CreateCommandSignature hook slots full (%s)", mod.c_str());
             return false;
         case openrr::pe::EntryHookOutcome::CreateFailed:
-            log("[openrr] CreateCommandSignature hook create failed in %s (status=%d)", mod.c_str(), int(mh));
+            log("[OtterRR] CreateCommandSignature hook create failed in %s (status=%d)", mod.c_str(), int(mh));
             log_hook_mem_window("CreateCommandSignature", fn, mh);
             return false;
         case openrr::pe::EntryHookOutcome::EnableFailed:
-            log("[openrr] CreateCommandSignature hook enable failed in %s (status=%d)", mod.c_str(), int(mh));
+            log("[OtterRR] CreateCommandSignature hook enable failed in %s (status=%d)", mod.c_str(), int(mh));
             log_hook_mem_window("CreateCommandSignature", fn, mh);
             return false;
     }
@@ -756,10 +756,10 @@ bool ensure_allocator_reset_hook(ID3D12Device* dev) {
         if (reset_out == openrr::pe::EntryHookOutcome::RefusedPolicy ||
             reset_out == openrr::pe::EntryHookOutcome::DuplicateOtherHook ||
             reset_out == openrr::pe::EntryHookOutcome::SlotsFull) {
-            log("[openrr] allocator Reset slot 8 refused (%s); not hooking", mod.c_str());
+            log("[OtterRR] allocator Reset slot 8 refused (%s); not hooking", mod.c_str());
         } else if (reset_out == openrr::pe::EntryHookOutcome::CreateFailed ||
                    reset_out == openrr::pe::EntryHookOutcome::EnableFailed) {
-            log("[openrr] allocator Reset slot 8 hook failed in %s (status=%d)", mod.c_str(), int(mh));
+            log("[OtterRR] allocator Reset slot 8 hook failed in %s (status=%d)", mod.c_str(), int(mh));
             log_hook_mem_window("ID3D12CommandAllocator::Reset", fn_ca_reset, mh);
         }
 
@@ -835,7 +835,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
     if (dev && !cmd_sig_ok) {
         static std::atomic<bool> logged_cmd_sig_unavail{false};
         if (!logged_cmd_sig_unavail.exchange(true, std::memory_order_relaxed)) {
-            log("[openrr] Direct state hook deferred: CreateCommandSignature (slot 41) unavailable for device");
+            log("[OtterRR] Direct state hook deferred: CreateCommandSignature (slot 41) unavailable for device");
         }
         return false;
     }
@@ -878,7 +878,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
     std::string mod_name;
     for (const auto& it : cl_items) {
         if (!in_hookable_d3d12_module(it.target, &mod_name)) {
-            log("[openrr] Direct state hook refused: command-list %s (slot %u) is in non-hookable target (%s)",
+            log("[OtterRR] Direct state hook refused: command-list %s (slot %u) is in non-hookable target (%s)",
                 it.name, it.slot, mod_name.c_str());
             g_direct_hooks_ok.store(false, std::memory_order_relaxed);
             g_direct_hooks_installed.store(true, std::memory_order_release);
@@ -886,7 +886,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
         }
         if (std::find(g_known_direct_hook_fns.begin(), g_known_direct_hook_fns.end(), it.target) != g_known_direct_hook_fns.end() ||
             std::find(batch_seen.begin(), batch_seen.end(), it.target) != batch_seen.end()) {
-            log("[openrr] Direct state hook refused: duplicate target function on %s (slot %u) in %s",
+            log("[OtterRR] Direct state hook refused: duplicate target function on %s (slot %u) in %s",
                 it.name, it.slot, mod_name.c_str());
             g_direct_hooks_ok.store(false, std::memory_order_relaxed);
             g_direct_hooks_installed.store(true, std::memory_order_release);
@@ -898,11 +898,11 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
     const auto batch_res = openrr::pe::install_hook_batch(cl_items, std::size(cl_items));
     if (batch_res.error != openrr::pe::BatchInstallError::Ok) {
         if (batch_res.error == openrr::pe::BatchInstallError::ApplyFailed) {
-            log("[openrr] Direct state hook batch enable failed (status=%d, trampolines_retained=%d); disabling Direct",
+            log("[OtterRR] Direct state hook batch enable failed (status=%d, trampolines_retained=%d); disabling Direct",
                 int(batch_res.mh_status), int(batch_res.trampolines_retained));
         } else {
             const auto& fail_it = cl_items[batch_res.failed_index];
-            log("[openrr] Direct state hook failed to %s on %s (slot %u, status=%d)",
+            log("[OtterRR] Direct state hook failed to %s on %s (slot %u, status=%d)",
                 batch_res.error == openrr::pe::BatchInstallError::CreateFailed ? "create" : "queue",
                 fail_it.name, fail_it.slot, int(batch_res.mh_status));
             log_hook_mem_window(fail_it.name, fail_it.target, batch_res.mh_status);
@@ -988,7 +988,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
             for (const auto& item : opt_created) g_known_direct_hook_fns.push_back(item.target);
         }
         if (!opt_ok) {
-            log("[openrr] Direct optional hook batch enable failed (phase=%d, status=%d, retained=%d)",
+            log("[OtterRR] Direct optional hook batch enable failed (phase=%d, status=%d, retained=%d)",
                 int(opt_res.error), int(opt_res.mh_status), int(opt_res.trampolines_retained));
         }
     }
@@ -999,7 +999,7 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
 
     g_direct_hooks_ok.store(true, std::memory_order_relaxed);
     g_direct_hooks_installed.store(true, std::memory_order_release);
-    log("[openrr] Direct compute-state hooks installed in %s (13 list methods + CreateCommandList + Allocator::Reset)",
+    log("[OtterRR] Direct compute-state hooks installed in %s (13 list methods + CreateCommandList + Allocator::Reset)",
         mod_name.c_str());
     return true;
 }
@@ -1081,7 +1081,7 @@ std::wstring find_dlssd_locked(const char** out_source) {
 
     const auto data_dir = openrr::pe::installed_data_dir(opti_dir, L"nvngx_dlssd.dll");
     if (!data_dir.empty()) {
-        if (out_source) *out_source = "installed OpenRR data folder";
+        if (out_source) *out_source = "installed OtterRR data folder";
         return (data_dir / L"nvngx_dlssd.dll").wstring();
     }
     const auto beside_host = opti_dir / L"nvngx_dlssd.dll";
@@ -1150,25 +1150,39 @@ std::wstring find_dlssd_locked(const char** out_source) {
 std::wstring resolve_data_dir() {
     std::error_code ec;
     const std::filesystem::path opti_dir = wide_from_utf8(openrr::pe::module_folder());
-    const wchar_t legacy_name[] = {L'o', L'p', L'e', L'n', L'n', L'r', L'-', L'r', L'r', 0};
-    if (std::filesystem::exists(opti_dir / legacy_name, ec)) {
-        static std::atomic<bool> logged_legacy{false};
-        if (!logged_legacy.exchange(true, std::memory_order_relaxed)) {
-            log("[openrr] note: legacy %ls\\ directory detected and ignored; using openrr-amd\\", legacy_name);
-        }
-    }
     const auto data_dir = openrr::pe::installed_data_dir(opti_dir, L"shaders");
-    if (!data_dir.empty()) return data_dir.wstring();
+    if (!data_dir.empty()) {
+        static std::atomic<bool> logged_legacy{false};
+        const wchar_t legacy_v0[] = {L'o', L'p', L'e', L'n', L'n', L'r', L'-', L'r', L'r', 0};
+        const wchar_t* legacy_found = openrr::pe::has_legacy_openrr_data_dir(opti_dir) ? L"openrr-amd"
+                                    : std::filesystem::exists(opti_dir / legacy_v0, ec) ? legacy_v0
+                                                                                        : nullptr;
+        if (legacy_found && !logged_legacy.exchange(true, std::memory_order_relaxed)) {
+            log("[OtterRR] note: legacy %ls\\ directory detected and ignored; using OtterRR\\", legacy_found);
+        }
+        return data_dir.wstring();
+    }
 
+    std::filesystem::path asi_dir;
     wchar_t self_buf[MAX_PATH]{};
     if (g_self && GetModuleFileNameW(g_self, self_buf, MAX_PATH) != 0) {
-        const std::filesystem::path asi_dir = std::filesystem::path(self_buf).parent_path();
-        if (std::filesystem::exists(asi_dir / L"openrr-amd" / L"shaders", ec))
-            return (asi_dir / L"openrr-amd").wstring();
+        asi_dir = std::filesystem::path(self_buf).parent_path();
+        if (std::filesystem::exists(asi_dir / L"OtterRR" / L"shaders", ec))
+            return (asi_dir / L"OtterRR").wstring();
         if (std::filesystem::exists(asi_dir / L"shaders", ec))
             return asi_dir.wstring();
     }
-    return (opti_dir / L"openrr-amd").wstring();
+
+    // Strict anti-stale rule: never silently fall back to loading shaders/ACO from legacy openrr-amd/.
+    const bool has_legacy_openrr = openrr::pe::has_legacy_openrr_data_dir(opti_dir) ||
+                                   (!asi_dir.empty() && std::filesystem::exists(asi_dir / L"openrr-amd", ec));
+    if (has_legacy_openrr) {
+        static std::atomic<bool> logged_missing_otter{false};
+        if (!logged_missing_otter.exchange(true, std::memory_order_relaxed)) {
+            log("[OtterRR] ERROR: OtterRR\\ data directory is missing while legacy openrr-amd\\ exists — install the OtterRR\\ folder and remove legacy openrr-amd\\");
+        }
+    }
+    return (opti_dir / L"OtterRR").wstring();
 }
 
 std::wstring resolve_log_path() {
@@ -1179,7 +1193,7 @@ void block_session(const std::string& why) {
     std::lock_guard<std::mutex> lock(g_rt_mutex);
     if (g_blocked_reason.empty()) {
         g_blocked_reason = why;
-        log("[openrr] session blocked: %s", why.c_str());
+        log("[OtterRR] session blocked: %s", why.c_str());
     }
 }
 
@@ -1340,7 +1354,7 @@ bool check_gpu_cheap_vulkan(const LUID* luid, VkPhysicalDevice known_phys, std::
         std::error_code ec;
         const std::filesystem::path gfx11_dir = std::filesystem::path(resolve_data_dir()) / L"shaders-gfx11";
         if (!std::filesystem::is_directory(gfx11_dir, ec)) {
-            why = out_gpu_name + ": not an RDNA4 GPU, and no RDNA3 kernels (openrr-amd\\shaders-gfx11)";
+            why = out_gpu_name + ": not an RDNA4 GPU, and no RDNA3 kernels (OtterRR\\shaders-gfx11)";
             return false;
         }
     }
@@ -1395,27 +1409,27 @@ bool check_usable(const LUID* luid, VkPhysicalDevice known_phys = VK_NULL_HANDLE
 
     if (g_dlssd_path.empty()) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        log("[openrr] cheap Check failed in %.1f ms: nvngx_dlssd.dll (310.9.1 / 310.9.16) not found", ms);
+        log("[OtterRR] cheap Check failed in %.1f ms: nvngx_dlssd.dll (310.9.1 / 310.9.16) not found", ms);
         return false;
     }
 
     std::string why;
     if (!check_dlssd_version_supported(g_dlssd_path, why)) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        log("[openrr] cheap Check failed in %.1f ms: %s (%s)", ms, why.c_str(), utf8_from_wide(g_dlssd_path).c_str());
+        log("[OtterRR] cheap Check failed in %.1f ms: %s (%s)", ms, why.c_str(), utf8_from_wide(g_dlssd_path).c_str());
         return false;
     }
 
     std::string gpu_name;
     if (!check_gpu_cheap_vulkan(luid, known_phys, gpu_name, why)) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        log("[openrr] cheap Check failed in %.1f ms: %s", ms, why.c_str());
+        log("[OtterRR] cheap Check failed in %.1f ms: %s", ms, why.c_str());
         return false;
     }
 
     usable = true;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    log("[openrr] Check passed (cheap check in %.1f ms; GPU: %s; dlssd from %s: %s)",
+    log("[OtterRR] Check passed (cheap check in %.1f ms; GPU: %s; dlssd from %s: %s)",
         ms, gpu_name.c_str(), source ? source : "", utf8_from_wide(g_dlssd_path).c_str());
     return true;
 }
@@ -1611,7 +1625,7 @@ bool vk_rr_capable(VkPhysicalDevice phys = VK_NULL_HANDLE, VkDevice dev = VK_NUL
         if (!di.prepared) {
             static std::atomic<bool> logged_unprepared{false};
             if (!logged_unprepared.exchange(true, std::memory_order_relaxed)) {
-                log("[openrr] Vulkan capability check: game's VkDevice was not prepared at vkCreateDevice; Ray Reconstruction not offered");
+                log("[OtterRR] Vulkan capability check: game's VkDevice was not prepared at vkCreateDevice; Ray Reconstruction not offered");
             }
             return false;
         }
@@ -1911,7 +1925,7 @@ void log_d3d12_ngx_inputs(RrContext& ctx, const NVSDK_NGX_Parameter& params, con
     if (sig == ctx.ngx_log_sig) return;
     ctx.ngx_log_sig = sig;
     ++ctx.ngx_log_count;
-    log("[openrr] NGX D3D12 inputs (#%u, count=%d, render=%ux%u, jitter=(%.4f,%.4f), mv_scale=(%.4f,%.4f), sub_col=(%u,%u), sub_out=(%u,%u), flags=0x%X): %s",
+    log("[OtterRR] NGX D3D12 inputs (#%u, count=%d, render=%ux%u, jitter=(%.4f,%.4f), mv_scale=(%.4f,%.4f), sub_col=(%u,%u), sub_out=(%u,%u), flags=0x%X): %s",
         ctx.ngx_log_count, present_count,
         frame.render_width, frame.render_height,
         frame.jitter_x, frame.jitter_y,
@@ -2049,14 +2063,14 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
     log_d3d12_ngx_inputs(ctx, params, frame);
 
     if (!frame.color.resource || !frame.depth.resource || !frame.motion.resource || !frame.output.resource) {
-        log("[openrr] D3D12 evaluate missing required resource (color=%p depth=%p motion=%p output=%p)",
+        log("[OtterRR] D3D12 evaluate missing required resource (color=%p depth=%p motion=%p output=%p)",
             frame.color.resource, frame.depth.resource, frame.motion.resource, frame.output.resource);
         return false;
     }
 
     if (!ctx.guides_logged) {
         ctx.guides_logged = true;
-        log("[openrr] guides diffuse_albedo=%d specular_albedo=%d normals=%d roughness=%d hit=%d dir_hit=%d(not read) tl=%d tl_op=%d tl_mv=%d dm=%d sss=%d resp=%d cbt=%d dof=%d smv=%d",
+        log("[OtterRR] guides diffuse_albedo=%d specular_albedo=%d normals=%d roughness=%d hit=%d dir_hit=%d(not read) tl=%d tl_op=%d tl_mv=%d dm=%d sss=%d resp=%d cbt=%d dof=%d smv=%d",
             int(frame.diffuse_albedo.resource != nullptr), int(frame.specular_albedo.resource != nullptr),
             int(frame.normals.resource != nullptr), int(frame.roughness.resource != nullptr),
             int(frame.specular_hit_distance.resource != nullptr), int(frame.specular_ray_direction_hit_distance.resource != nullptr),
@@ -2089,7 +2103,7 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
 
     if (int(hw_depth) != ctx.logged_hw_depth) {
         ctx.logged_hw_depth = int(hw_depth);
-        log("[openrr] depth is %s (%s), %s",
+        log("[OtterRR] depth is %s (%s), %s",
             hw_depth ? "hardware" : "linear",
             ctx.has_ngx_depth_type ? (ctx.ngx_hw_depth ? "NGX says hardware" : "NGX says linear") : "NGX says nothing",
             depth_inverted ? "reversed Z" : "standard Z");
@@ -2243,7 +2257,7 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
     if (!cfg.use_layer_opacity_and_motion) frame.transparency_opacity = frame.transparency_motion = {};
 
     if (!frame.color.resource || !frame.depth.resource || !frame.motion.resource || !frame.output.resource) {
-        log("[openrr] Vulkan evaluate missing required resource");
+        log("[OtterRR] Vulkan evaluate missing required resource");
         return false;
     }
 
@@ -2484,7 +2498,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         std::string why;
         openrr::pe::split::prepare(cmd, &why);
         if (openrr::pe::split::disabled()) {
-            log("[openrr] D3D12 CreateFeature: Vulkan bridge requested but command-list split unavailable (%s)",
+            log("[OtterRR] D3D12 CreateFeature: Vulkan bridge requested but command-list split unavailable (%s)",
                 why.c_str());
             return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
         }
@@ -2496,14 +2510,14 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
                 openrr::pe::split::prepare(cmd, &why);
                 if (!openrr::pe::split::disabled()) {
                     fallback_vulkan = true;
-                    log("[openrr] D3D12 Direct state hooks unavailable; falling back to Vulkan interop bridge");
+                    log("[OtterRR] D3D12 Direct state hooks unavailable; falling back to Vulkan interop bridge");
                 } else {
-                    log("[openrr] D3D12 Direct state hooks unavailable and Vulkan bridge split failed (%s); "
+                    log("[OtterRR] D3D12 Direct state hooks unavailable and Vulkan bridge split failed (%s); "
                         "Ray Reconstruction unavailable in this session", why.c_str());
                     return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
                 }
             } else {
-                log("[openrr] D3D12 Direct state hooks unavailable%s; Ray Reconstruction unavailable in this session",
+                log("[OtterRR] D3D12 Direct state hooks unavailable%s; Ray Reconstruction unavailable in this session",
                     (mochi && cfg.coexist_split != "off")
                         ? " (dlssnr-amd coexistence keeps split off under Backend = auto; set Backend = vulkan to try the bridge)"
                         : "");
@@ -2518,7 +2532,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ctx->native_d3d12_device = ndev.p;
 
     if (!create.max_render_w || !create.max_render_h) {
-        log("[openrr] D3D12 CreateFeature: invalid dimensions (%ux%u)", create.max_render_w, create.max_render_h);
+        log("[OtterRR] D3D12 CreateFeature: invalid dimensions (%ux%u)", create.max_render_w, create.max_render_h);
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
     apply_create_params(*ctx, create);
@@ -2537,7 +2551,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         auto sess = std::make_shared<openrr::pe::vkd3d::InteropSession>();
         std::string vkd3d_why;
         if (!openrr::pe::vkd3d::probe_and_open(vkd3d_dev, *sess, vkd3d_why)) {
-            log("[openrr] vkd3d-proton interop unavailable: %s", vkd3d_why.c_str());
+            log("[OtterRR] vkd3d-proton interop unavailable: %s", vkd3d_why.c_str());
             block_session("vkd3d-proton interop unavailable: " + vkd3d_why);
             return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
         }
@@ -2600,10 +2614,10 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
             const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
             const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
             if (hk.used_fallback) {
-                log("[openrr] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
                     cap_cfg.hotkey.c_str(), hk.canonical.c_str());
             }
-            log("[openrr] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+            log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
                 hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
         }
     }
@@ -2616,7 +2630,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     }
     if (rc != ONR_RR_OK || !ctx->runtime_ctx) {
         const std::string err = runtime_last_error();
-        log("[openrr] D3D12 Create failed (rc=%d): %s", rc, err.c_str());
+        log("[OtterRR] D3D12 Create failed (rc=%d): %s", rc, err.c_str());
         block_session("Create failed: " + err);
         return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
@@ -2653,21 +2667,21 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     if (g_api4.GetBackend) g_api4.GetBackend(ctx->runtime_ctx, &running_be);
     if (!vkd3d_session && running_be == ONR_RR_BACKEND_VULKAN) {
         if (!split_allowed_by_config()) {
-            log("[openrr] D3D12 CreateFeature: Vulkan bridge selected but command-list split is disallowed by config/coexistence");
+            log("[OtterRR] D3D12 CreateFeature: Vulkan bridge selected but command-list split is disallowed by config/coexistence");
             return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
         }
         ensure_allocator_reset_hook(dev);
         std::string why;
         openrr::pe::split::prepare(cmd, &why);
         if (openrr::pe::split::disabled()) {
-            log("[openrr] D3D12 CreateFeature: Vulkan bridge selected but command-list split unavailable (%s)",
+            log("[OtterRR] D3D12 CreateFeature: Vulkan bridge selected but command-list split unavailable (%s)",
                 why.c_str());
             return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
         }
         ctx->allow_split = true;
     }
 
-    log("[openrr] D3D12 Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u, backend=%s, coexist_mochi=%s)",
+    log("[OtterRR] D3D12 Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u, backend=%s, coexist_mochi=%s)",
         id, ctx->max_render_w, ctx->max_render_h, ctx->output_w, ctx->output_h,
         vkd3d_session ? "vkd3d-proton Vulkan Host"
                       : (running_be == ONR_RR_BACKEND_D3D12 ? "D3D12 Direct" : "Vulkan Bridge"),
@@ -2736,7 +2750,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     };
     for (size_t i = 0; i < std::size(pairs); ++i) {
         if (!openrr::pe::vkd3d::fill_vk_image(session, *pairs[i].src, vk_imgs[i], *pairs[i].dst)) {
-            log("[openrr] vkd3d-proton: failed to extract Vulkan image for guide slot %zu", i);
+            log("[OtterRR] vkd3d-proton: failed to extract Vulkan image for guide slot %zu", i);
             return NVSDK_NGX_Result_Fail;
         }
     }
@@ -2753,7 +2767,7 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     if (!cmd_scope.vk_cmd) {
         const uint64_t skip_n = ++g_d3d_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] vkd3d-proton: BeginVkCommandBufferInterop failed (count=%llu)",
+            log("[OtterRR] vkd3d-proton: BeginVkCommandBufferInterop failed (count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Fail;
@@ -2767,14 +2781,14 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_d3d_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] vkd3d-proton: all recording slots in flight; skipping frame (count=%llu)",
+            log("[OtterRR] vkd3d-proton: all recording slots in flight; skipping frame (count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;
     }
     if (rc != ONR_RR_OK) {
         update_status_from_context(ctx);
-        log("[openrr] vkd3d-proton RecordVk failed (rc=%d): %s", rc, runtime_last_error().c_str());
+        log("[OtterRR] vkd3d-proton RecordVk failed (rc=%d): %s", rc, runtime_last_error().c_str());
         return NVSDK_NGX_Result_Fail;
     }
     ++ctx.frame_count;
@@ -2834,13 +2848,13 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         if (can_split && !openrr::pe::split::disabled() &&
             openrr::pe::split::is_untracked_reset_reason(split_why) && ++ctx.unknown_streak <= 2) {
             const uint64_t skip_n = ++g_d3d_skipped_frames;
-            log("[openrr] command list state before Reset not yet tracked (%s, streak=%u); skipping this frame (output not written, count=%llu)",
+            log("[OtterRR] command list state before Reset not yet tracked (%s, streak=%u); skipping this frame (output not written, count=%llu)",
                 split_why.c_str(), ctx.unknown_streak, static_cast<unsigned long long>(skip_n));
             return NVSDK_NGX_Result_Success;
         }
         static std::atomic<bool> logged_fallback{false};
         if (!logged_fallback.exchange(true, std::memory_order_relaxed)) {
-            log("[openrr] Vulkan bridge cannot split command list (%s)",
+            log("[OtterRR] Vulkan bridge cannot split command list (%s)",
                 can_split ? split_why.c_str() : "disabled by coexistence rule");
         }
         return NVSDK_NGX_Result_Fail;
@@ -2854,7 +2868,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
             if (!direct_hooks_ok) {
                 static std::atomic<bool> logged_unavail{false};
                 if (!logged_unavail.exchange(true, std::memory_order_relaxed)) {
-                    log("[openrr] D3D12 Direct: state hooks unavailable; failing evaluation");
+                    log("[OtterRR] D3D12 Direct: state hooks unavailable; failing evaluation");
                 }
                 return NVSDK_NGX_Result_Fail;
             }
@@ -2865,14 +2879,14 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                 if (streak <= 2) {
                     const uint64_t skip_n = ++g_d3d_skipped_frames;
                     if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-                        log("[openrr] D3D12 Direct: command-list state is not known yet (%s, streak=%u); skipping this frame (output not written, count=%llu)",
+                        log("[OtterRR] D3D12 Direct: command-list state is not known yet (%s, streak=%u); skipping this frame (output not written, count=%llu)",
                             (!st || !st->valid) ? "recorded before Reset hook" : "bundle state unknown",
                             streak, static_cast<unsigned long long>(skip_n));
                     }
                     return NVSDK_NGX_Result_Success;
                 }
                 if (streak == 3) {
-                    log("[openrr] D3D12 Direct: command-list state remained untracked for %u frames; failing evaluation", streak);
+                    log("[OtterRR] D3D12 Direct: command-list state remained untracked for %u frames; failing evaluation", streak);
                 }
                 return NVSDK_NGX_Result_Fail;
             }
@@ -2885,7 +2899,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
             if (g_api.GetInfo(ctx.runtime_ctx, &pre_info) == ONR_RR_OK && pre_info.state == ONR_RR_STATE_READY) {
                 ctx.ready_logged = true;
                 just_became_ready = true;
-                log("[openrr] D3D12 runtime transitioned to READY on frame %llu; recording first full network frame",
+                log("[OtterRR] D3D12 runtime transitioned to READY on frame %llu; recording first full network frame",
                     static_cast<unsigned long long>(ctx.frame_count));
             }
         }
@@ -2922,14 +2936,14 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         if (rc == ONR_RR_BUSY) {
             const uint64_t skip_n = ++g_d3d_skipped_frames;
             if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-                log("[openrr] D3D12 Direct: all 127 recording slots in flight; skipping this frame (output not written, count=%llu)",
+                log("[OtterRR] D3D12 Direct: all 127 recording slots in flight; skipping this frame (output not written, count=%llu)",
                     static_cast<unsigned long long>(skip_n));
             }
             return NVSDK_NGX_Result_Success;
         }
         if (rc != ONR_RR_OK) {
             update_status_from_context(ctx);
-            log("[openrr] D3D12 Record failed (rc=%d): %s", rc, runtime_last_error().c_str());
+            log("[OtterRR] D3D12 Record failed (rc=%d): %s", rc, runtime_last_error().c_str());
             return NVSDK_NGX_Result_Fail;
         }
     } else {
@@ -2940,7 +2954,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         if (rc_in != ONR_RR_OK || !job) {
             openrr::pe::split::restore(cmd, state);
             update_status_from_context(ctx);
-            log("[openrr] D3D12 RecordInputs failed (rc=%d): %s", rc_in, runtime_last_error().c_str());
+            log("[OtterRR] D3D12 RecordInputs failed (rc=%d): %s", rc_in, runtime_last_error().c_str());
             return NVSDK_NGX_Result_Fail;
         }
         const auto holder = ctx.holder;
@@ -2962,13 +2976,13 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         if (!openrr::pe::split::cut(cmd, std::move(split_job), state, &cut_why)) {
             g_api.Cancel(ctx.runtime_ctx, job);
             openrr::pe::split::restore(cmd, state);
-            log("[openrr] D3D12 split cut refused (%s)", cut_why.c_str());
+            log("[OtterRR] D3D12 split cut refused (%s)", cut_why.c_str());
             return NVSDK_NGX_Result_Fail;
         }
         const int32_t rc_out = g_api.RecordOutput(ctx.runtime_ctx, job, cmd);
         if (rc_out != ONR_RR_OK) {
             update_status_from_context(ctx);
-            log("[openrr] D3D12 RecordOutput failed (rc=%d): %s", rc_out, runtime_last_error().c_str());
+            log("[OtterRR] D3D12 RecordOutput failed (rc=%d): %s", rc_out, runtime_last_error().c_str());
             return NVSDK_NGX_Result_Fail;
         }
         out_ok->store(true, std::memory_order_release);
@@ -3017,7 +3031,7 @@ NVSDK_NGX_Result release_d3d12_rr(NVSDK_NGX_Handle* handle) {
         sync_watchdog_rr_active_locked();
     }
     if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-    log("[openrr] D3D12 Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
+    log("[OtterRR] D3D12 Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
     destroy_d3d12_rr_context(*gone);
     gone_vkd3d.reset();
     if (gone->allocated_handle == handle) delete gone->allocated_handle;
@@ -3199,7 +3213,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
 
     openrr::pe::vkdevice::DeviceInfo di{};
     if (!openrr::pe::vkdevice::get_device_info(dev, &di) || !di.prepared) {
-        log("[openrr] Vulkan CreateFeature: device %p was not prepared with runtime extensions/queue", static_cast<void*>(dev));
+        log("[OtterRR] Vulkan CreateFeature: device %p was not prepared with runtime extensions/queue", static_cast<void*>(dev));
         return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
     if (!di.instance) {
@@ -3269,10 +3283,10 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
             const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
             const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
             if (hk.used_fallback) {
-                log("[openrr] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
                     cap_cfg.hotkey.c_str(), hk.canonical.c_str());
             }
-            log("[openrr] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+            log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
                 hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
         }
     }
@@ -3285,7 +3299,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     }
     if (rc != ONR_RR_OK || !ctx->runtime_ctx) {
         const std::string err = runtime_last_error();
-        log("[openrr] Vulkan Create failed (rc=%d): %s", rc, err.c_str());
+        log("[OtterRR] Vulkan Create failed (rc=%d): %s", rc, err.c_str());
         block_session("Vulkan Create failed: " + err);
         return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
@@ -3316,7 +3330,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         ctx->allocated_handle = new NVSDK_NGX_Handle{id};
     }
 
-    log("[openrr] Vulkan Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u)",
+    log("[OtterRR] Vulkan Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u)",
         id, ctx->max_render_w, ctx->max_render_h, ctx->output_w, ctx->output_h);
 
     update_status_from_context(*ctx);
@@ -3393,14 +3407,14 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
     if (rc == ONR_RR_BUSY) {
         const uint64_t skip_n = ++g_vk_skipped_frames;
         if (skip_n == 1 || (skip_n & (skip_n - 1)) == 0) {
-            log("[openrr] Vulkan: all recording slots in flight; skipping this frame (output not written, count=%llu)",
+            log("[OtterRR] Vulkan: all recording slots in flight; skipping this frame (output not written, count=%llu)",
                 static_cast<unsigned long long>(skip_n));
         }
         return NVSDK_NGX_Result_Success;
     }
     if (rc != ONR_RR_OK) {
         update_status_from_context(ctx);
-        log("[openrr] RecordVk failed (rc=%d): %s", rc, runtime_last_error().c_str());
+        log("[OtterRR] RecordVk failed (rc=%d): %s", rc, runtime_last_error().c_str());
         return NVSDK_NGX_Result_Fail;
     }
 
@@ -3433,7 +3447,7 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_vk_release(NVSDK_NGX_Handle* handle) {
             sync_watchdog_rr_active_locked();
         }
         if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-        log("[openrr] Vulkan Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
+        log("[OtterRR] Vulkan Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
         if (gone->runtime_ctx) {
             InternalVkScope vk_scope;
             g_api.Destroy(gone->runtime_ctx);
@@ -4159,7 +4173,7 @@ bool nvapi_can_provide() {
 }
 
 void nvapi_log_msg(const char* msg) {
-    if (msg) log("[openrr] %s", msg);
+    if (msg) log("[OtterRR] %s", msg);
 }
 
 // Late vulkan-1.dll / d3d12.dll / nvapi64.dll load notification via LdrRegisterDllNotification (Item #9)
@@ -4189,6 +4203,13 @@ VOID NTAPI on_dll_loaded_notification(ULONG reason, const LDR_DLL_NOTIFICATION_D
     if (chars == 11 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"nvapi64.dll", 11) == 0) {
         if (reason == 1) g_nvapi_hooks.hook_module(static_cast<HMODULE>(data->Loaded.DllBase));
         else g_nvapi_hooks.unhook_module(data->Loaded.DllBase, data->Loaded.SizeOfImage);
+        return;
+    }
+    if (reason == 1 && chars == 14 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"openrr-amd.asi", 14) == 0) {
+        static std::atomic<bool> warned_late_legacy{false};
+        if (!warned_late_legacy.exchange(true, std::memory_order_relaxed)) {
+            log("[OtterRR] WARNING: legacy openrr-amd.asi detected alongside OtterRR.asi — remove old openrr-amd.asi to avoid duplicate loading");
+        }
         return;
     }
     if (chars >= 10 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"dlssnr-amd", 10) == 0) {
@@ -4236,7 +4257,7 @@ LONG NTAPI hk_terminate(HANDLE process, LONG status) {
             openrr::pe::opti_plugin::flush_pending_font();
         }
         if (!g_terminate_said.exchange(true)) {
-            log("[openrr] process is being ended by TerminateProcess (exit status 0x%08lX), thread %lu",
+            log("[OtterRR] process is being ended by TerminateProcess (exit status 0x%08lX), thread %lu",
                 static_cast<unsigned long>(status), GetCurrentThreadId());
         }
     }
@@ -4261,7 +4282,7 @@ void initialize_asi_from(void* caller) {
         HMODULE self = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                                 reinterpret_cast<LPCWSTR>(&initialize_asi_from), &self))
-            throw std::runtime_error("could not pin openrr-amd.asi");
+            throw std::runtime_error("could not pin OtterRR.asi");
 
         HMODULE opti = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -4269,15 +4290,41 @@ void initialize_asi_from(void* caller) {
         if (!opti || opti == g_self) opti = GetModuleHandleW(nullptr);
 
         openrr::pe::set_module(opti);
+        log("OtterRR %s (reborn from openrr-asi)", ONR_RR_RUNTIME_VERSION);
         openrr::pe::enable_d3d12_dred();
         openrr::pe::install_crash_watch(opti);
         std::set_terminate([] {
-            log("[openrr] std::terminate: an unhandled exception terminated an OpenRR thread");
+            log("[OtterRR] std::terminate: an unhandled exception terminated an OtterRR thread");
             std::abort();
         });
 
-        log("[openrr] openrr-amd.asi v%s (%s) loaded by %s",
+        log("[OtterRR] OtterRR.asi v%s (%s) loaded by %s",
             ONR_RR_RUNTIME_VERSION, OPENRR_BUILD_STAMP, openrr::u8::module_file(opti).c_str());
+
+        // Dual-load safeguard: warn clearly if legacy openrr-amd.asi is loaded or present alongside OtterRR.asi.
+        {
+            std::error_code ec;
+            bool legacy_asi = (GetModuleHandleW(L"openrr-amd.asi") != nullptr);
+            if (!legacy_asi) {
+                wchar_t self_buf[MAX_PATH * 2]{};
+                if (self && GetModuleFileNameW(self, self_buf, static_cast<DWORD>(std::size(self_buf))) != 0) {
+                    const std::filesystem::path self_dir = std::filesystem::path(self_buf).parent_path();
+                    if (std::filesystem::exists(self_dir / L"openrr-amd.asi", ec)) legacy_asi = true;
+                }
+            }
+            if (!legacy_asi) {
+                const std::filesystem::path opti_dir = wide_from_utf8(openrr::pe::module_folder());
+                if (std::filesystem::exists(opti_dir / L"OptiScaler" / L"plugins" / L"openrr-amd.asi", ec)) {
+                    legacy_asi = true;
+                } else if (_wcsicmp(opti_dir.filename().c_str(), L"_storage_") == 0 &&
+                           std::filesystem::exists(opti_dir.parent_path() / L"OptiScaler" / L"plugins" / L"openrr-amd.asi", ec)) {
+                    legacy_asi = true;
+                }
+            }
+            if (legacy_asi) {
+                log("[OtterRR] WARNING: legacy openrr-amd.asi detected alongside OtterRR.asi — remove old openrr-amd.asi to avoid duplicate loading");
+            }
+        }
 
         judge_executable();
         read_ini_barriers();
@@ -4286,7 +4333,7 @@ void initialize_asi_from(void* caller) {
 
         const MH_STATUS init = MH_Initialize();
         if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
-            log("[openrr] MinHook could not start (%s): OpenRR device hooks unavailable", MH_StatusToString(init));
+            log("[OtterRR] MinHook could not start (%s): OtterRR device hooks unavailable", MH_StatusToString(init));
             g_asi_initialized.store(true, std::memory_order_release);
             return;
         }
@@ -4297,12 +4344,12 @@ void initialize_asi_from(void* caller) {
 
         g_nvapi_hooks.set_callbacks(&nvapi_can_provide, &nvapi_log_msg);
         if (opti && GetProcAddress(opti, "nvapi_QueryInterface") && !g_nvapi_hooks.hook_module(opti)) {
-            log("[openrr] nvapi_QueryInterface could not be hooked in host module");
+            log("[OtterRR] nvapi_QueryInterface could not be hooked in host module");
         }
         g_nvapi_hooks.hook_module(GetModuleHandleW(L"nvapi64.dll"));
 
         g_asi_initialized.store(true, std::memory_order_release);
-        log("[openrr] native OptiScaler plugin hooks ready (UnrealByExe=%s)", g_unreal_by_exe ? "yes" : "no");
+        log("[OtterRR] native OptiScaler plugin hooks ready (UnrealByExe=%s)", g_unreal_by_exe ? "yes" : "no");
     });
 }
 
@@ -4343,7 +4390,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
             for (auto& [id, ctx] : g_vk_rr) (void)ctx.release();
         }
         if (g_asi_initialized.load(std::memory_order_relaxed))
-            openrr::pe::try_log("[openrr] process is ending (ExitProcess)");
+            openrr::pe::try_log("[OtterRR] process is ending (ExitProcess)");
         else
             openrr::pe::try_flush_log();
     } else if (reason == DLL_PROCESS_DETACH) {

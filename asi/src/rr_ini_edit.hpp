@@ -16,7 +16,7 @@
 
 namespace openrr::ini_edit {
 
-// In-place editor for openrr-amd.ini preserving comments, ordering, and key formatting.
+// In-place editor for OtterRR.ini preserving comments, ordering, and key formatting.
 class Ini {
 public:
     explicit Ini(std::filesystem::path p) : path_(std::move(p)) {}
@@ -63,7 +63,7 @@ public:
         return Refresh::Ready;
     }
 
-    std::string get(const std::string& sec, const std::string& key, const std::string& def = {}) const {
+    std::optional<std::string> try_get(const std::string& sec, const std::string& key) const {
         const std::string want_s = lower(sec), want_k = lower(key);
         std::string cur_s;
         for (size_t at = 0; at < text_.size();) {
@@ -83,7 +83,85 @@ public:
                 return trim(t.substr(eq + 1));
             }
         }
-        return def;
+        return std::nullopt;
+    }
+
+    std::string get(const std::string& sec, const std::string& key, const std::string& def = {}) const {
+        return try_get(sec, key).value_or(def);
+    }
+
+    std::vector<std::pair<std::string, std::string>> section_entries(const std::string& sec) const {
+        std::vector<std::pair<std::string, std::string>> out;
+        const std::string want_s = lower(sec);
+        std::string cur_s;
+        for (size_t at = 0; at < text_.size();) {
+            const size_t eol = text_.find('\n', at);
+            std::string line = text_.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+            at = eol == std::string::npos ? text_.size() : eol + 1;
+            openrr::u8::strip_ini_comment(line);
+            const std::string t = trim(line);
+            if (t.empty() || t.front() == ';' || t.front() == '#') continue;
+            if (t.front() == '[') {
+                const auto e = t.find(']');
+                cur_s = lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)));
+                continue;
+            }
+            const auto eq = t.find('=');
+            if (cur_s == want_s && eq != std::string::npos) {
+                std::string k = trim(t.substr(0, eq));
+                if (!k.empty()) out.emplace_back(std::move(k), trim(t.substr(eq + 1)));
+            }
+        }
+        return out;
+    }
+
+    // Rename [old_sec] -> [new_sec] in-place when [new_sec] does not already exist in the file.
+    bool rename_section_if_absent(const std::string& old_sec, const std::string& new_sec) {
+        if (!writable_) return false;
+        const std::string want_old = lower(old_sec), want_new = lower(new_sec);
+        if (want_old == want_new) return false;
+        for (size_t at = 0; at < text_.size();) {
+            const size_t eol = text_.find('\n', at);
+            std::string line = text_.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+            at = eol == std::string::npos ? text_.size() : eol + 1;
+            openrr::u8::strip_ini_comment(line);
+            const std::string t = trim(line);
+            if (!t.empty() && t.front() == '[') {
+                const auto e = t.find(']');
+                if (lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1))) == want_new)
+                    return false;
+            }
+        }
+        std::string out;
+        out.reserve(text_.size() + 16);
+        bool changed = false;
+        for (size_t at = 0; at < text_.size();) {
+            const size_t eol = text_.find('\n', at);
+            const std::string line = text_.substr(at, eol == std::string::npos ? std::string::npos : eol - at + 1);
+            at = eol == std::string::npos ? text_.size() : eol + 1;
+            std::string stripped = line;
+            openrr::u8::strip_ini_comment(stripped);
+            const std::string t = trim(stripped);
+            if (!t.empty() && t.front() == '[') {
+                const auto e = t.find(']');
+                const std::string sec_name = lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)));
+                if (sec_name == want_old) {
+                    const size_t lb = line.find('[');
+                    const size_t rb = (lb != std::string::npos) ? line.find(']', lb + 1) : std::string::npos;
+                    if (lb != std::string::npos && rb != std::string::npos) {
+                        out += line.substr(0, lb + 1) + new_sec + line.substr(rb);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            out += line;
+        }
+        if (changed) {
+            text_ = std::move(out);
+            dirty_ = true;
+        }
+        return changed;
     }
 
     void set(const std::string& sec, const std::string& key, const std::string& value) {
@@ -195,5 +273,14 @@ private:
     bool dirty_ = false;
     bool writable_ = false;
 };
+
+// Migrate legacy openrr-amd.ini sections ([OpenRR]/[OtterRR], [Log], [Debug]) into a new OtterRR.ini
+// without modifying the legacy file, preserving user logging and capture settings.
+inline void migrate_legacy_ini(Ini& dst, const Ini& legacy_src) {
+    for (const auto& [k, v] : legacy_src.section_entries("OpenRR")) dst.set("OtterRR", k, v);
+    for (const auto& [k, v] : legacy_src.section_entries("OtterRR")) dst.set("OtterRR", k, v);
+    for (const auto& [k, v] : legacy_src.section_entries("Log")) dst.set("Log", k, v);
+    for (const auto& [k, v] : legacy_src.section_entries("Debug")) dst.set("Debug", k, v);
+}
 
 } // namespace openrr::ini_edit

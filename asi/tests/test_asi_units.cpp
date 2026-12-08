@@ -1,4 +1,4 @@
-// Unit and D3D12 harness tests for openrr-amd.asi components:
+// Unit and D3D12 harness tests for OtterRR.asi components:
 // - Item R7/R8: UTF-8 BOM and missing trailing newline handling in openrr::pe::load_config_file & Ini
 // - Item #11: split vtable fallback self-recursion guard & CreateCommandList fallback on copied vtables
 // - Item #12: split prepare() rejection of open split barriers, enhanced barriers, RTAS, meta commands, and bundles
@@ -85,29 +85,35 @@ static int test_installed_data_paths() {
     const auto game = fs::temp_directory_path() /
         (L"openrr-data-paths-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     const auto storage = game / L"_storage_";
-    const auto payload = game / L"openrr-amd";
+    const auto payload = game / L"OtterRR";
+    const auto legacy_payload = game / L"openrr-amd";
     const auto shaders = payload / L"shaders";
-    fs::create_directories(shaders);
+    fs::create_directories(legacy_payload / L"shaders");
     fs::create_directory(storage);
+
+    using openrr::pe::installed_data_dir;
+    using openrr::pe::has_legacy_openrr_data_dir;
+    // Strict anti-stale check: legacy openrr-amd/ alone must NOT be returned when OtterRR/ is absent.
+    const bool anti_stale_ok = installed_data_dir(storage, L"shaders").empty() &&
+                               installed_data_dir(game, L"shaders").empty() &&
+                               has_legacy_openrr_data_dir(storage) &&
+                               has_legacy_openrr_data_dir(game);
+
+    fs::create_directories(shaders);
     std::ofstream(storage / L"nvngx_dlssd.dll").close();
     std::ofstream(payload / L"nvngx_dlssd.dll").close();
 
-    using openrr::pe::installed_data_dir;
-    const bool ok = installed_data_dir(storage, L"nvngx_dlssd.dll") == payload &&
+    const bool ok = anti_stale_ok &&
+                    installed_data_dir(storage, L"nvngx_dlssd.dll") == payload &&
                     installed_data_dir(storage, L"shaders") == payload &&
                     installed_data_dir(game, L"nvngx_dlssd.dll") == payload &&
                     installed_data_dir(storage, L"missing").empty();
-    fs::remove(payload / L"nvngx_dlssd.dll");
-    fs::remove(storage / L"nvngx_dlssd.dll");
-    fs::remove(shaders);
-    fs::remove(payload);
-    fs::remove(storage);
-    fs::remove(game);
+    fs::remove_all(game);
     if (!ok) {
-        std::fprintf(stderr, "FAIL: OpenRR installed data lookup under RE9 _storage_\n");
+        std::fprintf(stderr, "FAIL: OtterRR installed data lookup / anti-stale check under RE9 _storage_\n");
         return 1;
     }
-    std::printf("[PASS] RE9 _storage_ resolves the game-root OpenRR weights and shaders\n");
+    std::printf("[PASS] RE9 _storage_ resolves game-root OtterRR/ weights & shaders and rejects stale openrr-amd/\n");
     return 0;
 }
 
@@ -142,33 +148,52 @@ static int test_key_parsing() {
                 std::fprintf(stderr, "FAIL: R7/R8 could not create temp ini\n");
                 return 1;
             }
-            const char raw[] = "\xEF\xBB\xBF[OpenRR]\nEnabled = false"; // UTF-8 BOM + no trailing newline
+            const char raw[] = "\xEF\xBB\xBF[OtterRR]\nEnabled = false"; // UTF-8 BOM + no trailing newline
             std::fwrite(raw, 1, sizeof(raw) - 1, f);
             std::fclose(f);
         }
         char prof_buf[64]{};
-        openrr::u8::profile("OpenRR", "Enabled", "true", prof_buf, sizeof(prof_buf), openrr::u8::text(tmp_ini));
+        openrr::u8::profile("OtterRR", "Enabled", "true", prof_buf, sizeof(prof_buf), openrr::u8::text(tmp_ini));
         const openrr::pe::Config cfg_before = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
         openrr::ini_edit::Ini ini(tmp_ini);
         ini.refresh();
-        const std::string en_before = ini.get("OpenRR", "Enabled", "true");
-        ini.set("OpenRR", "Mode", "legacy");
+        const std::string en_before = ini.get("OtterRR", "Enabled", "true");
+        ini.set("OtterRR", "Mode", "legacy");
         ini.save();
         openrr::ini_edit::Ini ini2(tmp_ini);
         ini2.refresh();
-        const std::string en_after = ini2.get("OpenRR", "Enabled", "true");
-        const std::string mode_after = ini2.get("OpenRR", "Mode", "");
+        const std::string en_after = ini2.get("OtterRR", "Enabled", "true");
+        const std::string mode_after = ini2.get("OtterRR", "Mode", "");
         const openrr::pe::Config cfg_after = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
-        ini2.set("OpenRR", "Mode", "Fast");
+        ini2.set("OtterRR", "Mode", "Fast");
         ini2.save();
         const auto migrated_fast = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
-        ini2.set("OpenRR", "Mode", "standard");
-        ini2.set("OpenRR", "Preset", "ultra_performance");
+        ini2.set("OtterRR", "Mode", "standard");
+        ini2.set("OtterRR", "Preset", "ultra_performance");
         ini2.save();
         const auto ultra_cfg = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
+        // Section fallback precedence: [OtterRR] overrides [OpenRR] per-key regardless of section order,
+        // while keys absent from [OtterRR] fall back to [OpenRR].
+        {
+            FILE* f = openrr::u8::fopen(openrr::u8::text(tmp_ini).c_str(), "wb");
+            if (!f) { std::fprintf(stderr, "FAIL: section fallback temp ini\n"); return 1; }
+            const char mixed[] = "[OtterRR]\nMode = fidelity\n[OpenRR]\nMode = standard\nPreset = quality\nEnabled = false\n";
+            std::fwrite(mixed, 1, sizeof(mixed) - 1, f);
+            std::fclose(f);
+        }
+        const auto mixed_cfg = openrr::pe::load_config_file(openrr::u8::text(tmp_ini));
         std::error_code ec;
         std::filesystem::remove(tmp_ini, ec);
+        if (mixed_cfg.mode != 0 || mixed_cfg.preset != 1 || mixed_cfg.enabled) {
+            std::fprintf(stderr, "FAIL: [OtterRR]/[OpenRR] section fallback failed (mode=%d preset=%d en=%d)\n",
+                         mixed_cfg.mode, mixed_cfg.preset, int(mixed_cfg.enabled));
+            return 1;
+        }
         if (migrated_fast.mode != 1 || migrated_fast.preset != 3 ||
+            openrr::pe::network_mode_level("fidelity") != 0 ||
+            openrr::pe::network_mode_level("Fidelity") != 0 ||
+            openrr::pe::network_mode_level("legacy") != 0 ||
+            openrr::pe::network_mode_level("0") != 0 ||
             openrr::pe::network_mode_level("2") != 1 ||
             openrr::pe::network_mode_level("standard") != 1 ||
             openrr::pe::network_mode_level("new") != 1 ||
@@ -330,19 +355,125 @@ static int test_ini_comment_and_edit_failure() {
             return 1;
         }
     }
-    std::printf("[PASS] INI readers agree on comments and editor cannot save after a failed read\n");
+    // P1 #2: migrating legacy openrr-amd.ini -> OtterRR.ini preserves [OpenRR], [Log], and [Debug] without touching legacy file
+    {
+        const auto legacy_p = fs::temp_directory_path() / L"openrr-migrate-legacy-test.ini";
+        const auto target_p = fs::temp_directory_path() / L"openrr-migrate-target-test.ini";
+        Cleanup c1{legacy_p}, c2{target_p};
+        DeleteFileW(legacy_p.c_str());
+        DeleteFileW(target_p.c_str());
+        const std::string legacy_text =
+            "[OpenRR]\r\nMode = fidelity\r\nLanguage = zh-CN\r\n"
+            "[Log]\r\nEnabled = 0\r\nClearOnStart = 0\r\n"
+            "[Debug]\r\nCaptureEnabled = true\r\nCaptureDir = D:\\caps\r\nCaptureFrames = 36\r\n"
+            "CaptureRef = 2\r\nCaptureHotkey = F11\r\n";
+        if (FILE* f = openrr::u8::fopen(openrr::u8::text(legacy_p).c_str(), "wb")) {
+            std::fwrite(legacy_text.data(), 1, legacy_text.size(), f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "FAIL: could not create legacy migration test INI\n");
+            return 1;
+        }
+        Ini src(legacy_p), dst(target_p);
+        if (src.refresh() != Ini::Refresh::Ready || dst.refresh() != Ini::Refresh::Missing) {
+            std::fprintf(stderr, "FAIL: legacy migration refresh mismatch\n");
+            return 1;
+        }
+        openrr::ini_edit::migrate_legacy_ini(dst, src);
+        dst.set("OtterRR", "Preset", "quality");
+        if (!dst.save(false)) {
+            std::fprintf(stderr, "FAIL: could not save migrated OtterRR.ini\n");
+            return 1;
+        }
+        Ini check(target_p);
+        const auto cfg = openrr::pe::load_config_file(openrr::u8::text(target_p));
+        if (check.refresh() != Ini::Refresh::Ready ||
+            check.get("OtterRR", "Mode") != "fidelity" ||
+            check.get("OtterRR", "Language") != "zh-CN" ||
+            check.get("OtterRR", "Preset") != "quality" ||
+            check.get("Log", "Enabled") != "0" ||
+            check.get("Log", "ClearOnStart") != "0" ||
+            !cfg.capture_enabled || cfg.capture_dir != "D:\\caps" ||
+            cfg.capture_frames != 36 || cfg.capture_ref != 2 || cfg.capture_hotkey != "F11") {
+            std::fprintf(stderr, "FAIL: migrate_legacy_ini dropped [OpenRR]/[Log]/[Debug] keys\n");
+            return 1;
+        }
+        // Verify legacy file was not modified
+        std::string legacy_after;
+        if (FILE* f = openrr::u8::fopen(openrr::u8::text(legacy_p).c_str(), "rb")) {
+            char buf[512];
+            for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) legacy_after.append(buf, got);
+            std::fclose(f);
+        }
+        if (legacy_after != legacy_text) {
+            std::fprintf(stderr, "FAIL: migrate_legacy_ini modified legacy openrr-amd.ini\n");
+            return 1;
+        }
+    }
+    // P1 #3: rename_section_if_absent renames [OpenRR] -> [OtterRR] in-place without leaving mixed sections
+    {
+        const auto ren_p = fs::temp_directory_path() / L"openrr-rename-section-test.ini";
+        Cleanup c1{ren_p};
+        DeleteFileW(ren_p.c_str());
+        const char renamed_ini[] = "[OpenRR] ; user renamed file\r\nMode = fidelity\r\nPreset = quality\r\n";
+        if (FILE* f = openrr::u8::fopen(openrr::u8::text(ren_p).c_str(), "wb")) {
+            std::fwrite(renamed_ini, 1, sizeof(renamed_ini) - 1, f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "FAIL: could not create rename_section test INI\n");
+            return 1;
+        }
+        Ini ini(ren_p);
+        if (ini.refresh() != Ini::Refresh::Ready || !ini.rename_section_if_absent("OpenRR", "OtterRR")) {
+            std::fprintf(stderr, "FAIL: rename_section_if_absent did not rename [OpenRR]\n");
+            return 1;
+        }
+        ini.set("OtterRR", "Mode", "standard");
+        if (!ini.save(false)) {
+            std::fprintf(stderr, "FAIL: could not save renamed section INI\n");
+            return 1;
+        }
+        std::string raw;
+        if (FILE* f = openrr::u8::fopen(openrr::u8::text(ren_p).c_str(), "rb")) {
+            char buf[512];
+            for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, got);
+            std::fclose(f);
+        }
+        Ini verify(ren_p);
+        if (verify.refresh() != Ini::Refresh::Ready ||
+            raw.find("[OpenRR]") != std::string::npos ||
+            raw.find("[OtterRR] ; user renamed file") == std::string::npos ||
+            verify.get("OtterRR", "Mode") != "standard" ||
+            verify.get("OtterRR", "Preset") != "quality" ||
+            verify.rename_section_if_absent("OpenRR", "OtterRR")) {
+            std::fprintf(stderr, "FAIL: rename_section_if_absent left mixed/corrupt sections:\n%s\n", raw.c_str());
+            return 1;
+        }
+    }
+    std::printf("[PASS] INI readers agree on comments, legacy migration preserves [Log]/[Debug], and section rename avoids mixed headers\n");
     return 0;
 }
 
 static int test_config_open_failure() {
     namespace fs = std::filesystem;
     using namespace openrr::pe;
-    const auto path = fs::path(openrr::u8::wide(module_folder())) / L"openrr-amd.ini";
+    const auto dir_w = fs::path(openrr::u8::wide(module_folder()));
+    const auto path = dir_w / L"OtterRR.ini";
+    const auto legacy_path = dir_w / L"openrr-amd.ini";
     const auto backup = path.wstring() + L".test-backup";
+    const auto legacy_backup = legacy_path.wstring() + L".test-backup";
     const bool had_ini = fs::exists(path);
+    const bool had_legacy = fs::exists(legacy_path);
     if (had_ini) {
         if (!MoveFileW(path.c_str(), backup.c_str())) {
             std::fprintf(stderr, "FAIL: could not back up INI for config test\n");
+            return 1;
+        }
+    }
+    if (had_legacy) {
+        if (!MoveFileW(legacy_path.c_str(), legacy_backup.c_str())) {
+            if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+            std::fprintf(stderr, "FAIL: could not back up legacy INI for config test\n");
             return 1;
         }
     }
@@ -350,20 +481,35 @@ static int test_config_open_failure() {
         const fs::path& path;
         const std::wstring& backup;
         bool had_ini;
+        const fs::path& legacy_path;
+        const std::wstring& legacy_backup;
+        bool had_legacy;
         ~RestoreIni() {
             DeleteFileW(path.c_str());
+            DeleteFileW(legacy_path.c_str());
             if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+            if (had_legacy) MoveFileW(legacy_backup.c_str(), legacy_path.c_str());
             touch_config();
         }
-    } restore{path, backup, had_ini};
+    } restore{path, backup, had_ini, legacy_path, legacy_backup, had_legacy};
 
-    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=quality\n";
+    // Legacy openrr-amd.ini read fallback when OtterRR.ini does not exist
+    std::ofstream(legacy_path) << "[OpenRR]\nEnabled=false\nPreset=ultra_performance\n";
     touch_config();
-    if (current_config().enabled || current_config().preset != 1) {
-        std::fprintf(stderr, "FAIL: could not load initial config\n");
+    if (current_config().enabled || current_config().preset != 4) {
+        std::fprintf(stderr, "FAIL: legacy openrr-amd.ini fallback failed\n");
         return 1;
     }
-    std::ofstream(path) << "[OpenRR]\nEnabled=false\nPreset=performance\n";
+
+    // Primary OtterRR.ini takes precedence over legacy openrr-amd.ini
+    std::ofstream(path) << "[OtterRR]\nEnabled=false\nPreset=quality\n";
+    touch_config();
+    if (current_config().enabled || current_config().preset != 1) {
+        std::fprintf(stderr, "FAIL: could not load initial OtterRR.ini config\n");
+        return 1;
+    }
+    fs::remove(legacy_path);
+    std::ofstream(path) << "[OtterRR]\nEnabled=false\nPreset=performance\n";
     fs::last_write_time(path, fs::last_write_time(path) + std::chrono::seconds(2));
     HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (locked == INVALID_HANDLE_VALUE) {
@@ -618,11 +764,11 @@ static int test_d3d12_gpu_and_engine() {
         std::filesystem::path bdir = "build/asi";
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
             const auto exe_dir = std::filesystem::path(self_exe).parent_path();
-            if (std::filesystem::exists(exe_dir / "stage" / "openrr-amd" / "shaders"))
+            if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders"))
                 bdir = exe_dir;
         }
         const std::string bdir_u8 = onr::path_to_u8(bdir);
-        const std::string default_spv_dir = onr::path_to_u8(bdir / "stage" / "openrr-amd" / "shaders");
+        const std::string default_spv_dir = onr::path_to_u8(bdir / "stage" / "OtterRR" / "shaders");
         const char* spv_env = std::getenv("OPENRR_SPV_DIR");
         const std::string spv_dir_str = (spv_env && *spv_env) ? std::string(spv_env) : default_spv_dir;
         const char* spv_dir = spv_dir_str.c_str();
@@ -630,7 +776,7 @@ static int test_d3d12_gpu_and_engine() {
         if (std::getenv("OPENRR_ACO_API_PROBE")) {
             OnrRrApi4 api{};
             if (OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api.v3.v2.v1) != ONR_RR_OK) return 1;
-            const auto data = (bdir / "stage" / "openrr-amd").wstring();
+            const auto data = (bdir / "stage" / "OtterRR").wstring();
             const auto log = (bdir / "audit-api-runtime.log").wstring();
             const char* old = std::getenv("ONR_RR_BACKEND");
             const std::string saved = old ? old : "";
@@ -654,7 +800,13 @@ static int test_d3d12_gpu_and_engine() {
             return failed;
         }
 
-        if (std::getenv("OPENRR_ACO_PROBE")) {
+        auto aco_probe_enabled = []() {
+            const char* v = std::getenv("OPENRR_ACO_PROBE");
+            if (!v) return false;
+            while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+            return *v != '\0' && std::strcmp(v, "0") != 0;
+        };
+        if (aco_probe_enabled()) {
             try {
                 d3d.set_compiler(true);
                 struct { uint64_t dst; uint32_t k, mid[57], last; } pc{};
@@ -2925,7 +3077,7 @@ static int test_d3d12_gpu_and_engine() {
                     onr::set_capture_config(cc);
 
                     const std::wstring w_dlssd = fs::path(dlssd).wstring();
-                    const std::wstring w_data = (bdir / "stage" / "openrr-amd").wstring();
+                    const std::wstring w_data = (bdir / "stage" / "OtterRR").wstring();
                     const std::wstring w_log = (cap_root / "runtime_cap.log").wstring();
                     OnrRrCreateInfo ci_cap{};
                     ci_cap.size = sizeof(ci_cap);
@@ -3381,7 +3533,7 @@ static int test_d3d12_gpu_and_engine() {
                 OnrRrApi4 api4{};
                 if (OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api4.v3.v2.v1) == ONR_RR_OK) {
                     const std::wstring w_dlssd = std::filesystem::path(dlssd).wstring();
-                    const std::wstring w_data = (bdir / "stage" / "openrr-amd").wstring();
+                    const std::wstring w_data = (bdir / "stage" / "OtterRR").wstring();
                     OnrRrCreateInfo ci{};
                     ci.size = sizeof(ci);
                     ci.mode = ONR_RR_MODE_FAST;
@@ -4136,8 +4288,8 @@ static int test_d3d12_gpu_and_engine() {
                             if (inst_r1) vkDestroyInstance(inst_r1, nullptr);
                         }
 
-                        // ---- R10: Verify Create(data_dir = nullptr) discovers default openrr-amd/shaders directory ----
-                        const auto def_root = bdir / "openrr-amd";
+                        // ---- R10: Verify Create(data_dir = nullptr) discovers default OtterRR/shaders directory ----
+                        const auto def_root = bdir / "OtterRR";
                         const auto def_dir = def_root / "shaders";
                         if (std::filesystem::exists(def_root)) {
                             std::fprintf(stderr, "FAIL: R10 fixture directory already exists; refusing to overwrite it\n");
@@ -4174,7 +4326,7 @@ static int test_d3d12_gpu_and_engine() {
                             dev->Release();
                             return 1;
                         }
-                        std::printf("[PASS] Item R10 (Create with data_dir=nullptr discovers default openrr-amd/shaders): rc=%d\n", rc_r10);
+                        std::printf("[PASS] Item R10 (Create with data_dir=nullptr discovers default OtterRR/shaders): rc=%d\n", rc_r10);
                     }
                 }
             }
@@ -4351,8 +4503,8 @@ static int test_language_loader() {
     if (load(dir, "no-such-language")) { std::fprintf(stderr, "FAIL: lang missing file\n"); return 1; }
 
     // Real staged package audit when executed from the repo root
-    const std::string staged_lang = std::filesystem::exists("build\\aco-v015\\stage\\openrr-amd\\lang")
-        ? "build\\aco-v015\\stage\\openrr-amd\\lang"
+    const std::string staged_lang = std::filesystem::exists("build\\asi\\stage\\OtterRR\\lang")
+        ? "build\\asi\\stage\\OtterRR\\lang"
         : std::filesystem::exists("asi\\lang") ? "asi\\lang" : "";
     if (!staged_lang.empty()) {
         const auto found = list(staged_lang);
@@ -4380,24 +4532,24 @@ static int test_language_loader() {
         }
     }
 
-    // [OpenRR] Language ini round trip via both openrr::ini_edit::Ini and Win32 profile APIs
-    const std::string ini_path = std::string(dir) + "\\openrr-amd.ini";
-    if (!write("openrr-amd.ini", "[OpenRR]\nLanguage =\n")) { std::fprintf(stderr, "FAIL: lang ini create\n"); return 1; }
+    // [OtterRR] Language ini round trip via both openrr::ini_edit::Ini and Win32 profile APIs
+    const std::string ini_path = std::string(dir) + "\\OtterRR.ini";
+    if (!write("OtterRR.ini", "[OtterRR]\nLanguage =\n")) { std::fprintf(stderr, "FAIL: lang ini create\n"); return 1; }
     {
         openrr::ini_edit::Ini editor(ini_path);
         editor.refresh();
-        editor.set("OpenRR", "Language", "ja");
+        editor.set("OtterRR", "Language", "ja");
         editor.save();
         openrr::ini_edit::Ini reader(ini_path);
         reader.refresh();
-        if (reader.get("OpenRR", "Language", "") != "ja") {
+        if (reader.get("OtterRR", "Language", "") != "ja") {
             std::fprintf(stderr, "FAIL: lang ini_edit round trip\n");
             return 1;
         }
     }
-    WritePrivateProfileStringA("OpenRR", "Language", "zh-CN", ini_path.c_str());
+    WritePrivateProfileStringA("OtterRR", "Language", "zh-CN", ini_path.c_str());
     char back[64] = {};
-    GetPrivateProfileStringA("OpenRR", "Language", "", back, sizeof back, ini_path.c_str());
+    GetPrivateProfileStringA("OtterRR", "Language", "", back, sizeof back, ini_path.c_str());
     if (std::strcmp(back, "zh-CN") != 0) { std::fprintf(stderr, "FAIL: lang ini round trip\n"); return 1; }
     std::filesystem::remove_all(dir);
     std::printf("[PASS] Item LANG (msgid/msgstr + BOM + escapes + continuation, conversion gate, "
@@ -4840,10 +4992,10 @@ static int test_v017_stage10() {
         std::filesystem::path bdir = "build/asi";
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
             const auto exe_dir = std::filesystem::path(self_exe).parent_path();
-            if (std::filesystem::exists(exe_dir / "stage" / "openrr-amd" / "shaders"))
+            if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders"))
                 bdir = exe_dir;
         }
-        const auto sdir = bdir / "stage" / "openrr-amd";
+        const auto sdir = bdir / "stage" / "OtterRR";
         OnrRrApi4 api{};
         if (std::filesystem::exists(dlssd) && std::filesystem::exists(sdir / "shaders") &&
             OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api.v3.v2.v1) == ONR_RR_OK) {
@@ -5048,9 +5200,9 @@ static int test_v017_stage10() {
             VkSampler smp2 = hd.sampler(false, false);
 
             wchar_t self_exe[MAX_PATH]{};
-            std::filesystem::path spv_path = "build/asi/stage/openrr-amd/shaders/selftest_tex.spv";
+            std::filesystem::path spv_path = "build/asi/stage/OtterRR/shaders/selftest_tex.spv";
             if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
-                const auto cand = std::filesystem::path(self_exe).parent_path() / "stage" / "openrr-amd" / "shaders" / "selftest_tex.spv";
+                const auto cand = std::filesystem::path(self_exe).parent_path() / "stage" / "OtterRR" / "shaders" / "selftest_tex.spv";
                 if (std::filesystem::exists(cand)) spv_path = cand;
             }
             onr::Kernel k_st;
@@ -5121,9 +5273,9 @@ static int test_stage10_final_audit() {
     std::filesystem::path bdir = "build/asi";
     if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
         const auto exe_dir = std::filesystem::path(self_exe).parent_path();
-        if (std::filesystem::exists(exe_dir / "stage" / "openrr-amd" / "shaders")) bdir = exe_dir;
+        if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
     }
-    const auto data_dir = bdir / "stage" / "openrr-amd";
+    const auto data_dir = bdir / "stage" / "OtterRR";
     const auto shader_dir = data_dir / "shaders";
     const std::wstring w_data = data_dir.wstring();
 
@@ -5582,7 +5734,7 @@ static int test_stage10_final_audit() {
                         hvk.set_compiler(true, true, (tmp_fault / "cache1").string(), shader_dir.string());
                         const bool rej_nomani = !hvk.aco_ready();
 
-                        // Map shader stems -> spv_hash from stage/openrr-amd/shaders
+                        // Map shader stems -> spv_hash from stage/OtterRR/shaders
                         std::vector<std::pair<std::string, std::string>> spv_index;
                         for (const auto& de : std::filesystem::directory_iterator(shader_dir)) {
                             if (de.path().extension() != ".spv") continue;
@@ -5771,9 +5923,9 @@ static int test_stage10_r2_fixes() {
     fs::path bdir = "build/asi";
     if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
         const auto exe_dir = fs::path(self_exe).parent_path();
-        if (fs::exists(exe_dir / "stage" / "openrr-amd" / "shaders")) bdir = exe_dir;
+        if (fs::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
     }
-    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage" / "openrr-amd" / "shaders");
+    const fs::path shader_dir = (spv_env && *spv_env) ? fs::path(spv_env) : (bdir / "stage" / "OtterRR" / "shaders");
     const fs::path stage_data = shader_dir.parent_path();
     const char* dlssd_env = std::getenv("OPENRR_DLSSD");
     const fs::path dlssd = (dlssd_env && *dlssd_env)
@@ -6778,7 +6930,8 @@ static int test_d3d12_wrapper_compat() {
     // 1. Shared D3D12 hook policy tests
     if (!openrr::pe::is_conflicting_d3d12_hook_module(L"dlssnr-amd.asi") ||
         !openrr::pe::is_conflicting_d3d12_hook_module(L"DLSSNR-AMD-LOADLATE.ASI") ||
-        !openrr::pe::is_conflicting_d3d12_hook_module(L"openrr-amd.asi")) {
+        !openrr::pe::is_conflicting_d3d12_hook_module(L"openrr-amd.asi") ||
+        !openrr::pe::is_conflicting_d3d12_hook_module(L"OtterRR.asi")) {
         std::fprintf(stderr, "FAIL: conflicting D3D12 hook module check failed\n");
         return 1;
     }
@@ -8185,10 +8338,10 @@ static int test_luid_fallback_and_sampler_status() {
         std::filesystem::path bdir = "build/asi";
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
             const auto exe_dir = std::filesystem::path(self_exe).parent_path();
-            if (std::filesystem::exists(exe_dir / "stage" / "openrr-amd" / "shaders"))
+            if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders"))
                 bdir = exe_dir;
         }
-        const auto sdir = bdir / "stage" / "openrr-amd";
+        const auto sdir = bdir / "stage" / "OtterRR";
         OnrRrApi4 api{};
         if (std::filesystem::exists(dlssd) && std::filesystem::exists(sdir / "shaders") &&
             OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api.v3.v2.v1) == ONR_RR_OK) {
@@ -8577,7 +8730,7 @@ static int test_debug_capture_config() {
 
     // 1. Default template written by restore_ini must keep [Debug] disabled by default
     openrr::pe::restore_ini(dir);
-    const std::string ini_path = dir + "\\openrr-amd.ini";
+    const std::string ini_path = dir + "\\OtterRR.ini";
     const openrr::pe::Config def_cfg = openrr::pe::load_config_file(ini_path);
     if (def_cfg.capture_enabled || !def_cfg.capture_dir.empty() || def_cfg.capture_frames != 16 || def_cfg.capture_ref != 1) {
         std::fprintf(stderr, "FAIL: default INI must have Debug capture disabled (en=%d frames=%d ref=%d)\n",
@@ -8628,7 +8781,7 @@ static int test_debug_capture_config() {
             std::filesystem::remove_all(dir, ec);
             return 1;
         }
-        def_ini.set("OpenRR", "Language", "zh-CN");
+        def_ini.set("OtterRR", "Language", "zh-CN");
         if (!def_ini.save(false)) {
             std::fprintf(stderr, "FAIL: could not save Language on restored default INI\n");
             std::filesystem::remove_all(dir, ec);
@@ -8639,7 +8792,7 @@ static int test_debug_capture_config() {
         const size_t lang_pos = updated.find("\nLanguage = zh-CN\n");
         const size_t dbg_pos = updated.find(";[Debug]");
         if (lang_pos == std::string::npos || dbg_pos == std::string::npos || !(lang_pos < dbg_pos)) {
-            std::fprintf(stderr, "FAIL: Language update on restored default INI did not stay in [OpenRR] before ;[Debug]\n");
+            std::fprintf(stderr, "FAIL: Language update on restored default INI did not stay in [OtterRR] before ;[Debug]\n");
             std::filesystem::remove_all(dir, ec);
             return 1;
         }
@@ -8649,7 +8802,7 @@ static int test_debug_capture_config() {
     const std::string custom_ini = dir + "\\custom.ini";
     {
         std::ofstream f(custom_ini, std::ios::binary | std::ios::trunc);
-        f << "[OpenRR]\nMode = new\n[Debug]\nCaptureEnabled = true\nCaptureDir = D:\\openrr-captures\n"
+        f << "[OtterRR]\nMode = new\n[Debug]\nCaptureEnabled = true\nCaptureDir = D:\\openrr-captures\n"
              "CaptureFrames = 36\nCaptureRef = 2\nCaptureHotkey = Pause\n";
     }
     const openrr::pe::Config c1 = openrr::pe::load_config_file(custom_ini);

@@ -1,6 +1,6 @@
 """G-0 Layer 1: 0-GPU Static Pre-Filter & Worktree-Isolated Build Verifier.
 
-Builds openrr-amd.asi + shaders + gfx1201/gfx1200 ACO .nrp records strictly inside
+Builds OtterRR.asi + shaders + gfx1201/gfx1200 ACO .nrp records strictly inside
 the target worktree build dir WITHOUT modifying main repo build/mesa-comparison or
 shared Mesa cache. Verifies:
   1. Main repo dependency hashes 100% unchanged before & after build.
@@ -28,6 +28,8 @@ from .common import (
     DEFAULT_MESA_WORK,
     REPO_ROOT,
     gfx12_theoretical_occupancy,
+    resolve_stage_asi,
+    resolve_stage_data,
     sha256_file,
     snapshot_main_deps,
     verify_deps_unchanged,
@@ -392,8 +394,9 @@ def run_layer1(
     )
 
     stage = out_dir / "stage"
-    shaders_dir = stage / "openrr-amd" / "shaders"
-    shaders_gfx11_dir = stage / "openrr-amd" / "shaders-gfx11"
+    stage_data = resolve_stage_data(stage)
+    shaders_dir = stage_data / "shaders"
+    shaders_gfx11_dir = stage_data / "shaders-gfx11"
 
     # Step 2: Validate SPIR-V (vulkan1.3 + scalar-block-layout) and 0 FP8 leak in shaders-gfx11
     spv_main_check = validate_spirv_tree(shaders_dir, check_no_fp8=False, jobs=jobs)
@@ -408,7 +411,7 @@ def run_layer1(
         jobs=jobs,
     )
     policy_lists = _extract_aco_common_args_from_build_asi(worktree_dir)
-    aco_out = stage / "openrr-amd" / "aco"
+    aco_out = stage_data / "aco"
     env_aco = dict(os.environ, DRIRC_CONFIGDIR=str(wt_drirc_dir))
     for target in ("gfx1201", "gfx1200"):
         cmd = [
@@ -432,17 +435,18 @@ def run_layer1(
         subprocess.run(cmd, cwd=str(worktree_dir), env=env_aco, stdin=subprocess.DEVNULL, check=True)
 
     # Step 4: Compare gfx1201 & gfx1200 manifests against accepted baseline
+    base_data = resolve_stage_data(baseline_dir / "stage")
     cmp_1201 = compare_manifests(
         aco_out / "gfx1201/openrr-d3d12-v1/manifest.json",
-        baseline_dir / "stage/openrr-amd/aco/gfx1201/openrr-d3d12-v1/manifest.json",
+        base_data / "aco/gfx1201/openrr-d3d12-v1/manifest.json",
     )
     cmp_1200 = compare_manifests(
         aco_out / "gfx1200/openrr-d3d12-v1/manifest.json",
-        baseline_dir / "stage/openrr-amd/aco/gfx1200/openrr-d3d12-v1/manifest.json",
+        base_data / "aco/gfx1200/openrr-d3d12-v1/manifest.json",
     )
 
     # Also check shader .spv files directly for lx-only determination (handles identical-hash aliases)
-    base_shaders = baseline_dir / "stage/openrr-amd/shaders"
+    base_shaders = base_data / "shaders"
     changed_spv_files: list[str] = []
     if base_shaders.is_dir():
         for spv_f in sorted(shaders_dir.glob("*.spv")):
@@ -468,7 +472,7 @@ def run_layer1(
     # Step 6: Rule 3 post-build hash invariance verification!
     deps_unchanged, deps_diffs = verify_deps_unchanged(deps_before, main_repo, mesa_work)
 
-    asi_path = stage / "OptiScaler/plugins/openrr-amd.asi"
+    asi_path = resolve_stage_asi(stage)
     passed = (
         deps_unchanged
         and spv_main_check["spirv_val_passed"]
@@ -488,7 +492,7 @@ def run_layer1(
         "out_dir": str(out_dir),
         "asi_path": str(asi_path),
         "asi_sha256": sha256_file(asi_path) if asi_path.is_file() else None,
-        "data_dir": str(stage / "openrr-amd"),
+        "data_dir": str(stage_data),
         "bench_exe": str(out_dir / "openrr_bench.exe"),
         "units_exe": str(out_dir / "test_asi_units.exe"),
         "deps_checked_count": len(deps_before),

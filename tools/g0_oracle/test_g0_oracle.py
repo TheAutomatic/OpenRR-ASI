@@ -10,7 +10,13 @@ from pathlib import Path
 from unittest import mock
 
 from tools.g0_oracle import cli as g0_cli
-from tools.g0_oracle.common import gfx12_theoretical_occupancy, sync_win_file, sync_win_stage
+from tools.g0_oracle.common import (
+    gfx12_theoretical_occupancy,
+    resolve_stage_asi,
+    resolve_stage_data,
+    sync_win_file,
+    sync_win_stage,
+)
 from tools.g0_oracle.layer1_static import _extract_aco_common_args_from_build_asi, compare_manifests
 from tools.g0_oracle.layer2_hard_gate import evaluate_parity_summary, verify_bin_pair_0ulp
 from tools.g0_oracle.layer3_pareto import (
@@ -280,23 +286,31 @@ class G0OracleUnitTests(unittest.TestCase):
             (c1 / "openrr-amd/shaders/k.spv").write_bytes(b"SPV_V1")
             (c1 / "openrr-amd/shaders/old_only.spv").write_bytes(b"OLD")
 
-            # Candidate v2 (different .asi + shader, old_only removed)
+            # Candidate v2 (OtterRR layout: different .asi + shader, old_only removed)
             c2 = root / "cand_v2"
             (c2 / "OptiScaler/plugins").mkdir(parents=True)
-            (c2 / "openrr-amd/shaders").mkdir(parents=True)
-            (c2 / "OptiScaler/plugins/openrr-amd.asi").write_bytes(b"ASI_V2")
-            (c2 / "openrr-amd/shaders/k.spv").write_bytes(b"SPV_V2")
+            (c2 / "OtterRR/shaders").mkdir(parents=True)
+            (c2 / "OptiScaler/plugins/OtterRR.asi").write_bytes(b"ASI_V2")
+            (c2 / "OtterRR/shaders/k.spv").write_bytes(b"SPV_V2")
+
+            self.assertEqual(resolve_stage_asi(c1), c1 / "OptiScaler/plugins/openrr-amd.asi")
+            self.assertEqual(resolve_stage_data(c1), c1 / "openrr-amd")
+            self.assertEqual(resolve_stage_asi(c2), c2 / "OptiScaler/plugins/OtterRR.asi")
+            self.assertEqual(resolve_stage_data(c2), c2 / "OtterRR")
 
             dst_stage = run_dir / "cand_stage"
             a1, d1 = sync_win_stage(c1 / "OptiScaler/plugins/openrr-amd.asi", c1 / "openrr-amd", dst_stage)
             self.assertEqual(a1.read_bytes(), b"ASI_V1")
             self.assertTrue((d1 / "shaders/old_only.spv").is_file())
 
-            # Re-run against the SAME run_dir with Candidate v2 -> must refresh completely
-            a2, d2 = sync_win_stage(c2 / "OptiScaler/plugins/openrr-amd.asi", c2 / "openrr-amd", dst_stage)
+            # Re-run against the SAME run_dir with Candidate v2 (OtterRR) -> must refresh completely
+            a2, d2 = sync_win_stage(c2 / "OptiScaler/plugins/OtterRR.asi", c2 / "OtterRR", dst_stage)
+            self.assertEqual(a2.name, "OtterRR.asi")
+            self.assertEqual(d2.name, "OtterRR")
             self.assertEqual(a2.read_bytes(), b"ASI_V2")
             self.assertEqual((d2 / "shaders/k.spv").read_bytes(), b"SPV_V2")
             self.assertFalse((d2 / "shaders/old_only.spv").exists())
+            self.assertFalse((dst_stage / "openrr-amd").exists())
 
             # File sync also updates on content change
             b1 = root / "bench_v1.exe"

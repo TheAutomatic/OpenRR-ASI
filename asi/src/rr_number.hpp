@@ -1,6 +1,6 @@
 // Adapted from mochi / DLSSNR-AMD (MIT, Copyright (c) 2026 mochizuki0323).
 #pragma once
-// Numbers in openrr-amd.ini, whatever the process's C locale: a game that sets LC_NUMERIC to one with a decimal comma
+// Numbers in OtterRR.ini, whatever the process's C locale: a game that sets LC_NUMERIC to one with a decimal comma
 // (setlocale(LC_ALL, "")) would make strtof stop at "0.5"'s point and snprintf write "0,5" (upstream RenoDX repairs
 // both). Read: a point or a comma as the decimal separator, std::from_chars (no locale). Written: decimal_point() on
 // what snprintf made.

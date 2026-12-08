@@ -26,7 +26,7 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ns = ap.parse_args()
     stage = ns.build/'stage'
-    data = stage/'openrr-amd'
+    data = stage/'OtterRR'
     rel = Path('aco/gfx1201/openrr-d3d12-v1')
     records = data/rel
     manifest = json.loads((records/'manifest.json').read_text())
@@ -71,15 +71,15 @@ def main():
         pairs, code_size = struct.unpack_from('<II', record, 68)
         assert len(record) == 96 + 8*pairs + code_size
         assert fnv(record[96+8*pairs:]) == code_hash == int(row['code_hash'], 16)
-    assert (stage/'openrr-amd.ini').read_bytes() == Path('asi/openrr-amd.ini').read_bytes()
-    plugin_rel = 'OptiScaler/plugins/openrr-amd.asi' if (stage/'OptiScaler/plugins/openrr-amd.asi').exists() else 'plugins/openrr-amd.asi'
+    assert (stage/'OtterRR.ini').read_bytes() == Path('asi/OtterRR.ini').read_bytes()
+    plugin_rel = 'OptiScaler/plugins/OtterRR.asi' if (stage/'OptiScaler/plugins/OtterRR.asi').exists() else 'plugins/OtterRR.asi'
     plugin = (stage/plugin_rel).read_bytes()
     assert plugin[:2] == b'MZ'
     pe = struct.unpack_from('<I', plugin, 60)[0]
     assert plugin[pe:pe+4] == b'PE\0\0' and struct.unpack_from('<H', plugin, pe+4)[0] == 0x8664
-    doc_map = [('LICENSE', 'openrr-amd/OpenRR_LICENSE.txt'), ('THIRD_PARTY.md', 'openrr-amd/OpenRR_THIRD_PARTY.md')]
+    doc_map = [('LICENSE', 'OtterRR/OtterRR_LICENSE.txt'), ('THIRD_PARTY.md', 'OtterRR/OtterRR_THIRD_PARTY.md')]
     doc_rels = [new_rel if (stage/new_rel).exists() else src_name for src_name, new_rel in doc_map]
-    expected = {plugin_rel,'openrr-amd.ini',*doc_rels}
+    expected = {plugin_rel,'OtterRR.ini',*doc_rels}
     for (src_name, _), rel_doc in zip(doc_map, doc_rels):
         assert (stage/rel_doc).read_bytes() == Path(src_name).read_bytes()
     expected |= {p.relative_to(stage).as_posix() for p in files}

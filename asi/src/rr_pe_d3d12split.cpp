@@ -420,7 +420,7 @@ int rt_block_for(ID3D12GraphicsCommandList* list) {
             if (p.rtv) p.rtv->Release();
             device->Release();
             static bool said = false;
-            if (!said) { said = true; log("[openrr] bridge: no descriptor heap for render-target copies; bound targets are replayed by handle"); }
+            if (!said) { said = true; log("[OtterRR] bridge: no descriptor heap for render-target copies; bound targets are replayed by handle"); }
             return -2;
         }
         p.rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -433,7 +433,7 @@ int rt_block_for(ID3D12GraphicsCommandList* list) {
     RtPool& p = g_rt_pools[size_t(pool)];
     if (p.next >= kRtBlocks) {
         static bool said = false;
-        if (!said) { said = true; log("[openrr] bridge: more than %d command lists bind render targets; the rest are replayed by handle", kRtBlocks); }
+        if (!said) { said = true; log("[OtterRR] bridge: more than %d command lists bind render targets; the rest are replayed by handle", kRtBlocks); }
         return -2;
     }
     return pool * kRtBlocks + p.next++;
@@ -611,7 +611,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator
             if (!g_disabled) {
                 g_disabled = true;
                 g_disabled_why = "a cut command list was reset without being executed through a hooked queue";
-                log("[openrr] bridge: %s; the in-list path is off for this session", g_disabled_why.c_str());
+                log("[OtterRR] bridge: %s; the in-list path is off for this session", g_disabled_why.c_str());
             }
         }
     }
@@ -1165,7 +1165,7 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
     const int tr = traced.load() < 12 ? ++traced : 0;
     size_t segments = 0;
     for (const auto& w : work) segments += w.cut.segments.size();
-    if (tr) log("[openrr] trace: lists with %zu cut(s) executed on queue %p (%u lists), thread %lu", segments,
+    if (tr) log("[OtterRR] trace: lists with %zu cut(s) executed on queue %p (%u lists), thread %lu", segments,
                 static_cast<void*>(q), n, GetCurrentThreadId());
     static bool said_again = false;
     std::vector<ID3D12CommandList*> batch;
@@ -1184,12 +1184,12 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
         }
         if (!w.again.empty() && !said_again) {
             said_again = true;
-            log("[openrr] bridge: a cut command list was executed again; it runs whole, without the network");
+            log("[OtterRR] bridge: a cut command list was executed again; it runs whole, without the network");
         }
         for (Cont* c : w.again) { batch.push_back(c->list); ran.push_back(c); }
     }
     if (!batch.empty()) execute(q, UINT(batch.size()), batch.data());
-    if (tr) log("[openrr] trace: those lists and the network's hand-overs executed");
+    if (tr) log("[OtterRR] trace: those lists and the network's hand-overs executed");
     std::lock_guard<std::recursive_mutex> guard(g_mutex);
     QueueFence* f = completion_fence(q);
     const bool signalled = f && SUCCEEDED(q->Signal(f->fence, f->value + 1));
@@ -1257,7 +1257,7 @@ bool hook_vtable(void** vt, const ListClass* cls, std::string* why) {
     for (unsigned i = 0; i < cls->slots; ++i)
         if (cls->entry[i] && !write_vtable(vt, i, cls->entry[i])) {
             *why = "the command list vtable could not be written";
-            log("[openrr] bridge: %s (slot %u)", why->c_str(), i);
+            log("[OtterRR] bridge: %s (slot %u)", why->c_str(), i);
             return false;
         }
     return true;
@@ -1270,7 +1270,7 @@ bool add_vtable(void** vt, ListClass* cls, bool hooked, std::string* why) {
     static int copies = 0;
     ++copies;
     if (copies <= 2 || (copies & (copies - 1)) == 0)
-        log("[openrr] bridge: command list vtable %p (%s) has the methods of class %p, hooked alike (%d such vtables)",
+        log("[OtterRR] bridge: command list vtable %p (%s) has the methods of class %p, hooked alike (%d such vtables)",
             static_cast<void*>(vt), where_is(vt).c_str(), static_cast<void*>(cls->vtable), copies);
     return true;
 }
@@ -1308,7 +1308,7 @@ bool patch_list_class(List* list, std::string* why) {
         static bool logged_ext = false;
         if (!logged_ext) {
             logged_ext = true;
-            log("[openrr] split: %s; not installing OpenRR split hooks", why->c_str());
+            log("[OtterRR] split: %s; not installing OtterRR split hooks", why->c_str());
         }
         return false;
     }
@@ -1406,7 +1406,7 @@ bool patch_list_class(List* list, std::string* why) {
     g_classes[n] = cls;
     g_class_count.store(n + 1, std::memory_order_release);
     if (!hook_vtable(vt, cls, why)) return false;
-    log("[openrr] bridge: command list class %p hooked (%u methods; vtable in %s, methods in %s)", static_cast<void*>(vt),
+    log("[OtterRR] bridge: command list class %p hooked (%u methods; vtable in %s, methods in %s)", static_cast<void*>(vt),
         cls->slots, where_is(vt).c_str(), where_is(cls->orig[kClose]).c_str());
     return true;
 }
@@ -1516,7 +1516,7 @@ bool patch_device_class(ID3D12Device* device, std::string* why) {
         write_vtable(vt4, kDevice4CreateCommandList1, reinterpret_cast<void*>(&hk_CreateCommandList1));
     else if (vt4 && orig_create1 && vt4 == vt)
         write_vtable(vt, kDevice4CreateCommandList1, reinterpret_cast<void*>(&hk_CreateCommandList1));
-    log("[openrr] bridge: device class %p hooked (command lists made from now on are followed from the start)",
+    log("[OtterRR] bridge: device class %p hooked (command lists made from now on are followed from the start)",
         static_cast<void*>(vt));
     return true;
 }
@@ -1546,7 +1546,7 @@ bool patch_queue_classes(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std
         g_queue_count.store(n + 1, std::memory_order_release);
         ok = write_vtable(vt, kQueueExecute, reinterpret_cast<void*>(&hk_Execute));
         if (!ok) *why = "the command queue vtable could not be written";
-        else log("[openrr] bridge: command queue class %p hooked", static_cast<void*>(vt));
+        else log("[OtterRR] bridge: command queue class %p hooked", static_cast<void*>(vt));
     }
     q->Release();
     return ok;
@@ -1695,7 +1695,7 @@ bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::strin
         const unsigned cs = slot_count(cont->list), n = cs < cls->slots ? cs : cls->slots;
         unsigned differ = 0;
         for (unsigned i = 0; i < n; ++i) differ += cont_vt[i] != cls->orig[i];
-        log("[openrr] bridge: the continuation is of another class than the list (list vtable %p in %s, methods in %s; "
+        log("[OtterRR] bridge: the continuation is of another class than the list (list vtable %p in %s, methods in %s; "
             "continuation vtable %p in %s; %u of %u methods differ): called through its own vtable",
             static_cast<void*>(*reinterpret_cast<void***>(list)), where_is(*reinterpret_cast<void***>(list)).c_str(),
             where_is(cls->orig[kClose]).c_str(), static_cast<void*>(cont_vt), where_is(cont_vt).c_str(), differ, n);

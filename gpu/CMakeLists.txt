@@ -339,11 +339,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/validate/vk_main.cpp")
     endif()
 endif()
 
-# what ships: the DLL and the kernels it loads, in <build>/stage (OpenNrRrRuntime.dll, openrr-amd/shaders/*.spv)
+# what ships: the DLL and the kernels it loads, in <build>/stage (OpenNrRrRuntime.dll, OtterRR/shaders/*.spv)
 set(STAGE_DIR ${CMAKE_BINARY_DIR}/stage)
 add_custom_target(runtime_stage
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${STAGE_DIR}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${STAGE_DIR}/openrr-amd/shaders
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${STAGE_DIR}/OtterRR/shaders
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:OpenNrRrRuntime> ${STAGE_DIR}
-    COMMAND ${CMAKE_COMMAND} -E copy ${RUNTIME_SPVS} ${LITE_SPVS} ${STAGE_DIR}/openrr-amd/shaders
+    COMMAND ${CMAKE_COMMAND} -E copy ${RUNTIME_SPVS} ${LITE_SPVS} ${STAGE_DIR}/OtterRR/shaders
     DEPENDS OpenNrRrRuntime shaders VERBATIM)

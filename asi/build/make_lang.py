@@ -129,10 +129,10 @@ def main():
         texts += texts_of(Path(arg).read_text(encoding="utf-8"))
     seen = set()
     with out.open("w", encoding="utf-8", newline="\n") as f:
-        f.write('# OpenRR: the menu\'s texts in English, made from the code by asi/build/make_lang.py.\n'
-                 '# A copy with its msgstr lines translated is a new language (openrr-amd\\lang\\<name>.txt,\n'
-                 '# [OpenRR] Language in openrr-amd.ini); msgid "@language" names it in the menu, msgid "@font" its\n'
-                 '# letters (openrr-amd\\lang\\fonts\\..., else the Windows CJK fonts, else English stays).\n\n'
+        f.write('# OtterRR: the menu\'s texts in English, made from the code by asi/build/make_lang.py.\n'
+                 '# A copy with its msgstr lines translated is a new language (OtterRR\\lang\\<name>.txt,\n'
+                 '# [OtterRR] Language in OtterRR.ini); msgid "@language" names it in the menu, msgid "@font" its\n'
+                 '# letters (OtterRR\\lang\\fonts\\..., else the Windows CJK fonts, else English stays).\n\n'
                  'msgid "@language"\nmsgstr "English"\n\n')
         for t in texts:
             if t in seen:

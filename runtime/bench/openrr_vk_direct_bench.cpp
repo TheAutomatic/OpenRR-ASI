@@ -9,7 +9,7 @@
 //   both-direct  (ONR_RR_DIRECT=1)   : direct narrow inputs + direct RGBA16F/STORAGE/GENERAL output
 //
 // Usage:
-//   openrr_vk_direct_bench.exe <openrr-amd.asi> <data_dir> <nvngx_dlssd.dll> [options]
+//   openrr_vk_direct_bench.exe <OtterRR.asi> <data_dir> <nvngx_dlssd.dll> [options]
 // Options:
 //   --render WxH         Render extent (default 1280x720)
 //   --output WxH         Output extent (default 1920x1080)
@@ -1469,7 +1469,7 @@ bool parse_size(const char* s, uint32_t& w, uint32_t& h) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::printf("usage: openrr_vk_direct_bench.exe <openrr-amd.asi> <data_dir> <nvngx_dlssd.dll> [options]\n");
+        std::printf("usage: openrr_vk_direct_bench.exe <OtterRR.asi> <data_dir> <nvngx_dlssd.dll> [options]\n");
         return 2;
     }
     Config cfg;

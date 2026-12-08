@@ -1,5 +1,5 @@
 #pragma once
-// The menu's language files: openrr-amd\lang\<name>.txt, chosen by [OpenRR] Language (empty: English, the texts as
+// The menu's language files: OtterRR\lang\<name>.txt, chosen by [OtterRR] Language (empty: English, the texts as
 // written in the code). The package brings English.txt, made from the code by asi/build/make_lang.py; a copy with its
 // msgstr lines translated is a new language.
 //
@@ -200,7 +200,7 @@ inline std::vector<std::pair<std::string, std::string>> list(const std::string& 
     return out;
 }
 
-// Each frame from the menu: `name` = [OpenRR] Language. Loads it when it changed or its file did (checked once a
+// Each frame from the menu: `name` = [OtterRR] Language. Loads it when it changed or its file did (checked once a
 // second). True when the texts changed this frame (the menu makes its font again for the new letters).
 inline bool sync(const std::string& folder, const std::string& name) {
     static std::string loaded = "\x01";

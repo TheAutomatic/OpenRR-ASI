@@ -507,7 +507,9 @@ class BuildPolicyTests(unittest.TestCase):
         self.assertEqual(len(all_lt), 41, f'expected 41 _lt stems, got {len(all_lt)}')
         self.assertEqual(len(lx_stems), 18, f'expected 18 _lx stems, got {len(lx_stems)}')
         self.assertTrue(lx_stems.issubset(all_lt), f'_lx stems not in _lt: {sorted(lx_stems - all_lt)}')
-        sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
+        sh = root / 'build/asi/stage/OtterRR/shaders'
+        if not sh.is_dir():
+            sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
         if sh.is_dir():
             for s in all_lt:
                 self.assertTrue((sh / f'{s}_lt.spv').is_file(), f'missing {s}_lt.spv')

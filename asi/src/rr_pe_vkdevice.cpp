@@ -40,12 +40,12 @@ VkResult create_with_runtime(PFN_vkCreateDevice create, VkInstance instance, uin
     if (has_api5 && info) {
         if (api5.PrepareVkDevice(physical, info, &patched, &setup) == ONR_RR_OK && setup) {
             prepared = true;
-            log("[openrr] Vulkan: PrepareVkDevice added runtime extensions/features/queue (%u extensions, %u queue families)",
+            log("[OtterRR] Vulkan: PrepareVkDevice added runtime extensions/features/queue (%u extensions, %u queue families)",
                 patched.enabledExtensionCount, patched.queueCreateInfoCount);
         } else {
             char err[256]{};
             if (api5.v4.v3.v2.v1.GetLastError) api5.v4.v3.v2.v1.GetLastError(err, sizeof err);
-            log("[openrr] Vulkan: PrepareVkDevice left device as game asked (%s)", err);
+            log("[OtterRR] Vulkan: PrepareVkDevice left device as game asked (%s)", err);
         }
     }
 
@@ -68,13 +68,13 @@ VkResult create_with_runtime(PFN_vkCreateDevice create, VkInstance instance, uin
             setup = nullptr;
             prepared = false;
             has_fp8_ext = has_ext_in_create_info(info, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
-            log("[openrr] Vulkan: vkCreateDevice with runtime features failed (%d); retrying as the game asked", int(r));
+            log("[OtterRR] Vulkan: vkCreateDevice with runtime features failed (%d); retrying as the game asked", int(r));
             r = create(physical, info, allocator, out);
         } else {
             const int32_t frc = api5.FinishVkDevice(setup, out ? *out : nullptr, &qfam, &qidx);
             setup = nullptr;
             if (frc != ONR_RR_OK) prepared = false;
-            else log("[openrr] Vulkan: FinishVkDevice succeeded (device %p, queue family %u index %u)",
+            else log("[OtterRR] Vulkan: FinishVkDevice succeeded (device %p, queue family %u index %u)",
                      out ? static_cast<void*>(*out) : nullptr, qfam, qidx);
         }
     }

@@ -1,4 +1,4 @@
-// OpenRR-ASI offline capture self-check tool (openrr-cap-check.exe)
+// OtterRR offline capture self-check tool (otterrr-cap-check.exe)
 // Zero-dependency Win32/C++17 utility: drag-and-drop a capture folder, copy into a capture folder
 // and double-click, or double-click anywhere to choose a folder with the native Windows dialog.
 // Writes CAPTURE_CHECK_SUMMARY_CN.txt, CAPTURE_CHECK_SUMMARY_EN.txt, and CAPTURE_CHECK_DETAIL.json
@@ -179,7 +179,7 @@ bool pick_folder_dialog(std::wstring& out_dir) {
         if (SUCCEEDED(dlg->GetOptions(&opts))) {
             dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
         }
-        dlg->SetTitle(L"Select OpenRR Capture Folder / \u9009\u62E9 OpenRR \u91C7\u96C6\u6587\u4EF6\u5939");
+        dlg->SetTitle(L"Select OtterRR Capture Folder / \u9009\u62E9 OtterRR \u91C7\u96C6\u6587\u4EF6\u5939");
         const std::wstring def_dir = get_default_captures_dir();
         if (!def_dir.empty()) {
             IShellItem* init_item = nullptr;
@@ -327,7 +327,7 @@ std::string format_mode_label(uint32_t meta, uint32_t flags) {
         const bool hfa = (meta & kCapMetaHeadFaBit) != 0u;
         const uint32_t dmode = (meta >> kCapMetaDeepModeShift) & 0xFu;
         const bool custom_w = (meta & kCapMetaCustomWeightsBit) != 0u;
-        std::string s = is_std ? (is_lx ? "Fast(_lx)" : "Standard") : "Legacy";
+        std::string s = is_std ? (is_lx ? "Fast(_lx)" : "Standard") : "Fidelity (Legacy)";
         s += " + ";
         s += preset_name(preset);
         if (patch || hfa || dmode != 0u || custom_w) {
@@ -349,8 +349,8 @@ std::string format_mode_label(uint32_t meta, uint32_t flags) {
     // Legacy ONRCAP01 (<= v0.1.8plus) without offset-120 metadata.
     const bool is_lite = (flags & kCapFlagFrameLite) != 0u;
     const bool is_fast = (flags & kCapFlagFast) != 0u;
-    if (!is_lite) return "Legacy (old header)";
-    return is_fast ? "Standard/New (old header, preset unrecorded)" : "Legacy (old header)";
+    if (!is_lite) return "Fidelity/Legacy (old header)";
+    return is_fast ? "Standard/New (old header, preset unrecorded)" : "Fidelity/Legacy (old header)";
 }
 
 // Log2-like 64-bin histogram for motion magnitude (px): bin 0 = [0, 0.05), bins 1..62 log-spaced up to 512, bin 63 = >=512.
@@ -769,8 +769,8 @@ ClipReport audit_clip(const std::wstring& root, const std::wstring& clip_dir, in
         } else {
             if ((first_flags & kCapFlagFrameLite) == 0u) {
                 add_fail("LEGACY_MODE",
-                         "\u5F55\u5236\u4E8E Legacy \u6A21\u5F0F (\u8BF7\u5207\u56DE Standard + Full \u91CD\u5F55)",
-                         "Recorded in Legacy mode (switch to Standard + Full)");
+                         "\u5F55\u5236\u4E8E Fidelity (\u539F Legacy) \u6A21\u5F0F (\u8BF7\u5207\u56DE Standard + Full \u91CD\u5F55)",
+                         "Recorded in Fidelity (Legacy) mode (switch to Standard + Full)");
             } else {
                 add_warn("LEGACY_HEADER_META",
                          "\u65E7\u7248\u63D2\u4EF6\u5E27\u5934\u672A\u8BB0\u5F55 Preset\uFF0C\u8BF7\u4EBA\u5DE5\u786E\u8BA4\u5F55\u5236\u65F6\u4E3A Standard/New + Full \u539F\u7248\u6743\u91CD",
@@ -876,7 +876,7 @@ std::string build_summary_cn(const std::string& root_u8, const std::vector<ClipR
     std::string s;
     char buf[512];
     s += "======================================================================\r\n";
-    s += "  OpenRR \u91C7\u96C6\u7D20\u6750\u81EA\u68C0\u6C47\u603B (CAPTURE_CHECK_SUMMARY_CN)\r\n";
+    s += "  OtterRR Capture Check - \u91C7\u96C6\u7D20\u6750\u81EA\u68C0\u6C47\u603B (CAPTURE_CHECK_SUMMARY_CN)\r\n";
     s += "======================================================================\r\n";
     s += "\u626B\u63CF\u76EE\u5F55: " + root_u8 + "\r\n";
     std::snprintf(buf, sizeof(buf),
@@ -923,7 +923,7 @@ std::string build_summary_en(const std::string& root_u8, const std::vector<ClipR
     std::string s;
     char buf[512];
     s += "======================================================================\r\n";
-    s += "  OpenRR Capture Self-Check Summary (CAPTURE_CHECK_SUMMARY_EN)\r\n";
+    s += "  OtterRR Capture Check - Self-Check Summary (CAPTURE_CHECK_SUMMARY_EN)\r\n";
     s += "======================================================================\r\n";
     s += "Scanned folder: " + root_u8 + "\r\n";
     std::snprintf(buf, sizeof(buf),
@@ -957,7 +957,7 @@ std::string build_summary_en(const std::string& root_u8, const std::vector<ClipR
     s += "\r\n----------------------------------------------------------------------\r\n";
     s += "Notes:\r\n";
     s += "- For training captures & benchmark comparisons, always use Mode = standard + Preset = full\r\n";
-    s += "  (click Re-init Upscaler in OptiScaler menu or restart the game after editing openrr-amd.ini).\r\n";
+    s += "  (click Re-init Upscaler in OptiScaler menu or restart the game after editing OtterRR.ini).\r\n";
     s += "- Share clips marked [OK] together with this summary; full telemetry is in CAPTURE_CHECK_DETAIL.json.\r\n";
     s += "- For bug reports (not training), keeping the failing Preset is fine.\r\n";
     return s;
@@ -972,7 +972,7 @@ std::string build_detail_json(const std::string& root_u8, const std::vector<Clip
     char buf[2048];
     j += "{\n";
     j += "  \"schema\": 1,\n";
-    j += "  \"tool\": \"openrr-cap-check\",\n";
+    j += "  \"tool\": \"otterrr-cap-check\",\n";
     j += "  \"scanned_dir\": \"" + json_escape(root_u8) + "\",\n";
     std::snprintf(buf, sizeof(buf),
                   "  \"min_frames\": %d,\n  \"total_clips\": %zu,\n  \"ok_clips\": %d,\n  \"failed_clips\": %d,\n  \"clips\": [\n",
@@ -1068,8 +1068,8 @@ int wmain(int argc, wchar_t** argv) {
             const int v = _wtoi(argv[++i]);
             if (v >= 1 && v <= 10000) min_frames = v;
         } else if (std::wcscmp(argv[i], L"-h") == 0 || std::wcscmp(argv[i], L"--help") == 0) {
-            std::printf("Usage: openrr-cap-check.exe [capture_folder] [--min-frames N] [--no-pause]\n"
-                        "  - Drag-and-drop a capture folder onto openrr-cap-check.exe, OR\n"
+            std::printf("Usage: otterrr-cap-check.exe [capture_folder] [--min-frames N] [--no-pause]\n"
+                        "  - Drag-and-drop a capture folder onto otterrr-cap-check.exe, OR\n"
                         "  - Copy into a capture folder and double-click, OR\n"
                         "  - Double-click anywhere to select a folder via Windows dialog.\n");
             return 0;

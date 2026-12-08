@@ -25,8 +25,8 @@ def main():
     ap.add_argument("--tag", required=True, help="Stage/phase slug, e.g. phase2-fp8-input")
     ap.add_argument("--baseline-runtime", default="build/asi/base_d6f70fb/plugins/openrr-amd.asi")
     ap.add_argument("--baseline-data-dir", default="build/asi/base_d6f70fb/openrr-amd")
-    ap.add_argument("--runtime", default="build/asi/stage/OptiScaler/plugins/openrr-amd.asi")
-    ap.add_argument("--data-dir", default="build/asi/stage/openrr-amd")
+    ap.add_argument("--runtime", default="build/asi/stage/OptiScaler/plugins/OtterRR.asi")
+    ap.add_argument("--data-dir", default="build/asi/stage/OtterRR")
     ap.add_argument("--dlssd", required=True)
     args = ap.parse_args()
 

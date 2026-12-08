@@ -3,7 +3,7 @@
 struct ID3D12Device;
 // One log file, next to the module, opened the moment the module is loaded.
 //
-// It was four separate loggers, each opening "openrr-amd.log" by relative
+// It was four separate loggers, each opening "OtterRR.log" by relative
 // path. A relative path is resolved against the process's current directory,
 // and a game launched by Steam does not necessarily have its own folder as the
 // current directory - so the log could be written, correctly, somewhere the user
@@ -13,13 +13,13 @@ struct ID3D12Device;
 // than none, because it sends you looking in the wrong place.
 //
 // The path is derived from this module's own location, which is the same rule
-// the weights and openrr-amd.ini already use.
+// the weights and OtterRR.ini already use.
 namespace openrr::pe {
 
 // The handle DllMain was given. Called first thing at process attach, because
 // every other way of finding out where this module lives is a guess that can
 // fail - and one of them did, in a real game: `module_folder()` came back empty,
-// so openrr-amd.ini was never written and the user's settings were never read, with no
+// so OtterRR.ini was never written and the user's settings were never read, with no
 // message to say so. A handle the loader handed us cannot be wrong.
 void set_module(void* module);
 
@@ -27,7 +27,7 @@ void set_module(void* module);
 // could not be resolved, which is not a case that has been seen.
 const char* module_folder();
 
-// [Log] in openrr-amd.ini, read before the first line: Enabled = 0 writes nothing (and log() returns
+// [Log] in OtterRR.ini (or legacy openrr-amd.ini), read before the first line: Enabled = 0 writes nothing (and log() returns
 // at once); ClearOnStart = 1 (the default) starts the file afresh at each launch.
 //
 // Append one line. Safe before anything else is initialised - this is called

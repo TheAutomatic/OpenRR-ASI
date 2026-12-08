@@ -1,4 +1,4 @@
-// Standalone offline benchmark and VRAM/DRS comparator for OpenNrRrRuntime.dll and openrr-amd.asi.
+// Standalone offline benchmark and VRAM/DRS comparator for OpenNrRrRuntime.dll and OtterRR.asi.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -769,10 +769,11 @@ try
 {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    fs::path runtimePath = L"build/asi/stage/OptiScaler/plugins/openrr-amd.asi";
+    fs::path runtimePath = L"build/asi/stage/OptiScaler/plugins/OtterRR.asi";
     bool runtimeExplicit = false;
     fs::path baselinePath;
-    fs::path dataDir = L"build/asi/stage/openrr-amd";
+    fs::path dataDir = L"build/asi/stage/OtterRR";
+    bool dataDirExplicit = false;
     fs::path baselineDataDir;
     fs::path dlssdPath = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
     fs::path outDir = L"docs/test-evidence/runs/latest";
@@ -800,7 +801,7 @@ try
         else if (arg == L"--baseline-runtime") baselinePath = argv[++i];
         else if (arg == L"--baseline-compiler") baselineCompiler = parseCompiler(argv[++i]);
         else if (arg == L"--candidate-compiler") candidateCompiler = parseCompiler(argv[++i]);
-        else if (arg == L"--data-dir") dataDir = argv[++i];
+        else if (arg == L"--data-dir") { dataDir = argv[++i]; dataDirExplicit = true; }
         else if (arg == L"--baseline-data-dir") baselineDataDir = argv[++i];
         else if (arg == L"--dlssd") dlssdPath = argv[++i];
         else if (arg == L"--out") outDir = argv[++i];
@@ -820,8 +821,13 @@ try
         else throw std::runtime_error("Unknown option");
     }
     if (baselineDataDir.empty()) baselineDataDir = dataDir;
-    if (!runtimeExplicit && !fs::exists(runtimePath) && fs::exists(L"build/asi/stage/plugins/openrr-amd.asi"))
-        runtimePath = L"build/asi/stage/plugins/openrr-amd.asi";
+    if (!runtimeExplicit && !fs::exists(runtimePath) && fs::exists(L"build/asi/stage/OptiScaler/plugins/openrr-amd.asi")) {
+        runtimePath = L"build/asi/stage/OptiScaler/plugins/openrr-amd.asi";
+        if (!dataDirExplicit && !fs::exists(dataDir) && fs::exists(L"build/asi/stage/openrr-amd")) {
+            dataDir = L"build/asi/stage/openrr-amd";
+            if (baselineDataDir == L"build/asi/stage/OtterRR") baselineDataDir = dataDir;
+        }
+    }
 
     Require(!dlssdPath.empty() && fs::exists(dlssdPath), "Explicit --dlssd <path to nvngx_dlssd.dll 310.9.1.0> is required");
     Require(fs::exists(runtimePath), "Candidate runtime module not found: " + runtimePath.string());

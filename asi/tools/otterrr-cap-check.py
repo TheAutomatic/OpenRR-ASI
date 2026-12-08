@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""OpenRR-ASI offline capture self-check tool (Linux / cross-platform Python 3).
+"""OtterRR offline capture self-check tool (Linux / cross-platform Python 3).
 
-Feature-identical counterpart to openrr-cap-check.exe. Uses pure Python 3 stdlib
+Feature-identical counterpart to otterrr-cap-check.exe. Uses pure Python 3 stdlib
 (zero required third-party dependencies; automatically accelerates pixel scans
 with NumPy when installed).
 
 Usage:
-  python3 openrr-cap-check.py [capture_folder] [--min-frames N]
+  python3 otterrr-cap-check.py [capture_folder] [--min-frames N]
   - Run with a capture folder path (or a single .onrcap file to scan its folder), OR
   - Copy into a capture folder and run without arguments to auto-detect, OR
   - Run without arguments on a desktop session to open a folder picker dialog.
@@ -122,7 +122,7 @@ def format_mode_label(meta: int, flags: int) -> str:
         hfa = (meta & CAP_META_HEADFA_BIT) != 0
         dmode = (meta >> CAP_META_DEEP_MODE_SHIFT) & 0xF
         custom_w = (meta & CAP_META_CUSTOM_WEIGHTS_BIT) != 0
-        s = ("Fast(_lx)" if is_lx else "Standard") if is_std else "Legacy"
+        s = ("Fast(_lx)" if is_lx else "Standard") if is_std else "Fidelity (Legacy)"
         s += f" + {preset_name(preset)}"
         tags = []
         if patch:
@@ -139,8 +139,8 @@ def format_mode_label(meta: int, flags: int) -> str:
     is_lite = (flags & CAP_FLAG_FRAME_LITE) != 0
     is_fast = (flags & CAP_FLAG_FAST) != 0
     if not is_lite:
-        return "Legacy (old header)"
-    return "Standard/New (old header, preset unrecorded)" if is_fast else "Legacy (old header)"
+        return "Fidelity/Legacy (old header)"
+    return "Standard/New (old header, preset unrecorded)" if is_fast else "Fidelity/Legacy (old header)"
 
 
 def _build_fp16_luts() -> tuple[list[float], bytearray]:
@@ -651,8 +651,8 @@ def audit_clip(root: Path, clip_dir: Path, min_frames: int, *, use_numpy: bool =
             if (first_flags & CAP_FLAG_FRAME_LITE) == 0:
                 add_fail(
                     "LEGACY_MODE",
-                    "录制于 Legacy 模式 (请切回 Standard + Full 重录)",
-                    "Recorded in Legacy mode (switch to Standard + Full)",
+                    "录制于 Fidelity (原 Legacy) 模式 (请切回 Standard + Full 重录)",
+                    "Recorded in Fidelity (Legacy) mode (switch to Standard + Full)",
                 )
             else:
                 add_warn(
@@ -697,7 +697,7 @@ def build_summary_cn(root_str: str, reps: list[dict], min_frames: int) -> str:
     fail_cnt = len(reps) - ok_cnt
     lines = [
         "======================================================================",
-        "  OpenRR 采集素材自检汇总 (CAPTURE_CHECK_SUMMARY_CN)",
+        "  OtterRR Capture Check - 采集素材自检汇总 (CAPTURE_CHECK_SUMMARY_CN)",
         "======================================================================",
         f"扫描目录: {root_str}",
         f"总段数: {len(reps)} | 合格 / OK: {ok_cnt} | 不合格 / NO: {fail_cnt} (最低帧数门槛: {min_frames})",
@@ -736,7 +736,7 @@ def build_summary_en(root_str: str, reps: list[dict], min_frames: int) -> str:
     fail_cnt = len(reps) - ok_cnt
     lines = [
         "======================================================================",
-        "  OpenRR Capture Self-Check Summary (CAPTURE_CHECK_SUMMARY_EN)",
+        "  OtterRR Capture Check - Self-Check Summary (CAPTURE_CHECK_SUMMARY_EN)",
         "======================================================================",
         f"Scanned folder: {root_str}",
         f"Total clips: {len(reps)} | OK: {ok_cnt} | NO (Failed): {fail_cnt} (min frames: {min_frames})",
@@ -763,7 +763,7 @@ def build_summary_en(root_str: str, reps: list[dict], min_frames: int) -> str:
         "----------------------------------------------------------------------",
         "Notes:",
         "- For training captures & benchmark comparisons, always use Mode = standard + Preset = full",
-        "  (click Re-init Upscaler in OptiScaler menu or restart the game after editing openrr-amd.ini).",
+        "  (click Re-init Upscaler in OptiScaler menu or restart the game after editing OtterRR.ini).",
         "- Share clips marked [OK] together with this summary; full telemetry is in CAPTURE_CHECK_DETAIL.json.",
         "- For bug reports (not training), keeping the failing Preset is fine.",
         "",
@@ -816,7 +816,7 @@ def build_detail_json(root_str: str, reps: list[dict], min_frames: int) -> str:
         })
     payload = {
         "schema": 1,
-        "tool": "openrr-cap-check.py",
+        "tool": "otterrr-cap-check.py",
         "scanned_dir": root_str,
         "min_frames": min_frames,
         "total_clips": len(reps),
@@ -835,7 +835,7 @@ def _pick_folder_tk() -> Path | None:
         from tkinter import filedialog
         root = tk.Tk()
         root.withdraw()
-        picked = filedialog.askdirectory(title="Select OpenRR Capture Folder / 选择 OpenRR 采集文件夹")
+        picked = filedialog.askdirectory(title="Select OtterRR Capture Folder / 选择 OtterRR 采集文件夹")
         root.destroy()
         return Path(picked) if picked else None
     except Exception:
@@ -853,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
         a = args[i]
         if a in ("-h", "--help"):
             print(
-                "Usage: python3 openrr-cap-check.py [capture_folder] [--min-frames N]\n"
+                "Usage: python3 otterrr-cap-check.py [capture_folder] [--min-frames N]\n"
                 "  - Pass a capture folder (or a single .onrcap file), OR\n"
                 "  - Copy into a capture folder and run with no args to auto-detect."
             )
@@ -890,7 +890,7 @@ def main(argv: list[str] | None = None) -> int:
             if picked is None:
                 print(
                     "No captures found in current directory. Pass a folder path:\n"
-                    "  python3 openrr-cap-check.py /path/to/captures"
+                    "  python3 otterrr-cap-check.py /path/to/captures"
                 )
                 return 0
             target = picked

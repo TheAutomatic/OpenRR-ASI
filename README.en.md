@@ -1,37 +1,40 @@
-# OpenRR-ASI (`openrr-amd.asi`)
+# OtterRR (`OtterRR.asi`)
 
 [简体中文](README.md) | English
 
 > [!IMPORTANT]
-> **Source-Available · Completely Free · No Resale or Stripped Attribution**: Original works, modifications, the standalone ASI plugin, packaging tools, and compiled release binaries by `TheAutomatic` in this repository are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** for personal, noncommercial use only—commercial resale, paid bundles/groups/downloads, and paid installation services are strictly prohibited. **Noncommercial forks and derivative works must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve attribution for the original author (`TheAutomatic`), all upstream authors (including [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR) and [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), the official repository URL, and all `Required Notice:` lines; stripping attribution or altering binary metadata/version numbers to claim original authorship is prohibited. If you paid for this tool, request a refund immediately! See [License](#license).
+> **Source-Available · Completely Free · No Resale or Stripped Attribution**: Original works, modifications, the standalone ASI plugin, packaging tools, and compiled release binaries by `TheAutomatic` in this repository (**OtterRR**, formerly `OpenRR-ASI`) are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** for personal, noncommercial use only—commercial resale, paid bundles/groups/downloads, and paid installation services are strictly prohibited. **Noncommercial forks and derivative works must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve attribution for the original author (`TheAutomatic`), all upstream authors (including [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR) and [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), the official repository URL, and all `Required Notice:` lines; stripping attribution or altering binary metadata/version numbers to claim original authorship is prohibited. If you paid for this tool, request a refund immediately! See [License](#license).
 
-This repository is a **standalone OptiScaler `.asi` plugin fork** based on [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR). It runs NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll` 310.9.1 / 310.9.16) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs.
+**OtterRR** is the standalone AMD Radeon Ray Reconstruction plugin for **[RedOtter](https://github.com/TheAutomatic/dlss-5-amd-project)**, forked and continuously evolved from [OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR). It runs NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll` 310.9.1 / 310.9.16) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs. User-facing filenames are unified under `OptiScaler/plugins/OtterRR.asi`, `OtterRR.ini`, `OtterRR.log`, and `OtterRR/` (with seamless backward-compatible read fallback to legacy `openrr-amd.ini` / `[OpenRR]`).
 
-For details about the OpenRR network reimplementation, RDNA4 shader architecture, clean-room validation methodology, and benchmarks, see the upstream **[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** repository.
+For details about the original OpenRR network reimplementation and clean-room validation methodology, see the upstream **[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** repository.
 
 ---
 
-This release (**v0.1.8plus2**, prerelease) builds on **v0.1.8plus** with **capture mode/preset header metadata & training capture guidance**, alongside **Wave G five-tier performance presets**, **S12b + Wave64 speedups**, **customizable capture & VRAM diagnostics**, and compatibility fixes:
-- **Two-row linked UI & five Standard presets (`Standard` + `Preset`, default `Balanced`)**: replaces the old mode dropdown in `PLUGINS -> OpenRR` with **Network Mode** (`Standard` / `Legacy`) + **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), backed by Mode 5 half-band temporal reuse (`L2–L5`), coexisting RDNA4 4-Dec HeadFA kernels (`*_f_hfa_lt.spv`), and four zero-leak `ONRWDIFF1` in-memory delta patches (`q3c`, `p3_1`, `q4a_v2`, `q6b`, SHA-256 verified, never written to disk); legacy `Mode = fast` (without explicit `Preset`) seamlessly migrates to `Standard + Performance`.
-- **S12b zero-train stack & `p3a_wave64_aux` Wave64 auxiliary ACO kernels**: enables `C=32` `LT_GELU=0.31`, `LT_W2_WOUT8`, `LT_XOUT_F32`, `LT_POST_W16=1 / LT_POST_CUM=0.80`, and five auxiliary Wave64 kernels (`0-ULP`), cutting another **`~504 µs`** at 4K Quality (`~9.50 ms`) with zero VRAM overhead.
-- **Offline capture & VRAM diagnostic improvements**: adds `[Debug] CaptureHotkey` (single key or 2–4 key chord, default `Ctrl+Shift+F9`) with `[openrr capture]` logs forwarded to `openrr-amd.log`; embeds active network mode, preset, patch, HeadFA, and deep-reuse metadata directly into `.onrcap` (`ONRCAP01`) headers and logs a reminder when capturing outside `Mode = standard` + `Preset = full` (training captures require `Standard + Full`, while bug reports can keep the failing preset); reports total pending-retire VRAM MB and one-time 64-sweep blocker diagnostics, and excludes Vulkan host readback staging buffers from `Device::bytes_` accounting.
-- **Startup probe, RADV & INI hardening**: cheap GPU probe borrows live host `VkInstance`/`VkPhysicalDevice`, selftest shader switches to static push-constant indexing for Mesa RADV 26.2.8, code-review `#3` fixes (credits to `[@MatheusFerreiraS](https://github.com/MatheusFerreiraS)`), and `Ini::set()` inserts new keys right after the last valid entry of the target section (with default `Language =` uncommented) instead of appending below trailing `;[Debug]` comments.
-- **Carries forward `v0.1.7.1plus6` platform foundations**: keeps `ReShade Full Add-on` hardware sampler restoration, default Vulkan host `both-direct` zero-copy pass-through, native **OptiScaler v0.10 nightly** integration (`OptiProvider_Dlssd` + `PLUGINS -> OpenRR` + zero-hook CJK fonts), and `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` support. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates.
+This release (**v1.0.0-beta1**, prerelease) marks the evolution of `OpenRR-ASI` into **OtterRR**, building on **v0.1.8plus2** with unified branding, major RDNA4 post-processing & VRAM optimizations, modernized `Fidelity` mode, and stability improvements:
+- **Unified `OtterRR` user-facing layout (with seamless backward compatibility)**: renames user-facing assets to `OptiScaler/plugins/OtterRR.asi`, `OtterRR.ini` (`[OtterRR]`), `OtterRR.log` (banner: `OtterRR <ver> (reborn from openrr-asi)`), `OtterRR.dred`, `OtterRR/`, and `OtterRR/tools/otterrr-cap-check.{exe,py}`; silently falls back to reading legacy `openrr-amd.ini` / `[OpenRR]` and migrates `[OtterRR]`, `[Log]`, and `[Debug]` on first UI save, while warning clearly if legacy `openrr-amd.asi` or `openrr-amd/` remains installed.
+- **Post-processing & history buffer optimizations across all five Standard presets**:
+  - Packs the lite `dec_head` / `post` tile buffer to `16 B/px` (`0-ULP`);
+  - Uses 1-tap hardware bilinear sampling for secondary motion-vector candidates in `post` while keeping full 5-tap bicubic on the primary candidate;
+  - Stores lite history in an `OPTIMAL` 2D `R9G9B9E5` texture with hardware DCC compression on GPUs/drivers reporting typed UAV store support (automatic fallback to linear `RGBA16F` on unsupported RDNA3/older drivers), cutting another **`~165 µs`** and **`~138 MB` permanent VRAM** at 4K Quality while preserving **`0-ULP` Fidelity parity**.
+- **Modernized `Fidelity` mode & in-capacity DRS history retention**: renames `Legacy` to **`Fidelity`** (keeping `Mode = legacy` backward compatibility), enables RDNA4 OCP E4M3 and seven lossless speedups (`~0.39 ms` faster with substantially higher precision), and preserves `1.5×` internal history and exposure across in-capacity dynamic resolution (DRS) changes.
+- **Bundled capture self-check tool & extensible loader**: includes `OtterRR/tools/otterrr-cap-check.{exe,py}` and integrates the fail-closed `ONRSLIM1` loader foundation alongside the five Standard presets (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`).
+- **Carries forward platform foundations**: keeps `ReShade Full Add-on` hardware sampler restoration, default Vulkan host `both-direct` zero-copy pass-through, native **OptiScaler v0.10 nightly** integration (`OptiProvider_Dlssd` + `PLUGINS -> OtterRR` + zero-hook CJK fonts), and `nvngx_dlssd.dll` `310.9.1.0` / `310.9.16.0` support. Note: runtime hardware sign-off is on RX 9070 XT (`gfx1201`); `gfx1200` offline ACO records are verified via offline build and static gates.
 
 It continues to integrate upstream **v0.1.7** (including fixed RDNA4 ACO routing, RX 7000 / RDNA3 `shaders-gfx11` support, and a unified Windows + Linux Wine / Proton Mesa RADV >= 26.3 release), while retaining GPU resource lifetime protections and performance/VRAM optimizations. See **[v017plus-speed-quality-eval.en.md](docs/test-evidence/v017plus-speed-quality-eval.en.md)** ([简体中文](docs/test-evidence/v017plus-speed-quality-eval.md)) for the full v0.1.7plus speed, image quality, and VRAM evaluation, and [v017-stage10-audit.md](docs/test-evidence/v017-stage10-audit.md) for Stage 10 validation evidence; historical figures for earlier versions are retained at the bottom.
 
 ## What this fork adds
 
-Upstream OpenRR builds as an external `OpenNrRrRuntime.dll` by default and requires a specially modified OptiScaler build to call it. This fork packages it as a single native `openrr-amd.asi` plugin for **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler) v0.10 nightly**, with the following features and fixes.
+Upstream OpenRR builds as an external `OpenNrRrRuntime.dll` by default and requires a specially modified OptiScaler build to call it. This fork packages it as a single native `OtterRR.asi` plugin for **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler) v0.10 nightly**, with the following features and fixes.
 
 ### 1. Single-file native `.asi` plugin and a MinGW build toolchain
 
-- **No separate runtime DLL**: `OpenNrRrRuntime` and the GPU engine are statically embedded in `openrr-amd.asi` (even smaller and leaner after removing the standalone ImGui overlay and DX11/DX12/Vulkan overlay renderers). Place it in OptiScaler's `OptiScaler/plugins/` directory to register `"OpenRR"` as a native DLSSD provider and settings tab via `OptiPluginInit`.
+- **No separate runtime DLL**: `OpenNrRrRuntime` and the GPU engine are statically embedded in `OtterRR.asi` (even smaller and leaner after removing the standalone ImGui overlay and DX11/DX12/Vulkan overlay renderers). Place it in OptiScaler's `OptiScaler/plugins/` directory to register `"OtterRR"` as a native DLSSD provider and settings tab via `OptiPluginInit`.
 - **Minimal dependencies and cross-platform support**: the MinGW-w64 build script (`asi/build/build_asi.sh`) statically links runtime libraries and resolves Vulkan entry points on demand through assembly stubs. Dependencies are limited to basic Windows system DLLs, with support for native Windows and Linux Wine / Proton (RADV).
 
 #### Network modes, performance, and VRAM overview (RX 9070 XT, `v0.1.7plus`)
 
-Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` / `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `openrr-amd.ini` (`v0.1.8plus` defaults to `Standard + Balanced`; legacy `Mode = fast` auto-migrates to `Standard + Performance`; menu switches auto-trigger `Re-init Upscaler`, while manual `Preset` edits in `openrr-amd.ini` take effect on `Re-init Upscaler` or game restart). Historical `v0.1.7plus` reference baselines:
+Switch from OptiScaler's `PLUGINS -> OtterRR` tab or `[OtterRR] Mode` (`standard` / `fidelity`, alias `legacy`) + `Preset` (`full` / `quality` / `balanced` / `performance` / `ultra_performance`) in `OtterRR.ini` (defaults to `Standard + Balanced`; when `OtterRR.ini` is absent, legacy `openrr-amd.ini` / `[OpenRR]` is read automatically; legacy `Mode = fast` auto-migrates to `Standard + Performance`; menu switches auto-trigger `Re-init Upscaler`, while manual `Preset` edits in `OtterRR.ini` take effect on `Re-init Upscaler` or game restart). Historical `v0.1.7plus` reference baselines:
 
 | Mode | 1080p Quality | 1440p Quality | 4K Quality | Speedup vs Official `v0.1.7` (`3×ABBA`) | Quality vs RTX 5090 (47-Frame Mean `PSNR_01` / Reinhard) |
 |---|---|---|---|---|---|
@@ -52,14 +55,14 @@ Switch from OptiScaler's `PLUGINS -> OpenRR` tab or `[OpenRR] Mode` (`standard` 
 
 ### 3. Coexistence with [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD)
 
-- When `dlssnr-amd.asi` and `openrr-amd.asi` are both in `OptiScaler/plugins/`, no configuration changes are required for either plugin. OpenRR automatically detects coexistence, selects D3D12 Direct without adding another command-list vtable hook, and recognizes continuation command lists after splitting.
-- In D3D12 games, DLSS 5 NR runs on OpenRR's denoised image using its own separate history so OpenRR's temporal network history stays clean (running NR on OpenRR's image is not yet supported in Vulkan games).
+- When `dlssnr-amd.asi` and `OtterRR.asi` are both in `OptiScaler/plugins/`, no configuration changes are required for either plugin. OtterRR automatically detects coexistence, selects D3D12 Direct without adding another command-list vtable hook, and recognizes continuation command lists after splitting.
+- In D3D12 games, DLSS 5 NR runs on OtterRR's denoised image using its own separate history so OtterRR's temporal network history stays clean (running NR on OtterRR's image is not yet supported in Vulkan games).
 
-### 4. Native OptiScaler `PLUGINS -> OpenRR` tab
+### 4. Native OptiScaler `PLUGINS -> OtterRR` tab
 
 - Registered via `OptiPluginInit` + `RegisterTab`, inheriting OptiScaler's menu shortcut (`Insert` by default), theme, HDR rendering, and scaling without any separate SwapChain or input hooks.
-- Displays live status and dual-track GPU timings, switches **Network Mode** (`Standard` / `Legacy`) and **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend, depth, or preset changes take effect without restarting. Settings stay in `openrr-amd.ini`.
-- **Zero-hook CJK localization**: leverages OptiScaler nightly's dynamic font backend. Selecting `zh-CN`, `ja`, or `ko` offers a one-click `Configure CJK Font in OptiScaler.ini` button that sets `[Menu] UseHQFont=true` and `TTFFontPath` (preferring bundled `openrr-amd/lang/fonts/NotoSansCJKsc-Regular.ttf`, then Windows system fonts); until configured and restarted, the tab safely stays in English so missing-glyph boxes never appear.
+- Displays live status and dual-track GPU timings, switches **Network Mode** (`Standard` / `Fidelity`) and **Performance Preset** (`Full` / `Quality` / `Balanced` / `Performance` / `Ultra Performance (Exp)`), D3D12 backend, depth type, and guides, and provides a `Re-init Upscaler` button (`ReInitUpscalers`) so backend, depth, or preset changes take effect without restarting. Settings stay in `OtterRR.ini`.
+- **Zero-hook CJK localization**: leverages OptiScaler nightly's dynamic font backend. Selecting `zh-CN`, `ja`, or `ko` offers a one-click `Configure CJK Font in OptiScaler.ini` button that sets `[Menu] UseHQFont=true` and `TTFFontPath` (preferring bundled `OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf`, then Windows system fonts); until configured and restarted, the tab safely stays in English so missing-glyph boxes never appear.
 
 ### 5. Fixes in `gpu/` and `runtime/`
 
@@ -91,21 +94,21 @@ Use the **[dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-projec
 
 ### Option 2: Manual installation with official OptiScaler v0.10 nightly (unified Windows / Linux package)
 
-> When upgrading from `<= v0.1.7plus6`, remove any leftover `openrr-ngx-host.dll` from the game directory, clear any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`, and replace `openrr-amd.ini` with the new file from the archive.
+> When upgrading from legacy `openrr-amd.asi`, **remove** old `OptiScaler/plugins/openrr-amd.asi` and the legacy `openrr-amd/` folder to avoid duplicate loading or stale shaders (`OtterRR.asi` automatically falls back to reading legacy `openrr-amd.ini` if `OtterRR.ini` is absent). If upgrading from `<= v0.1.7plus6`, also remove any leftover `openrr-ngx-host.dll` and clear any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`.
 
-Place the build artifacts (the 436-file unified `stage/` package, or extract `dist/OpenRR-v0.1.8plus2-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
+Place the build artifacts (the unified `stage/` package, or extract `dist/OtterRR-v<version>-OptiScaler.zip`) directly into the game directory containing OptiScaler's `dxgi.dll` / `OptiScaler.ini`:
 
 | File / directory | Destination relative to `OptiScaler.ini` |
 |---|---|
-| `openrr-amd.asi` | `OptiScaler/plugins/openrr-amd.asi` |
-| `openrr-amd.ini` | `openrr-amd.ini` |
-| `openrr-amd/shaders/*.spv` | `openrr-amd/shaders/*.spv` (`113` `.spv` files) |
-| `openrr-amd/shaders-gfx11/*.spv` | `openrr-amd/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
-| `openrr-amd/aco/gfx1201/openrr-d3d12-v1/`, `openrr-amd/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; `96` deduplicated `.nrp` files (covering all `113` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
-| `openrr-amd/patches/*.onrwdiff` | `openrr-amd/patches/*.onrwdiff` (`4` `ONRWDIFF1` delta patches for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
-| `openrr-amd/tools/openrr-cap-check.{exe,py}` | `openrr-amd/tools/` (zero-dependency Windows `openrr-cap-check.exe` `~548 KB` + Linux / cross-platform stdlib Python 3 `openrr-cap-check.py`) |
-| `openrr-amd/lang/`, `openrr-amd/OpenRR_*.{txt,md}` | `openrr-amd/lang/` (translations & `fonts/`) plus `OpenRR_LICENSE.txt`, `OpenRR_NOTICE.txt`, and `OpenRR_THIRD_PARTY.md` inside `openrr-amd/` |
-| `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `openrr-amd/nvngx_dlssd.dll` |
+| `OtterRR.asi` | `OptiScaler/plugins/OtterRR.asi` |
+| `OtterRR.ini` | `OtterRR.ini` |
+| `OtterRR/shaders/*.spv` | `OtterRR/shaders/*.spv` (`115` `.spv` files, including `4` RDNA4 HeadFA + `2` RDNA4 ArmE-1P kernels) |
+| `OtterRR/shaders-gfx11/*.spv` | `OtterRR/shaders-gfx11/*.spv` (`109` `.spv` files, required for RDNA3 / RDNA3.5) |
+| `OtterRR/aco/gfx1201/openrr-d3d12-v1/`, `OtterRR/aco/gfx1200/openrr-d3d12-v1/` | Keep directory structure; deduplicated `.nrp` files (covering all `115` `.spv` shaders), `manifest.json`, and `manifest.msgpack` per target (required on Windows RDNA4, ignored automatically on Linux Mesa RADV) |
+| `OtterRR/patches/*.onrwdiff` | `OtterRR/patches/*.onrwdiff` (`4` `ONRWDIFF1` delta patches for `Quality` / `Balanced` / `Performance` / `Ultra Performance`) |
+| `OtterRR/tools/otterrr-cap-check.{exe,py}` | `OtterRR/tools/` (zero-dependency Windows `otterrr-cap-check.exe` `~548 KB` + Linux / cross-platform stdlib Python 3 `otterrr-cap-check.py`) |
+| `OtterRR/lang/`, `OtterRR/OtterRR_*.{txt,md}` | `OtterRR/lang/` (translations & `fonts/`) plus `OtterRR_LICENSE.txt`, `OtterRR_NOTICE.txt`, and `OtterRR_THIRD_PARTY.md` inside `OtterRR/` |
+| `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**) | Game directory or `OtterRR/nvngx_dlssd.dll` |
 
 Enable ASI plugin loading in `OptiScaler.ini` (disabled by default in OptiScaler):
 
@@ -118,18 +121,18 @@ LoadAsiPlugins=true
 
 - The exact same unified release package runs on Linux Wine / Proton as long as **system Mesa RADV >= 26.3** is installed — no custom `libvulkan_radeon.so`, `with_mesa263.sh` launcher, or `VK_ICD_FILENAMES` override is required.
 - OpenRR resolves Vulkan via `winevulkan.dll`, uses native `vkd3d-proton` `RecordVk` interop, applies in-memory `SpvDecorationNoContraction` hardening to `shaders/*.spv`, and skips Windows PAL `aco/*.nrp` binaries automatically.
-- Alongside OptiScaler v0.10 nightly (`dxgi.dll`, `OptiScaler.ini` with `LoadAsiPlugins=true`) and `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**), copy **`OptiScaler/plugins/openrr-amd.asi`** (keep exact `OptiScaler` casing on case-sensitive Linux filesystems so extracting merges into OptiScaler v0.10's `OptiScaler/plugins/` directory), `openrr-amd/` (`shaders/`, `shaders-gfx11/`, `lang/`), and `openrr-amd.ini` into the game directory (not a standalone `.asi`; extracting the release zip handles all paths automatically), and set Steam launch options to `WINEDLLOVERRIDES="dxgi=n,b" %command%`.
+- Alongside OptiScaler v0.10 nightly (`dxgi.dll`, `OptiScaler.ini` with `LoadAsiPlugins=true`) and `nvngx_dlssd.dll` (**310.9.1 / 310.9.16**), copy **`OptiScaler/plugins/OtterRR.asi`** (keep exact `OptiScaler` casing on case-sensitive Linux filesystems so extracting merges into OptiScaler v0.10's `OptiScaler/plugins/` directory), `OtterRR/` (`shaders/`, `shaders-gfx11/`, `lang/`), and `OtterRR.ini` into the game directory (not a standalone `.asi`; extracting the release zip handles all paths automatically), and set Steam launch options to `WINEDLLOVERRIDES="dxgi=n,b" %command%`.
 
 > **Important:**
-> 1. **Do not rename the plugin to `*-loadlate.asi`.** OptiScaler loads `loadlate` plugins on a separate thread after `LateAsiPluginsDelay` (30 seconds by default). By then, the game has already queried NGX capabilities and called `vkCreateDevice`, so OpenRR cannot register its DLSSD provider or prepare the Vulkan device.
-> 2. **Coexistence with [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD):** place both plugins directly in `OptiScaler/plugins/`, without `loadlate` in either name. OpenRR registers through OptiScaler's native provider API and automatically selects D3D12 Direct mode; no changes to the `dlssnr-amd` configuration are needed.
+> 1. **Do not rename the plugin to `*-loadlate.asi`.** OptiScaler loads `loadlate` plugins on a separate thread after `LateAsiPluginsDelay` (30 seconds by default). By then, the game has already queried NGX capabilities and called `vkCreateDevice`, so OtterRR cannot register its DLSSD provider or prepare the Vulkan device.
+> 2. **Coexistence with [`dlssnr-amd.asi`](https://gitlab.com/mochizuki0323/DLSSNR-AMD):** place both plugins directly in `OptiScaler/plugins/`, without `loadlate` in either name. OtterRR registers through OptiScaler's native provider API and automatically selects D3D12 Direct mode; no changes to the `dlssnr-amd` configuration are needed.
 > 3. **Scope & known limits:** This plugin targets **official OptiScaler v0.10 nightly** (upstream OpenNR's OptiScaler fork already includes OpenRR built in; see the [upstream README](https://github.com/OpenNeuralRendering/OpenRR) for shared background and general limits). The network compiles on a background thread at startup while frames pass through scaled. Tested titles include *Cyberpunk 2077*, *Portal with RTX*, *Resident Evil Requiem (`re9.exe`)*, *007 First Light*, *Phantom Blade Zero*, and *Indiana Jones and the Great Circle* (Vulkan).
 
 ---
 
 ## Diagnostics, Testing & Offline Capture Guide (Built-In, No Rebuild Needed)
 
-### 1. Performance & Crash Diagnostics (`openrr-amd.log`)
+### 1. Performance & Crash Diagnostics (`OtterRR.log`)
 If you run into unexpected slowdowns, VRAM anomalies, visual artifacts, or device removal, the release binary already includes full diagnostics — no special debug build is needed:
 
 1. **Default log quick check** (printed on frame 1 and every 600 frames):
@@ -137,18 +140,18 @@ If you run into unexpected slowdowns, VRAM anomalies, visual artifacts, or devic
    - **Zero-copy pass-through status**: `runtime paths (...): direct_guides=1 direct_output=1` (`0` indicates a copy fallback on inputs or output).
    - **Stage timing & VRAM breakdown**: `ingest / network / pack` times in ms (`ingest` and `pack` stay near `0` when zero-copy is active) plus pending-retire `VRAM:` stats.
 2. **D3D12 deep diagnostics & DRED (sentinel file trigger)**:
-   - Create an empty file named **`openrr-amd.dred`** in the **same directory as the game `.exe`** and relaunch the game (delete the file once finished).
+   - Create an empty file named **`OtterRR.dred`** in the **same directory as the game `.exe`** and relaunch the game (delete the file once finished).
    - Logs detailed `[d3d12 diag]` lines (`color=view/copy`, `output=view/copy`, per-guide texture/barrier states) and enables D3D12 DRED auto-breadcrumbs on device removal.
 3. **Per-kernel GPU timestamp breakdown (environment variable trigger)**:
    - Set **`ONR_RR_STAMPS=1`** before launching the game (Windows Steam launch option: `cmd /c "set ONR_RR_STAMPS=1 && %command%"`; Linux / Proton Steam launch option: `ONR_RR_STAMPS=1 %command%`; **unset/remove** the variable when done rather than setting `0`).
    - Appends `timestamp intervals` and `stamped dispatches` every 600 frames to pinpoint exactly which kernel or copy stage dominates frame time.
 
 ### 2. Contributing Benchmarks & Training Captures (With One-Click Self-Check)
-1. **Required mode for benchmarks & training**: Always use **`Mode = standard` + `Preset = full`** when running baseline speed tests or recording training captures (click **`Re-init Upscaler`** in OptiScaler's `PLUGINS -> OpenRR` tab, or **restart the game** after editing `openrr-amd.ini`; for bug reports, keep the failing preset).
-2. **Enabling capture & changing the hotkey (Windows & Linux Wine / Proton)**: Uncomment `[Debug]` at the bottom of `openrr-amd.ini` and set `CaptureEnabled = true`, optional `CaptureDir` (default `%LOCALAPPDATA%\OpenRR\captures\<ExeStem>`; on Linux Wine/Proton you can point directly to a native Linux path such as `CaptureDir = Z:\home\<user>\openrr_captures`), and `CaptureFrames` (default `36`). If `Ctrl+Shift+F9` conflicts with another overlay, set `CaptureHotkey` to any single key (e.g. `F11`, `Pause`, `ScrollLock`) or 2–4 key chord (e.g. `Alt+F10`; or use `CaptureStartFrame` if a Wayland compositor intercepts hotkeys).
-3. **One-click self-check (`openrr-cap-check.exe` on Windows / `openrr-cap-check.py` on Linux)**:
-   - **Windows**: No Python required — copy `openrr-amd/tools/openrr-cap-check.exe` into your capture folder and double-click it (or drag-and-drop the capture folder / a single `.onrcap` file onto the `.exe`, or double-click anywhere to pick a folder via the Windows dialog).
-   - **Linux / cross-platform**: Run `python3 openrr-amd/tools/openrr-cap-check.py <capture_folder>` (or copy into the capture folder and run with no arguments; pure Python 3 stdlib, auto-accelerated when `numpy` is installed).
+1. **Required mode for benchmarks & training**: Always use **`Mode = standard` + `Preset = full`** when running baseline speed tests or recording training captures (click **`Re-init Upscaler`** in OptiScaler's `PLUGINS -> OtterRR` tab, or **restart the game** after editing `OtterRR.ini`; for bug reports, keep the failing preset).
+2. **Enabling capture & changing the hotkey (Windows & Linux Wine / Proton)**: Uncomment `[Debug]` at the bottom of `OtterRR.ini` and set `CaptureEnabled = true`, optional `CaptureDir` (default `%LOCALAPPDATA%\OpenRR\captures\<ExeStem>`; on Linux Wine/Proton you can point directly to a native Linux path such as `CaptureDir = Z:\home\<user>\openrr_captures`), and `CaptureFrames` (default `36`). If `Ctrl+Shift+F9` conflicts with another overlay, set `CaptureHotkey` to any single key (e.g. `F11`, `Pause`, `ScrollLock`) or 2–4 key chord (e.g. `Alt+F10`; or use `CaptureStartFrame` if a Wayland compositor intercepts hotkeys).
+3. **One-click self-check (`otterrr-cap-check.exe` on Windows / `otterrr-cap-check.py` on Linux)**:
+   - **Windows**: No Python required — copy `OtterRR/tools/otterrr-cap-check.exe` into your capture folder and double-click it (or drag-and-drop the capture folder / a single `.onrcap` file onto the `.exe`, or double-click anywhere to pick a folder via the Windows dialog).
+   - **Linux / cross-platform**: Run `python3 OtterRR/tools/otterrr-cap-check.py <capture_folder>` (or copy into the capture folder and run with no arguments; pure Python 3 stdlib, auto-accelerated when `numpy` is installed).
    - Both tools produce identical reports directly inside the capture folder: **`CAPTURE_CHECK_SUMMARY_CN.txt`**, **`CAPTURE_CHECK_SUMMARY_EN.txt`** (clear per-clip resolution tier, active mode, `[OK]` / `[NO]` status, and failure reasons), and **`CAPTURE_CHECK_DETAIL.json`**. Share clips marked `[OK]` along with the summary!
 
 ---
@@ -161,7 +164,7 @@ Install `x86_64-w64-mingw32-g++`, `python3`, and `glslangValidator`, then run:
 bash asi/build/build_asi.sh
 ```
 
-The staged package is generated in `build/asi/stage/`. Separate debug symbols are saved to `build/asi/openrr-amd.debug`, and the unit tests and command-list splitting validation suite are built as `build/asi/test_asi_units.exe`. When both offline ACO targets (`gfx1201`/`gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits a deterministic release archive at `dist/OtterRR-v<version>-OptiScaler.zip` (plus `.sha256`); you can also run `python asi/build/package_release.py` (or `asi/build/PACKAGE_LOCAL_RELEASE.cmd` on Windows) directly. GitHub Actions packaging is defined in [`.github/workflows/package.yml`](.github/workflows/package.yml).
+The staged package is generated in `build/asi/stage/`. Separate debug symbols are saved to `build/asi/OtterRR.debug`, and the unit tests and command-list splitting validation suite are built as `build/asi/test_asi_units.exe`. When both offline ACO targets (`gfx1201`/`gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits a deterministic release archive at `dist/OtterRR-v<version>-OptiScaler.zip` (plus `.sha256`); you can also run `python asi/build/package_release.py` (or `asi/build/PACKAGE_LOCAL_RELEASE.cmd` on Windows) directly. GitHub Actions packaging is defined in [`.github/workflows/package.yml`](.github/workflows/package.yml).
 
 ---
 
@@ -187,7 +190,7 @@ This software is distributed **free of charge** for personal, noncommercial use.
 **Noncommercial forks, modifications, repackaged builds, and derivative works MUST comply with [NOTICE](NOTICE)**: derivative authors may credit their own changes, but MUST keep original author attribution (`TheAutomatic`), all upstream copyright notices, the official repository URL, and all `Required Notice:` lines intact. **Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.**
 
 ### License Scope & Upstream Attributions
-- **[This Repository (TheAutomatic / OpenRR-ASI)](https://github.com/TheAutomatic/OpenRR-ASI)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): Original additions, modifications, standalone ASI plugin, build/packaging tooling, and compiled release binaries (`openrr-amd.asi`, precompiled shader/ACO records).
+- **[This Repository (TheAutomatic / OtterRR, formerly OpenRR-ASI)](https://github.com/TheAutomatic/OpenRR-ASI)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): Original additions, modifications, standalone ASI plugin, build/packaging tooling, and compiled release binaries (`OtterRR.asi`, precompiled shader/ACO records).
 - **[Upstream OpenRR (OpenNeuralRendering/OpenRR)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License** (Copyright (c) 2026 OpenNR): Core GPU kernels, engine, runtime, and validators (full upstream MIT text preserved in [THIRD_PARTY.md](THIRD_PARTY.md)).
 - **Other Upstream & Third-Party Components** (`mochizuki0323/DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook, Vulkan-Headers, Mesa RADV/ACO, Noto Sans CJK SC, etc.) retain their respective open-source licenses; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
 

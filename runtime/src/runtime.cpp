@@ -108,7 +108,7 @@ public:
             for (char& ch : s) if (ch == '/') ch = '\\';
             return s;
         };
-        if (path == module_dir() + L"\\openrr-amd.log" ||
+        if (path == module_dir() + L"\\OtterRR.log" ||
             _stricmp(norm(utf8(path)).c_str(), norm(openrr::pe::log_path()).c_str()) == 0) {
             std::lock_guard l(m_);
             if (new_session && f_) fclose(f_), f_ = nullptr;
@@ -1659,7 +1659,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
         c->state = ONR_RR_STATE_READY;
         c->set_message("ready");
         if (!c->lite_want && get_capture_config().enabled) {
-            g_log("[openrr capture] note: active mode=legacy (for clean training captures, set Mode = standard and Preset = full; keep Legacy only for bug reproduction)");
+            g_log("[openrr capture] note: active mode=fidelity (for clean training captures, set Mode = standard and Preset = full; keep Fidelity only for bug reproduction)");
         }
     } else if (c->state != ONR_RR_STATE_FAILED && !c->building && !c->built && !c->small_view) {
         start_build(c);
@@ -1724,7 +1724,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle) {
             c->lite_logged = c->lite_want;
             g_log("fast mode %s at frame %llu", c->lite_logged ? "on" : "off", (unsigned long long)c->frames);
             if (get_capture_config().enabled && !c->lite_logged) {
-                g_log("[openrr capture] note: active mode=legacy (for clean training captures, set Mode = standard and Preset = full; keep Legacy only for bug reproduction)");
+                g_log("[openrr capture] note: active mode=fidelity (for clean training captures, set Mode = standard and Preset = full; keep Fidelity only for bug reproduction)");
             }
         }
     }
@@ -2041,7 +2041,7 @@ bool rdna3(const Device& d, const std::wstring& shaders) {
 std::string gpu_reason(const Device& d, const std::wstring& shaders) {
     const auto& i = d.info();
     if (!i.coopmat) return i.name + ": no cooperative matrices (needs an RDNA4 or RDNA3 GPU)";
-    if (!i.fp8_coopmat && !rdna3(d, shaders)) return i.name + ": not an RDNA4 GPU, and no RDNA3 kernels (openrr-amd\\shaders-gfx11)";
+    if (!i.fp8_coopmat && !rdna3(d, shaders)) return i.name + ": not an RDNA4 GPU, and no RDNA3 kernels (OtterRR\\shaders-gfx11)";
     return {};
 }
 
@@ -2090,13 +2090,18 @@ void resolve_compiler(Ctx* c, bool vulkan_backend) {
 std::wstring default_data_dir(const std::wstring& dir) {
     std::error_code ec;
     const std::filesystem::path md(dir);
-    if (std::filesystem::exists(md / L"openrr-amd" / L"shaders", ec)) return (md / L"openrr-amd").wstring();
-    if (std::filesystem::exists(md.parent_path() / L"openrr-amd" / L"shaders", ec)) return (md.parent_path() / L"openrr-amd").wstring();
+    if (std::filesystem::exists(md / L"OtterRR" / L"shaders", ec)) return (md / L"OtterRR").wstring();
+    if (std::filesystem::exists(md.parent_path() / L"OtterRR" / L"shaders", ec)) return (md.parent_path() / L"OtterRR").wstring();
     if (md.has_parent_path() && md.parent_path().has_parent_path() &&
-        std::filesystem::exists(md.parent_path().parent_path() / L"openrr-amd" / L"shaders", ec))
-        return (md.parent_path().parent_path() / L"openrr-amd").wstring();
-    if (std::filesystem::exists(md / L"opennr-rr" / L"shaders", ec)) return (md / L"opennr-rr").wstring();
-    return dir + L"\\openrr-amd";
+        std::filesystem::exists(md.parent_path().parent_path() / L"OtterRR" / L"shaders", ec))
+        return (md.parent_path().parent_path() / L"OtterRR").wstring();
+    if (std::filesystem::exists(md / L"openrr-amd", ec) ||
+        std::filesystem::exists(md.parent_path() / L"openrr-amd", ec) ||
+        (md.has_parent_path() && md.parent_path().has_parent_path() &&
+         std::filesystem::exists(md.parent_path().parent_path() / L"openrr-amd", ec))) {
+        g_log("[OtterRR] ERROR: OtterRR\\ data directory is missing while legacy openrr-amd\\ exists — install the OtterRR\\ folder and remove legacy openrr-amd\\");
+    }
+    return dir + L"\\OtterRR";
 }
 
 // ------------------------------------------------------------------------------------------------ API
@@ -2306,7 +2311,7 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
                 choice = !_stricmp(e, "vulkan") ? ONR_RR_BACKEND_CHOICE_VULKAN : !_stricmp(e, "d3d12") ? ONR_RR_BACKEND_CHOICE_D3D12 : choice;
         }
         std::wstring dir = module_dir();
-        g_log.open(in->log_path ? std::wstring(in->log_path) : dir + L"\\openrr-amd.log", g_live.load() == 1);
+        g_log.open(in->log_path ? std::wstring(in->log_path) : dir + L"\\OtterRR.log", g_live.load() == 1);
         g_log("compiler requested: release policy (RDNA4=ACO strict, RDNA3=LLPC)");
         if (!vkd) {
             c->d3d = onr::unwrap_d3d12_device(static_cast<ID3D12Device*>(in->d3d12_device), /*allow_heap_fallback=*/true);

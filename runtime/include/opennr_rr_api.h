@@ -66,8 +66,8 @@ extern "C" {
 #define ONR_RR_ABI_VERSION_4 4
 #define ONR_RR_ABI_VERSION_5 5
 
-#define ONR_RR_RUNTIME_VERSION "0.1.8plus2"
-#define ONR_RR_RUNTIME_VERSION_RC 0, 1, 8, 2
+#define ONR_RR_RUNTIME_VERSION "1.0.0-beta1"
+#define ONR_RR_RUNTIME_VERSION_RC 1, 0, 0, 1
 
 enum OnrRrResult {
     ONR_RR_OK = 0,
@@ -142,8 +142,8 @@ typedef struct OnrRrCreateInfo {
     uint32_t output_width, output_height;
     const wchar_t* dlssd_path;     // nvngx_dlssd.dll the weights are built from (read only, never loaded)
     const wchar_t* cache_dir;      // built weights and pipeline cache; null: %LOCALAPPDATA%\OpenRR\cache
-    const wchar_t* data_dir;       // folder holding shaders\; null: <runtime DLL folder>\openrr-amd
-    const wchar_t* log_path;       // null: <runtime DLL folder>\openrr-amd.log
+    const wchar_t* data_dir;       // folder holding shaders\; null: <runtime DLL folder>\OtterRR
+    const wchar_t* log_path;       // null: <runtime DLL folder>\OtterRR.log
     // Optional tail (size may be ONR_RR_CREATE_INFO_SIZE_V1 without it: Vulkan backend)
     uint32_t backend;              // OnrRrBackendChoice
     // Optional tail (size may be ONR_RR_CREATE_INFO_SIZE_V2 without it): the game's Vulkan device (ABI 5). With it

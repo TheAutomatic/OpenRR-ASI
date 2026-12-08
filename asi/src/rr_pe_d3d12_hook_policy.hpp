@@ -19,7 +19,7 @@ inline bool is_internal_vk_app_name(const char* name) {
         }
         return true;
     };
-    return eq_ci(name, "dlssnr-amd", 10) || eq_ci(name, "openrr", 6);
+    return eq_ci(name, "dlssnr-amd", 10) || eq_ci(name, "openrr", 6) || eq_ci(name, "otterrr", 7);
 }
 
 template <class Pred, class Unwrap>
@@ -37,7 +37,9 @@ inline void* resolve_hookable_d3d12_target(void* slot_fn, Pred&& is_hookable, Un
 
 inline bool is_conflicting_d3d12_hook_module(const wchar_t* base) {
     if (!base) return false;
-    return _wcsnicmp(base, L"dlssnr-amd", 10) == 0 || _wcsnicmp(base, L"openrr-amd", 10) == 0;
+    return _wcsnicmp(base, L"dlssnr-amd", 10) == 0 ||
+           _wcsnicmp(base, L"openrr-amd", 10) == 0 ||
+           _wcsnicmp(base, L"otterrr", 7) == 0;
 }
 
 // True when `fn` resides inside a named loaded PE module that is neither `disallow_self` nor another

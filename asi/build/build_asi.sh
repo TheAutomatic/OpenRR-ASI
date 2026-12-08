@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds standalone openrr-amd.asi (OptiScaler plugin with embedded OpenRR runtime + GPU engine) via MinGW-w64.
+# Builds standalone OtterRR.asi (OptiScaler plugin with embedded OpenRR runtime + GPU engine) via MinGW-w64.
 # Usage: bash asi/build/build_asi.sh [build_dir]
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
@@ -9,8 +9,8 @@ stage="$out/stage"
 if [[ "${OPENRR_CLEAN_STAGE:-0}" == "1" ]]; then
     rm -rf -- "$stage"
 fi
-rm -rf -- "$stage/plugins" "$stage/openrr-ngx-host.dll" "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY.md" "$stage/OptiScaler/plugins/"*.log "$stage/"*.log "$out"/bench-* "$out/occ_ab" "$out/occ_nopad" "$out/occ_pad16k" "$out/b2_base" "$out/b2_post_exp" "$out/b2_post_log" "$out/b2_attr_rcp" "$out/b2_attr_same" "$out/b2_c64_far3"
-mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/openrr-amd/shaders" "$stage/openrr-amd/shaders-gfx11"
+rm -rf -- "$stage/plugins" "$stage/openrr-ngx-host.dll" "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY.md" "$stage/openrr-amd" "$stage/openrr-amd.ini" "$stage/OptiScaler/plugins/openrr-amd.asi" "$stage/OptiScaler/plugins/"*.log "$stage/"*.log "$out"/bench-* "$out/occ_ab" "$out/occ_nopad" "$out/occ_pad16k" "$out/b2_base" "$out/b2_post_exp" "$out/b2_post_log" "$out/b2_attr_rcp" "$out/b2_attr_same" "$out/b2_c64_far3"
+mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/OtterRR/shaders" "$stage/OtterRR/shaders-gfx11"
 
 jobs=${OPENRR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
 if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
@@ -154,7 +154,7 @@ objs=("$out/rr_asi_main.o" "$out/rr_opti_plugin.o" "$out/rr_pe_control.o" "$out/
 ldflags=(-ld3d12 -ldxgi -lole32 -lbcrypt -lversion -static -static-libgcc -static-libstdc++)
 
 cat > "$out/openrr.def" << 'EOF'
-LIBRARY "openrr-amd.asi"
+LIBRARY "OtterRR.asi"
 EXPORTS
     InitializeASI
     OptiPluginInit
@@ -182,15 +182,15 @@ EXPORTS
     rr_vk_load
 EOF
 
-echo "[3/4] Generating Vulkan lazy loader & linking openrr-amd.asi..."
+echo "[3/4] Generating Vulkan lazy loader & linking OtterRR.asi..."
 count=$(bash asi/build/vulkan_lazy.sh "$out" "$cxx" -shared "${objs[@]}" "${ldflags[@]}" | grep -o '[0-9]*$')
 
 link_and_strip_asi() {
-    "$cxx" -shared -o "$stage/OptiScaler/plugins/openrr-amd.asi" "$out/openrr.def" "${objs[@]}" "$out/version_rc.o" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${ldflags[@]}"
-    rm -f "$out/openrr-amd.debug"
-    "$objcopy" --only-keep-debug "$stage/OptiScaler/plugins/openrr-amd.asi" "$out/openrr-amd.debug"
-    "$strip" --strip-unneeded "$stage/OptiScaler/plugins/openrr-amd.asi"
-    "$objcopy" --add-gnu-debuglink="$out/openrr-amd.debug" "$stage/OptiScaler/plugins/openrr-amd.asi"
+    "$cxx" -shared -o "$stage/OptiScaler/plugins/OtterRR.asi" "$out/openrr.def" "${objs[@]}" "$out/version_rc.o" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${ldflags[@]}"
+    rm -f "$out/OtterRR.debug" "$out/openrr-amd.debug"
+    "$objcopy" --only-keep-debug "$stage/OptiScaler/plugins/OtterRR.asi" "$out/OtterRR.debug"
+    "$strip" --strip-unneeded "$stage/OptiScaler/plugins/OtterRR.asi"
+    "$objcopy" --add-gnu-debuglink="$out/OtterRR.debug" "$stage/OptiScaler/plugins/OtterRR.asi"
 }
 
 test_objs=("$out/test_asi_units.o"
@@ -205,36 +205,36 @@ link_test_units() {
 }
 
 echo "[4/4] Linking binaries, building runtime SPIR-V shaders & staging package..."
-mkdir -p -- "$stage/openrr-amd/lang/fonts" "$stage/openrr-amd/tools"
+mkdir -p -- "$stage/OtterRR/lang/fonts" "$stage/OtterRR/tools"
 pool_run link_and_strip_asi
 pool_run link_test_units
 pool_run "$cxx" -std=c++20 -O2 "$out/openrr_bench.o" \
     -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ -o "$out/openrr_bench.exe"
 pool_run "$cxx" -std=c++17 -Os -s -municode -DUNICODE -D_UNICODE -Wall -Wextra -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -static -static-libgcc -static-libstdc++ \
-    asi/tools/openrr_cap_check.cpp -lole32 -lshell32 -luuid -o "$stage/openrr-amd/tools/openrr-cap-check.exe"
-pool_run python3 asi/build/make_lang.py "$stage/openrr-amd/lang/English.txt" asi/src/rr_opti_plugin.cpp
+    asi/tools/openrr_cap_check.cpp -lole32 -lshell32 -luuid -o "$stage/OtterRR/tools/otterrr-cap-check.exe"
+pool_run python3 asi/build/make_lang.py "$stage/OtterRR/lang/English.txt" asi/src/rr_opti_plugin.cpp
 pool_wait
 
-python3 asi/build/build_shaders.py "$glslang" gpu "$stage/openrr-amd/shaders" --jobs "$jobs"
-python3 asi/build/build_shaders.py "$glslang" gpu "$stage/openrr-amd/shaders-gfx11" --gfx11 --jobs "$jobs"
-cp -- asi/tools/openrr-cap-check.py "$stage/openrr-amd/tools/openrr-cap-check.py"
-chmod 755 "$stage/openrr-amd/tools/openrr-cap-check.py"
-cp asi/openrr-amd.ini "$stage/openrr-amd.ini"
-cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt "$stage/openrr-amd/lang/"
-cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/openrr-amd/lang/fonts/"
+python3 asi/build/build_shaders.py "$glslang" gpu "$stage/OtterRR/shaders" --jobs "$jobs"
+python3 asi/build/build_shaders.py "$glslang" gpu "$stage/OtterRR/shaders-gfx11" --gfx11 --jobs "$jobs"
+cp -- asi/tools/otterrr-cap-check.py "$stage/OtterRR/tools/otterrr-cap-check.py"
+chmod 755 "$stage/OtterRR/tools/otterrr-cap-check.py"
+cp asi/OtterRR.ini "$stage/OtterRR.ini"
+cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt "$stage/OtterRR/lang/"
+cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/OtterRR/lang/fonts/"
 cjk_font="${OPENRR_CJK_FONT_DIR:-asi/lang/fonts}/NotoSansCJKsc-Regular.ttf"
 if [[ -f "asi/lang/fonts/NotoSansCJKsc-Regular.ttf" ]]; then
-    cp -- "asi/lang/fonts/NotoSansCJKsc-Regular.ttf" "$stage/openrr-amd/lang/fonts/"
+    cp -- "asi/lang/fonts/NotoSansCJKsc-Regular.ttf" "$stage/OtterRR/lang/fonts/"
 elif [[ -f "$cjk_font" ]]; then
-    cp -- "$cjk_font" "$stage/openrr-amd/lang/fonts/"
+    cp -- "$cjk_font" "$stage/OtterRR/lang/fonts/"
 fi
-cp -- LICENSE "$stage/openrr-amd/OpenRR_LICENSE.txt"
-cp -- NOTICE "$stage/openrr-amd/OpenRR_NOTICE.txt"
-cp -- THIRD_PARTY.md "$stage/openrr-amd/OpenRR_THIRD_PARTY.md"
+cp -- LICENSE "$stage/OtterRR/OtterRR_LICENSE.txt"
+cp -- NOTICE "$stage/OtterRR/OtterRR_NOTICE.txt"
+cp -- THIRD_PARTY.md "$stage/OtterRR/OtterRR_THIRD_PARTY.md"
 if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null; then
-    mkdir -p -- "$stage/openrr-amd/patches"
-    cp -- asi/data/patches/*.onrwdiff "$stage/openrr-amd/patches/"
+    mkdir -p -- "$stage/OtterRR/patches"
+    cp -- asi/data/patches/*.onrwdiff "$stage/OtterRR/patches/"
 fi
 
 # Offline ACO packaging. Native Mesa stays outside the Windows package.
@@ -244,9 +244,9 @@ if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
     slim_aco_shaders=(enc_slim_1p_4w_lt dec_slim_1p_4w_nolf_lt)
     aco_common_args=(
         --toolchain "$tools/toolchain.json" --capture "$tools/aco_capture"
-        --out "$stage/openrr-amd/aco"
+        --out "$stage/OtterRR/aco"
         --precision "${OPENRR_ACO_PRECISION:-global}" --precision-split --precision-native-only pooled_history2_lt post_f_lt post_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx post_dlt_f_lt post_dlt_f_lx dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt dec_up_128_128_160_fl_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_fl_lt dec_dfn_160_256_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_160_fl_lt enc_stage_160_256_160_f_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt "${slim_aco_shaders[@]}" --matrix-loads "${OPENRR_ACO_MATRIX_LOADS:-vector8}" --shared-cmat "${OPENRR_ACO_SHARED_CMAT:-off}"
-        "$stage/openrr-amd/shaders"
+        "$stage/OtterRR/shaders"
         --jobs "$jobs"
         --cmat-address-shaders dec_dfn_128_128_f dec_dfn_128_128_f_lt dec_dfn_128_128_fl dec_dfn_128_128_fl_lt dec_dfn_160_256_f dec_dfn_160_256_f_lt dec_dfn_160_256_fl dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl dec_dfn_96_128_fl_lt dec_head_32_64_f dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl dec_up_128_128_160_fl_lt dec_up_160_256_160_f dec_up_160_256_160_f_lt dec_up_160_256_160_fl dec_up_160_256_160_fl_lt dec_up_32_64_64_f dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl dec_up_96_128_128_fl_lt enc0_stage_32_64_f enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
         --sticky-fp16-ovfl-shaders d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_f_lt dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
@@ -259,15 +259,15 @@ if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
             "${aco_common_args[@]}"
     done
 fi
-echo "Built $stage/OptiScaler/plugins/openrr-amd.asi ($(stat -c %s "$stage/OptiScaler/plugins/openrr-amd.asi") bytes, $count Vulkan entry points resolved lazily)"
-export_count=$("$objdump" -p "$stage/OptiScaler/plugins/openrr-amd.asi" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit)$')
-echo "Exports: $export_count  Imports: $("$objdump" -p "$stage/OptiScaler/plugins/openrr-amd.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')"
+echo "Built $stage/OptiScaler/plugins/OtterRR.asi ($(stat -c %s "$stage/OptiScaler/plugins/OtterRR.asi") bytes, $count Vulkan entry points resolved lazily)"
+export_count=$("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit)$')
+echo "Exports: $export_count  Imports: $("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')"
 if [[ "$export_count" -ne 2 ]]; then
-    echo "FATAL: expected both InitializeASI and OptiPluginInit exports in openrr-amd.asi (found $export_count)" >&2
+    echo "FATAL: expected both InitializeASI and OptiPluginInit exports in OtterRR.asi (found $export_count)" >&2
     exit 1
 fi
 pkg_zip=${OPENRR_PACKAGE_ZIP:-auto}
-if [[ "$pkg_zip" == "1" || ( "$pkg_zip" == "auto" && -f "$stage/openrr-amd/aco/gfx1201/openrr-d3d12-v1/manifest.json" && -f "$stage/openrr-amd/aco/gfx1200/openrr-d3d12-v1/manifest.json" ) ]]; then
+if [[ "$pkg_zip" == "1" || ( "$pkg_zip" == "auto" && -f "$stage/OtterRR/aco/gfx1201/openrr-d3d12-v1/manifest.json" && -f "$stage/OtterRR/aco/gfx1200/openrr-d3d12-v1/manifest.json" ) ]]; then
     pkg_args=(--stage "$stage" --out-dir "${OPENRR_DIST_DIR:-dist}" --jobs "$jobs")
     if [[ -n "${OPENRR_PACKAGE_NAME:-}" ]]; then
         pkg_args+=(--name "$OPENRR_PACKAGE_NAME")

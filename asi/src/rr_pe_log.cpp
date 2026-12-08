@@ -45,18 +45,20 @@ std::string resolve_folder() {
 
 std::string resolve_path() {
     const std::string folder = resolve_folder();
-    return folder.empty() ? std::string("openrr-amd.log")
-                          : folder + "\\openrr-amd.log";
+    return folder.empty() ? std::string("OtterRR.log")
+                          : folder + "\\OtterRR.log";
 }
 
-// [Log] in openrr-amd.ini beside this module, read once, before the first line: Enabled (0: no log
-// at all) and ClearOnStart (1: the first module of this process to log starts the file afresh).
-// Absent file, section or key: both on.
+// [Log] in OtterRR.ini (falling back to legacy openrr-amd.ini if absent) beside this module, read once,
+// before the first line: Enabled (0: no log at all) and ClearOnStart (1: the first module of this process
+// to log starts the file afresh). Absent file, section or key: both on.
 struct LogSettings { bool enabled = true, clear = true; };
 LogSettings read_settings() {
     LogSettings s;
     const std::string folder = resolve_folder();
-    FILE* f = openrr::u8::fopen((folder.empty() ? std::string("openrr-amd.ini") : folder + "\\openrr-amd.ini").c_str(), "r");
+    const std::string prefix = folder.empty() ? std::string() : folder + "\\";
+    FILE* f = openrr::u8::fopen((prefix + "OtterRR.ini").c_str(), "r");
+    if (!f) f = openrr::u8::fopen((prefix + "openrr-amd.ini").c_str(), "r");
     if (!f) return s;
     auto trim = [](std::string t) {
         const auto b = t.find_first_not_of(" \t\r\n"), e = t.find_last_not_of(" \t\r\n");
@@ -169,7 +171,7 @@ bool d3d12_diagnostics_enabled() {
         const std::wstring path(exe, len);
         const auto slash = path.find_last_of(L"\\/");
         if (slash == std::wstring::npos) return false;
-        const DWORD attr = GetFileAttributesW((path.substr(0, slash + 1) + L"openrr-amd.dred").c_str());
+        const DWORD attr = GetFileAttributesW((path.substr(0, slash + 1) + L"OtterRR.dred").c_str());
         return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
     }();
     return enabled;
@@ -491,11 +493,11 @@ uint8_t g_stack[kStackCopy];   // one thread's stack at a time, copied while it 
 
 void report(const char* why) {
     if (g_reports.fetch_add(1) >= kMaxReports) return;
-    log("[openrr] watchdog: %s; every thread of the process follows (stacks as return addresses found on them)", why);
+    log("[OtterRR] watchdog: %s; every thread of the process follows (stacks as return addresses found on them)", why);
     const ULONGLONG now = GetTickCount64();
     for (Slot& s : g_slots) {
         const char* what = s.what.load();
-        if (what) log("[openrr] watchdog: thread %lu is in OpenRR's step \"%s\" for %llu ms", (unsigned long)s.tid.load(), what,
+        if (what) log("[OtterRR] watchdog: thread %lu is in OtterRR's step \"%s\" for %llu ms", (unsigned long)s.tid.load(), what,
                       (unsigned long long)(now - s.since.load()));
     }
     Modules mods;
@@ -545,15 +547,15 @@ void report(const char* why) {
             uintptr_t section = 0;
             if (m && in_code(*m, v, &section) && after_call(v, section)) frames.push_back(v);
         }
-        std::string line = "[openrr] watchdog: thread " + std::to_string(tid) + (name.empty() ? "" : " \"" + name + "\"") +
+        std::string line = "[OtterRR] watchdog: thread " + std::to_string(tid) + (name.empty() ? "" : " \"" + name + "\"") +
                            " at " + (have ? where(mods, ip) : std::string("? (no context)"));
         for (size_t i = 0; i < frames.size(); ++i) {
             line += (i ? " < " : "; called from ") + where(mods, frames[i]);
-            if (line.size() > 900) { log("%s", line.c_str()); line = "[openrr] watchdog:   ..."; }
+            if (line.size() > 900) { log("%s", line.c_str()); line = "[OtterRR] watchdog:   ..."; }
         }
         log("%s", line.c_str());
     }
-    log("[openrr] watchdog: end of the report");
+    log("[OtterRR] watchdog: end of the report");
 }
 
 struct WatchStart { HANDLE stop; HMODULE self; };

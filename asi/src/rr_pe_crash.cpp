@@ -111,7 +111,7 @@ void write_dump(EXCEPTION_POINTERS* ep) {
     wchar_t path[MAX_PATH * 2] = {};
     const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
     if (!n || n >= MAX_PATH * 2 - 24) return;
-    if (wchar_t* s = std::wcsrchr(path, L'\\')) std::wcscpy(s + 1, L"openrr-amd-crash.dmp");
+    if (wchar_t* s = std::wcsrchr(path, L'\\')) std::wcscpy(s + 1, L"OtterRR-crash.dmp");
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(), ep, FALSE};
@@ -122,8 +122,8 @@ void write_dump(EXCEPTION_POINTERS* ep) {
     CloseHandle(f);
     static char shown[MAX_PATH * 6];
     const int n8 = WideCharToMultiByte(CP_UTF8, 0, path, -1, shown, int(sizeof shown), nullptr, nullptr);
-    if (n8 <= 0) std::snprintf(shown, sizeof shown, "openrr-amd-crash.dmp");
-    try_log("[openrr]   minidump %s: %s", shown, ok ? "written" : "FAILED");
+    if (n8 <= 0) std::snprintf(shown, sizeof shown, "OtterRR-crash.dmp");
+    try_log("[OtterRR]   minidump %s: %s", shown, ok ? "written" : "FAILED");
 }
 
 void report_exception(const char* label, EXCEPTION_POINTERS* ep) {
@@ -137,12 +137,12 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep) {
     if (reports.fetch_add(1) >= 3) return;
     const DWORD64 at = reinterpret_cast<DWORD64>(rec->ExceptionAddress);
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
-        try_log("[openrr] %s 0x%08lX (%s 0x%llx) at 0x%llx, thread %lu", label, rec->ExceptionCode,
+        try_log("[OtterRR] %s 0x%08lX (%s 0x%llx) at 0x%llx, thread %lu", label, rec->ExceptionCode,
             rec->ExceptionInformation[0] == 1 ? "write" : rec->ExceptionInformation[0] == 8 ? "execute" : "read",
             static_cast<unsigned long long>(rec->ExceptionInformation[1]),
             static_cast<unsigned long long>(at), GetCurrentThreadId());
     else
-        try_log("[openrr] %s 0x%08lX at 0x%llx, thread %lu", label, rec->ExceptionCode,
+        try_log("[OtterRR] %s 0x%08lX at 0x%llx, thread %lu", label, rec->ExceptionCode,
                 static_cast<unsigned long long>(at), GetCurrentThreadId());
 #if defined(_M_X64) || defined(__x86_64__)
     if (ep->ContextRecord) {
@@ -163,7 +163,7 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep) {
                 c.Rsp += 8;
             }
             if (!c.Rip) break;
-            try_log("[openrr]   from 0x%llx", static_cast<unsigned long long>(c.Rip));
+            try_log("[OtterRR]   from 0x%llx", static_cast<unsigned long long>(c.Rip));
         }
     }
 #endif
@@ -172,7 +172,7 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep) {
         return e && e[0] == '1';
     }();
     if (dump_enabled) write_dump(ep);
-    try_log("[openrr] crash report complete");
+    try_log("[OtterRR] crash report complete");
 }
 
 LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
