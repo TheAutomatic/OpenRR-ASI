@@ -11,7 +11,7 @@ For details about the original OpenRR network reimplementation and clean-room va
 
 ---
 
-This release (**v1.0.2**) marks the evolution of `OpenRR-ASI` into **OtterRR**, building on **v0.1.8plus2** with unified branding, major RDNA4 post-processing & VRAM optimizations, modernized `Fidelity` mode, upgraded `Balanced` & RDNA4 `Ultra Performance` presets, automatic `OtterRR.ini` hot-reload, sigmoid overflow firefly protection, preset menu detection fixes, and stability improvements:
+This release (**v1.0.3**) marks the evolution of `OpenRR-ASI` into **OtterRR**, building on **v0.1.8plus2** with unified branding, major RDNA4 post-processing & VRAM optimizations, lossless `Fidelity` mode speedups, upgraded `Balanced` & RDNA4 `Ultra Performance` presets, automatic `OtterRR.ini` hot-reload, sigmoid overflow firefly protection, preset menu detection fixes, and stability improvements:
 - **Unified `OtterRR` user-facing layout (with seamless backward compatibility)**: renames user-facing assets to `OptiScaler/plugins/OtterRR.asi`, `OtterRR.ini` (`[OtterRR]`), `OtterRR.log` (banner: `OtterRR <ver> (reborn from openrr-asi)`), `OtterRR.dred`, `OtterRR/`, and `OtterRR/tools/otterrr-cap-check.{exe,py}`; silently falls back to reading legacy `openrr-amd.ini` / `[OpenRR]` and migrates `[OtterRR]`, `[Log]`, and `[Debug]` on first UI save, while warning clearly if legacy `openrr-amd.asi` or `openrr-amd/` remains installed.
 - **Post-processing & history buffer optimizations across all five Standard presets**:
   - Packs the lite `dec_head` / `post` tile buffer to `16 B/px` (`0-ULP`);
