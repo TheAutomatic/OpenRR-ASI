@@ -169,14 +169,22 @@ def main():
                     add_spv(f"{name}_k32_f_lx", src, ["-DENC_F32=1"] + lxd + ([] if gfx11 else ["-DLT_EMB_K32=1"]))
 
         if name in plain_runtime:
-            add_spv(name, src, [])
+            plain_extra = []
+            if not gfx11:
+                if name == "downsample":
+                    plain_extra = ["-DLT_DS_LOAD=1", "-DLT_DS_FAST=1"]
+                elif name == "downsample_tl":
+                    plain_extra = ["-DLT_DS_LOAD=1", "-DLT_DS_FAST=1", "-DLT_DS_TLLDS=1"]
+                elif name in ("dfn_export", "dfn_import"):
+                    plain_extra = ["-DLT_DFN_LOAD=1"]
+            add_spv(name, src, plain_extra)
 
         if re.match(r"^(enc_block_.*_k8|enc_stage_|enc0_stage_|dec_)", name):
             fe8 = [] if gfx11 else ["-DLT_E8RAW=1"]
             fextra = []
             if not gfx11:
                 if name in ("enc0_stage_32_64", "dec_up_32_64_64", "dec_head_32_64"):
-                    fextra.append("-DLT_W1_ELO_LDS=1")
+                    fextra.extend(["-DLT_W1_ELO_LDS=1", "-DLT_VO=1"])
                 if name.startswith("dec_up_"):
                     fextra.append("-DLT_UP8=1")
                 if name == "enc_stage_64_64_96":
@@ -193,22 +201,41 @@ def main():
                 add_spv(f"{name}_fl", src, ["-DENC_F32=1", "-DFLOW=1", f"-DFLOW_SLOT={slot}", f"-DFLOW_WAIT={fw}"] + fe8 + fextra)
 
         if name in ("ingest", "pack", "downsample", "downsample_tl"):
-            add_spv(f"d3d_{name}", src, ["-DD3D_TEX=1", "-DD3D_UAV=1"])
+            d3d_ds_extra = []
+            if not gfx11:
+                if name == "downsample":
+                    d3d_ds_extra = ["-DLT_DS_LOAD=1", "-DLT_DS_FAST=1"]
+                elif name == "downsample_tl":
+                    d3d_ds_extra = ["-DLT_DS_LOAD=1", "-DLT_DS_FAST=1", "-DLT_DS_TLLDS=1"]
+            add_spv(f"d3d_{name}", src, ["-DD3D_TEX=1", "-DD3D_UAV=1"] + d3d_ds_extra)
+
+        attr_lossless = ["-DLT_ATTR_TAB=1", "-DLT_ATTR_LATE=1", "-DLT_ATTR_D9=1", "-DLT_ATTR_RO=1", "-DLT_ATTR_LDS_D9=1"] if not gfx11 else []
 
         if name in ("ae", "enc0_attr"):
             out_n = "d3d_ae" if name == "ae" else "d3d_enc0_attr_f"
-            add_spv(out_n, src, ["-DD3D_GUIDES=1", "-DENC_F32=1"])
+            extra_ae = attr_lossless if name == "enc0_attr" else []
+            add_spv(out_n, src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + extra_ae)
 
         if name in ("enc0_attr", "post", "post_dlt"):
-            pextra = ["-DLT_POST_SWZ_HB=8", "-DLT_POST_STILL=1", "-DLT_POST_EXPO=1"] if (not gfx11 and name in ("post", "post_dlt")) else []
+            if not gfx11 and name in ("post", "post_dlt"):
+                pextra = ["-DLT_POST_SWZ_HB=8", "-DLT_POST_STILL=1", "-DLT_POST_EXPO=1"]
+            elif name == "enc0_attr":
+                pextra = attr_lossless
+            else:
+                pextra = []
             add_spv(f"{name}_f", src, ["-DENC_F32=1"] + pextra)
 
         if name in ("enc0_attr", "enc0_stage_32_64"):
             fsymw = ["-DLT_SYM=1"] if name == "enc0_stage_32_64" else []
-            fe8w = ["-DLT_E8RAW=1", "-DLT_EMB8=1", "-DLT_W1_ELO_LDS=1"] if (name == "enc0_stage_32_64" and not gfx11) else []
+            if name == "enc0_stage_32_64" and not gfx11:
+                fe8w = ["-DLT_E8RAW=1", "-DLT_EMB8=1", "-DLT_W1_ELO_LDS=1", "-DLT_VO=1"]
+            elif name == "enc0_attr":
+                fe8w = attr_lossless
+            else:
+                fe8w = []
             add_spv(f"{name}_f_w", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + fsymw + fe8w)
             if name == "enc0_attr":
-                add_spv("d3d_enc0_attr_f_w", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"])
+                add_spv("d3d_enc0_attr_f_w", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"] + attr_lossless)
 
     # Longest-job-first: compile largest .comp sources first to prevent tail stalls.
     jobs.sort(key=lambda item: (-item[1], item[0]))
