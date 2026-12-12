@@ -1,4 +1,4 @@
-Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenRR-ASI)
+Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OtterRR)
 Required Notice: This software (original works, modifications, standalone ASI plugin, packaging tooling, and compiled binaries by TheAutomatic in this repository) is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
 Required Notice: Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenRR and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
 
@@ -8,7 +8,7 @@ License Scope & Upstream / Third-Party Attributions
 
 1. OtterRR (formerly OpenRR-ASI) Modifications, Standalone ASI Plugin, Build/Packaging Tooling &
    Compiled Release Binaries (OtterRR.asi, precompiled shader/ACO records)
-   Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenRR-ASI)
+   Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OtterRR)
    License: PolyForm Noncommercial License 1.0.0 (see LICENSE)
 
 2. Upstream OpenRR (core GPU kernels, engine, runtime & validators under gpu/, runtime/)
